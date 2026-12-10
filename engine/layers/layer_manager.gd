@@ -55,6 +55,11 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 			if sp.has("set_type_line"):
 				type_line = str(sp["set_type_line"])
 				subtypes = _subtypes_of(type_line)
+			## "As long as your devotion to black is less than five, ~ isn't a creature." (CR 613.1d: the card type is removed)
+			for lt in sp.get("lose_types", []):
+				var halves := type_line.split("—")
+				var front := (" " + halves[0].strip_edges() + " ").replace(" " + str(lt) + " ", " ").strip_edges()
+				type_line = front + ((" — " + halves[1].strip_edges()) if halves.size() > 1 else "")
 			if sp.has("set_subtypes"):
 				subtypes = PackedStringArray(sp["set_subtypes"])
 				type_line = _with_subtypes(type_line, subtypes)
@@ -115,6 +120,9 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 	var pt_sets: Array = []
 	var mod_p := 0
 	var mod_t := 0
+	## keyword losses, and the grants that came after them ([timestamp, keyword]), applied once the statics are in
+	var kw_losses: Array = []
+	var kw_grants: Array = []
 	if state != null:
 		for e in state.effects:
 			if not (e is ContinuousEffect):
@@ -130,6 +138,9 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 			mod_t += fx.toughness
 			for kw in fx.add_keywords:
 				keywords.append(kw)
+				kw_grants.append([fx.timestamp, str(kw)])
+			for rkw in fx.remove_keywords:
+				kw_losses.append([fx.timestamp, str(rkw)])
 			for t in fx.add_types:
 				if not type_line.split("—")[0].contains(t):
 					var lp := type_line.split("—")
@@ -140,6 +151,17 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 	mod_t += int(statics["toughness"])
 	for kw in statics["keywords"]:
 		keywords.append(str(kw))
+	## "loses flying until end of turn" (CR 613.7: a later grant of the same keyword still gives it back)
+	for loss in kw_losses:
+		var lost_kw := str(loss[1]).to_lower()
+		var kept := PackedStringArray()
+		for k in keywords:
+			if str(k).to_lower() != lost_kw:
+				kept.append(k)
+		keywords = kept
+		for gr in kw_grants:
+			if int(gr[0]) > int(loss[0]) and str(gr[1]).to_lower() == lost_kw and not keywords.has(str(gr[1])):
+				keywords.append(str(gr[1]))
 	if not subtype_sets.is_empty():
 		subtype_sets.sort_custom(func(a, b) -> bool:
 			return (a as ContinuousEffect).timestamp < (b as ContinuousEffect).timestamp
@@ -166,6 +188,12 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 	if obj != null and _is_creature_line(type_line):
 		power += _counter_delta(obj)
 		toughness += _counter_delta(obj)
+	## "Switch target creature's power and toughness until end of turn." (CR 613.4d: after every other change; two switches
+	## cancel out). SWITCH_PT marks how many switches apply this turn.
+	if obj != null and state != null and int(obj.marks.get("pt_switch_turn", -1)) == state.turn_number and int(obj.marks.get("pt_switches", 0)) % 2 == 1:
+		var sw := power
+		power = toughness
+		toughness = sw
 	return {
 		power = power,
 		toughness = toughness,
@@ -538,6 +566,15 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 	## "~ gets +2/+2 as long as it's attacking."
 	if src != null and cond.has("attacking") and (not (state.combat is CombatState) or not (state.combat as CombatState).attacker_ids.has(src.object_id)):
 		return false
+	## "~ has first strike as long as it's blocking." (a blocker in this combat)
+	if src != null and cond.has("blocking"):
+		var blocking := false
+		if state.combat is CombatState:
+			for grp in (state.combat as CombatState).blockers.values():
+				if grp is Array and (grp as Array).has(src.object_id):
+					blocking = true
+		if not blocking:
+			return false
 	## Level up / station bands (CR 711, 721): the permanent's level or charge counters are within [min, max] (max -1 = no top).
 	if src != null and cond.has("counter_band"):
 		var cb: Dictionary = cond["counter_band"]
@@ -546,6 +583,55 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 			return false
 	## "~ has hexproof as long as it's untapped."
 	if src != null and cond.has("untapped") and src.tapped == bool(cond["untapped"]):
+		return false
+	## "Whenever ~ attacks while saddled" (CR 702.171b: saddled until end of turn).
+	if src != null and cond.has("saddled") and (int(src.marks.get("saddled_turn", -1)) == state.turn_number) != bool(cond["saddled"]):
+		return false
+	## Timing ("Cast ~ only during combat", OracleIr.cast_timing): the current step within [step_min, step_max].
+	if cond.has("step_min") and int(state.step) < int(cond["step_min"]):
+		return false
+	if cond.has("step_max") and int(state.step) > int(cond["step_max"]):
+		return false
+	## "... only if you've been attacked this step": a creature is attacking you.
+	if cond.has("attacked_me"):
+		var hit := false
+		if state.combat is CombatState:
+			var cs := state.combat as CombatState
+			for aid in cs.attacker_ids:
+				if int(cs.defenders.get(aid, cs.defending_player_id)) == pid:
+					hit = true
+		if hit != bool(cond["attacked_me"]):
+			return false
+	## "~ has defender as long as it's a Wall." (types only: no static effects, so a static can't ask about itself)
+	if src != null and cond.has("self_subtype"):
+		var subs_now: Variant = snapshot(state, src, "type").get("subtypes", PackedStringArray())
+		if not (subs_now is PackedStringArray) or not (subs_now as PackedStringArray).has(str(cond["self_subtype"])):
+			return false
+	## "As long as your devotion to black [and red] is less than five" (CR 700.5): the mana symbols of those colors in the mana costs
+	## of permanents you control (a hybrid symbol counts once).
+	if cond.has("devotion_lt") and pid >= 0:
+		var dv: Dictionary = cond["devotion_lt"]
+		var colors: Array = dv.get("colors", [])
+		var devotion := 0
+		var bfd: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+		if bfd != null:
+			for doid in bfd.object_ids:
+				var dob: GameObject = state.objects.get(doid)
+				if dob == null or dob.controller_id != pid or not (dob.definition is CardDefinition) or dob.face_down:
+					continue
+				for sym in RegEx.create_from_string("\\{([^}]+)\\}").search_all((dob.definition as CardDefinition).mana_cost):
+					var parts := (sym as RegExMatch).get_string(1).split("/")
+					for c in colors:
+						if parts.has(str(c)):
+							devotion += 1
+							break
+		if devotion >= int(dv.get("n", 0)):
+			return false
+	## "If ~ was kicked, ..." (CR 702.33): the kicker cost was paid for this permanent's spell.
+	if src != null and cond.has("kicked") and (src.kicked > 0) != bool(cond["kicked"]):
+		return false
+	## "Cast ~ only if you've cast another spell this turn."
+	if cond.has("spells_cast_min") and (pid < 0 or pid >= state.players.size() or state.players[pid].spells_this_turn.size() < int(cond["spells_cast_min"])):
 		return false
 	if src != null and cond.has("class_level_is") and 1 + int(src.counters.get("level", 0)) != int(cond["class_level_is"]):
 		return false
@@ -576,6 +662,12 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 	if cond.has("controls") and cond.has("max") and Query.count_objects(state, src, cond["controls"]) > int(cond["max"]):
 		return false
 	if cond.has("my_turn") and (state.active_player_id == pid) != bool(cond["my_turn"]):
+		return false
+	## "as long as it has a divinity counter on it" (the Myojin)
+	if cond.has("self_counter") and (src == null or int(src.counters.get(str(cond["self_counter"]), 0)) <= 0):
+		return false
+	## "if it's the first combat phase of the turn" (CR 500.8: an additional combat phase is not the first one)
+	if cond.has("first_combat") and state.combats_this_turn > 1:
 		return false
 	var me: PlayerState = state.players[pid] if pid >= 0 and pid < state.players.size() else null
 	if me != null:
@@ -648,6 +740,9 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 				has_cmd = true
 		if has_cmd != bool(cond["controls_commander"]):
 			return false
+	## "your life total is less than or equal to half your starting life total" (Myrkul, the Lost Caverns' "Ashen" cards)
+	if me != null and cond.has("life_half_or_less") and me.life * 2 > (state.rules.starting_life if state.rules != null else 40):
+		return false
 	if me != null and cond.has("life_over_start") and me.life < (state.rules.starting_life if state.rules != null else 40) + int(cond["life_over_start"]):
 		return false
 	if me != null and cond.has("own_turns_min") and me.turns_taken < int(cond["own_turns_min"]):
@@ -761,7 +856,7 @@ func loses_abilities(state: GameState, obj: GameObject) -> bool:
 
 
 ## Statics on the battlefield that change `obj`'s characteristics (not just +N/+N or keywords).
-const CHAR_KEYS := ["add_chosen_subtype", "cda_pt", "lose_abilities", "set_type_line", "set_subtypes", "add_subtypes", "base_pt", "imprint_pt", "char_keywords"]
+const CHAR_KEYS := ["add_chosen_subtype", "cda_pt", "lose_abilities", "set_type_line", "set_subtypes", "add_subtypes", "base_pt", "imprint_pt", "char_keywords", "lose_types"]
 
 
 func _char_specs(state: GameState, obj: GameObject) -> Array:

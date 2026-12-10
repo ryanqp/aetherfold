@@ -115,6 +115,25 @@ var _pending_blocks: Dictionary = {}
 var _block_pick: String = ""
 ## Creatures you have clicked to attack with, while picking attackers.
 var _pending_attackers: Array = []
+## PC controls: the card being looked at closely (docked side panel), your permanents with an ability you can use now (marked
+## with ⚡), and the keyboard shortcut list (F1).
+var _inspector: CardInspector = null
+var _active_ids: Dictionary = {}
+var _shortcut_help: Control = null
+const ACTIVE_BLUE := Color(0.35, 0.78, 1.0)
+const SHORTCUTS := [
+	["Space", "Next step / pass priority"],
+	["Enter", "End your turn"],
+	["A", "Attack: start, or send the creatures you picked (also confirms blocks)"],
+	["1 - 9", "Pick that option on an open choice screen"],
+	["Esc", "Close the inspector, cancel a choice, or clear an Override"],
+	["I", "Inspect the selected card"],
+	["F1", "Show or hide this list"],
+	["F8", "Report a bug"],
+	["Right-click", "A card's menu: inspect it, cast it, use its abilities, choose it as a target"],
+	["Double-click", "Send one of your creatures to attack"],
+	["Drag", "A hand card onto your battlefield to play it; your creature onto the rival's side to attack"],
+]
 var dice_overlay: ColorRect
 var _dice_busy: Dictionary = {}
 var mulligan_overlay: ColorRect
@@ -361,6 +380,8 @@ func _build() -> void:
 
 	rival_zones = _make_field(board, RIVAL_TEAL, ["Lands", "Non-creature permanents", "Creatures"], true)
 	you_zones = _make_field(board, YOU_EMBER, ["Creatures", "Non-creature permanents", "Lands"])
+	_wire_drop_zones(you_zones, "you")
+	_wire_drop_zones(rival_zones, "rival")
 	var build_lab := Label.new()
 	build_lab.text = "BF-%d" % BUILD
 	build_lab.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -558,6 +579,7 @@ func _make_field(parent: Control, tint: Color, zone_order: Array, rival_side: bo
 		map[str(zone_name)] = cards
 	field.add_child(zones_col)
 	parent.add_child(field)
+	map["__field"] = field
 	map["__mat"] = mat
 	map["__live"] = live
 	map["__battle"] = battle
@@ -1620,9 +1642,15 @@ func _paint_turn_border() -> void:
 	st.border_color = TURN_GREEN if bool(_board().active_is_you) else TURN_RED
 	turn_border.add_theme_stylebox_override("panel", st)
 
+## Keyword notes under the hovered card (KeywordDb): what each keyword does.
+var hover_notes: Label
+
+
 func _build_hover() -> void:
+	## The enlarged card shows at the side of the table away from the pointer (see _place_hover), not over the middle of the board.
 	hover_wrap = CenterContainer.new()
-	hover_wrap.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	hover_wrap.set_anchors_and_offsets_preset(PRESET_RIGHT_WIDE)
+	hover_wrap.offset_left = -320
 	hover_wrap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hover_wrap.z_index = 40
 	hover_wrap.visible = false
@@ -1639,14 +1667,59 @@ func _build_hover() -> void:
 	hover_name.add_theme_font_size_override("font_size", 18)
 	hover_name.add_theme_color_override("font_color", GOLD)
 	hover_name.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hover_notes = Label.new()
+	hover_notes.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hover_notes.custom_minimum_size = Vector2(280, 0)
+	hover_notes.add_theme_font_size_override("font_size", 12)
+	hover_notes.add_theme_color_override("font_color", Color(0.93, 0.91, 0.86))
+	hover_notes.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var nbg := StyleBoxFlat.new()
+	nbg.bg_color = Color(0, 0, 0, 0.78)
+	nbg.set_corner_radius_all(6)
+	nbg.content_margin_left = 8
+	nbg.content_margin_right = 8
+	nbg.content_margin_top = 5
+	nbg.content_margin_bottom = 5
+	hover_notes.add_theme_stylebox_override("normal", nbg)
 	col.add_child(hover_art)
 	col.add_child(hover_name)
+	col.add_child(hover_notes)
 	hover_wrap.add_child(col)
 	add_child(hover_wrap)
+
+
+## Puts the enlarged card on the side of the table away from the pointer, so it never covers what is being pointed at.
+func _place_hover() -> void:
+	## (the inspector and a target list dock at the right, so the preview goes left while either is open)
+	var right_busy := _inspector != null or (_choice_dialog != null and _choice_dialog.visible and _choice_dialog.docked)
+	var on_left := right_busy or get_global_mouse_position().x > get_global_rect().get_center().x
+	if on_left:
+		hover_wrap.set_anchors_and_offsets_preset(PRESET_LEFT_WIDE)
+		hover_wrap.offset_right = 320
+	else:
+		hover_wrap.set_anchors_and_offsets_preset(PRESET_RIGHT_WIDE)
+		hover_wrap.offset_left = -320
+
+
+## "Flying: Can be blocked only by creatures with flying or reach." for each keyword the card has now, and the lines the game
+## can't play yet.
+static func hover_note_text(card: Dictionary) -> String:
+	var lines: PackedStringArray = []
+	for kw in card.get("keywords", []):
+		var info := KeywordDb.lookup(str(kw))
+		lines.append("%s: %s" % [str(kw), str(info.get("note", ""))] if not info.is_empty() else str(kw))
+	var unsupported: Array = card.get("unsupported", [])
+	if not unsupported.is_empty():
+		lines.append("⚠ Not played by the game yet: " + " / ".join(PackedStringArray(unsupported)))
+	return "\n".join(lines)
+
 
 func _on_hover_card(card: Dictionary) -> void:
 	if hover_wrap == null:
 		return
+	_place_hover()
+	hover_notes.text = hover_note_text(card)
+	hover_notes.visible = hover_notes.text != ""
 	hover_name.text = str(card.get("name", ""))
 	if hover_printed != null:
 		hover_printed.queue_free()
@@ -1706,6 +1779,19 @@ func _card_chip(card: Dictionary, compact: bool = false, from_hand: bool = false
 		## CR 302.6: shown dimmed until it can attack.
 		b.modulate = Color(1, 1, 1, 0.62)
 		b.tooltip_text = "Summoning sick — can attack (and use {T} abilities) on your next turn."
+	## Choosing a target: legal targets glow red and can be clicked; everything else is dimmed (not a legal target).
+	if not _targeting.is_empty() and not from_hand:
+		if _targeting.has(str(card.get("id", ""))):
+			st.border_color = TARGET_GLOW
+			st.set_border_width_all(6)
+			st.shadow_color = Color(TARGET_GLOW.r, TARGET_GLOW.g, TARGET_GLOW.b, 0.6)
+			st.shadow_size = 10
+			b.modulate = Color(1, 1, 1, 1)
+			b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+			b.tooltip_text = "Legal target: click to choose it."
+		else:
+			b.modulate = Color(1, 1, 1, 0.38)
+			b.tooltip_text = "Not a legal target."
 	st.content_margin_left = 0
 	st.content_margin_right = 0
 	st.content_margin_top = 0
@@ -1774,6 +1860,28 @@ func _card_chip(card: Dictionary, compact: bool = false, from_hand: bool = false
 		b.pressed.connect(_on_select.bind(cid))
 	if not from_hand:
 		b.gui_input.connect(_on_chip_input.bind(cid))
+	else:
+		## Right-click for its menu; drag it onto your battlefield to play it.
+		b.gui_input.connect(_on_hand_chip_input.bind(cid))
+		b.set_drag_forwarding(_drag_card.bind(card.duplicate(), "hand"), Callable(), Callable())
+	## ⚡ one of your permanents with an ability you can use right now.
+	if not from_hand and _active_ids.has(cid):
+		var bolt := Label.new()
+		bolt.text = "⚡"
+		bolt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		bolt.add_theme_font_size_override("font_size", 12)
+		bolt.add_theme_color_override("font_color", Color(0.02, 0.08, 0.12))
+		var bbg := StyleBoxFlat.new()
+		bbg.bg_color = ACTIVE_BLUE
+		bbg.set_corner_radius_all(7)
+		bbg.content_margin_left = 3
+		bbg.content_margin_right = 3
+		bolt.add_theme_stylebox_override("normal", bbg)
+		bolt.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+		bolt.offset_left = 2
+		bolt.offset_top = 2
+		b.add_child(bolt)
+		b.tooltip_text = ("⚡ Has an ability you can use now: click it, or right-click for its menu.\n" + b.tooltip_text).strip_edges()
 	return b
 
 func _clear(node: Node) -> void:
@@ -1784,11 +1892,66 @@ func _clear(node: Node) -> void:
 
 func _fill_zone(container: HBoxContainer, cards: Array, do_tap: bool = false) -> void:
 	_clear(container)
+	var side := "you" if you_zones.values().has(container) else "rival"
 	for card in cards:
 		var chip := _card_chip(card, true, false)
 		container.add_child(chip)
 		if do_tap:
 			_apply_tap_visual(chip, card)
+		## Drag and drop: your creature can be dragged onto the rival's side to attack; a drop on any card counts for its side.
+		var drag_fn := _drag_card.bind(card.duplicate(), "battlefield") if side == "you" else Callable()
+		chip.set_drag_forwarding(drag_fn, _can_drop_on.bind(side), _drop_on.bind(side))
+
+
+# Drag and drop ---------------------------------------------------------------------------------------------------------
+# A hand card dropped on your battlefield is played (the same as clicking it); one of your creatures dropped on the rival's side
+# joins the attack (the same as double-clicking it). Data: {"aetherfold": "hand" | "battlefield", "id": card id}.
+
+func _drag_card(_at: Vector2, card: Dictionary, from: String) -> Variant:
+	var cid := str(card.get("id", ""))
+	if cid == "" or not _targeting.is_empty():
+		return null
+	if from == "battlefield" and not bool(card.get("ready_to_attack", false)):
+		return null
+	var preview := _make_card_face(card, BOARD_CHIP * 1.3)
+	preview.modulate = Color(1, 1, 1, 0.85)
+	if is_inside_tree():
+		set_drag_preview(preview)
+	else:
+		preview.free()
+	return {"aetherfold": from, "id": cid}
+
+
+func _can_drop_on(_at: Vector2, data: Variant, side: String) -> bool:
+	if not (data is Dictionary) or not (data as Dictionary).has("aetherfold"):
+		return false
+	var from := str((data as Dictionary).get("aetherfold", ""))
+	return (from == "hand" and side == "you") or (from == "battlefield" and side == "rival")
+
+
+func _drop_on(_at: Vector2, data: Variant, side: String) -> void:
+	if not _can_drop_on(_at, data, side):
+		return
+	var cid := str((data as Dictionary).get("id", ""))
+	if str((data as Dictionary).get("aetherfold", "")) == "hand":
+		_on_hand_card(cid)
+	else:
+		_on_card_double_click(cid)
+
+
+## The whole field, its rows and their scroll areas accept drops too (a drop over a control that stops the mouse goes no further).
+func _wire_drop_zones(zones: Dictionary, side: String) -> void:
+	var field: Variant = zones.get("__field")
+	if field is Control:
+		(field as Control).set_drag_forwarding(Callable(), _can_drop_on.bind(side), _drop_on.bind(side))
+	for key in zones.keys():
+		var row: Variant = zones[key]
+		if str(key).begins_with("__") or not (row is Control):
+			continue
+		(row as Control).set_drag_forwarding(Callable(), _can_drop_on.bind(side), _drop_on.bind(side))
+		var scroll := (row as Control).get_parent()
+		if scroll is Control:
+			(scroll as Control).set_drag_forwarding(Callable(), _can_drop_on.bind(side), _drop_on.bind(side))
 
 func _apply_tap_visual(chip: Control, card: Dictionary) -> void:
 	var cid := str(card.get("id", ""))
@@ -1903,11 +2066,33 @@ func _sync_guest() -> void:
 	v.selected_id = session.selected_id
 
 
+## While a target is being chosen: the ids (as strings) of the cards on the table that are legal targets. They glow and can be
+## clicked to pick them; every other card is dimmed. Empty when no target is being chosen.
+var _targeting: Dictionary = {}
+const TARGET_GLOW := Color(0.98, 0.36, 0.30)
+
+
+func _target_set() -> Dictionary:
+	var out := {}
+	var p: Dictionary = _current_prompt()
+	if str(p.get("kind", "")) != "target":
+		return out
+	for o in p.get("options", []):
+		if str((o as Dictionary).get("target_kind", "card")) == "card":
+			out[str((o as Dictionary).get("value", ""))] = true
+	return out
+
+
 func _refresh() -> void:
 	_sync_guest()
 	var b = _board()
 	_apply_mats()
 	_playable_styles.clear()
+	_targeting = _target_set()
+	## (the "targeting" key marks that a target prompt is open even if no card on the table can be picked: players only)
+	if str(_current_prompt().get("kind", "")) == "target":
+		_targeting["targeting"] = true
+	_active_ids = session.active_ability_ids() if session != null and session.engine != null and not _is_guest() else {}
 	header_label.text = b.header_text()
 	_paint_life(you_life, int(b.you["life"]))
 	_paint_life(rival_life, int(b.rival["life"]))
@@ -1972,6 +2157,7 @@ func _refresh() -> void:
 	_paint_library_btn()
 	_paint_match_buttons()
 	_refresh_ability_panel()
+	_refresh_inspector()
 	_update_prompts()
 	_refresh_mulligan()
 	_refresh_coin()
@@ -2016,6 +2202,13 @@ func _set_selected(card_id: String) -> void:
 
 
 func _on_select(card_id: String) -> void:
+	## Choosing a target: a click on a glowing card picks it (the same answer as picking it in the list).
+	if not _targeting.is_empty():
+		if _targeting.has(card_id):
+			_on_choice_picked(int(card_id), "target")
+		else:
+			_set_status("That isn't a legal target. Click a glowing card, pick from the list, or Cancel.")
+		return
 	if _override_card_clicked(card_id):
 		return
 	if _in_blocking_mode():
@@ -2265,6 +2458,9 @@ func _fly_card(card: Dictionary, from_pos: Vector2, to_pos: Vector2, done: Calla
 	)
 
 func _on_hand_card(card_id: String) -> void:
+	if not _targeting.is_empty():
+		_set_status("Choose a target first (click a glowing card or pick from the list), or Cancel.")
+		return
 	if _override_card_clicked(card_id):
 		return
 	_engine_play_card(card_id)
@@ -2304,10 +2500,12 @@ func _engine_play_card(card_id: String) -> void:
 	if not is_land and (zone == "hand" or zone == "command" or zone == "battlefield"):
 		var menu: Array = session.card_menu(oid)
 		var plain_only: bool = menu.size() == 1 and str((menu[0] as Dictionary).kind) == "cast" and (menu[0] as Dictionary).extra.is_empty()
-		if menu.size() > 1 or (menu.size() == 1 and not plain_only and zone != "battlefield") or (zone == "battlefield" and menu.size() > 1):
-			_open_card_menu(oid, menu, str(before.get("name", "Card")), "Choose how to play it")
+		## (an ability that can't be used right now is listed greyed out with the reason, so a menu with one is shown)
+		var one_usable: bool = menu.size() == 1 and not bool((menu[0] as Dictionary).get("disabled", false))
+		if menu.size() > 1 or (menu.size() == 1 and not plain_only and zone != "battlefield") or (zone == "battlefield" and menu.size() == 1 and not one_usable):
+			_open_card_menu(oid, menu, str(before.get("name", "Card")), "Choose how to play it" if session.can_use(oid) else "Nothing can be used right now")
 			return
-		if zone == "battlefield" and menu.size() == 1:
+		if zone == "battlefield" and one_usable:
 			r = session.run_card_entry(oid, menu[0])
 			_refresh()
 			_set_status(r.error if not r.ok else "Done.")
@@ -2630,6 +2828,11 @@ func _on_click_library() -> void:
 		_set_status("Keep or Mulligan first.")
 		return
 	if not session.pending_draw_anim:
+		## "You may play lands / cast creature spells from the top of your library." (Courser of Kruphix, Elven Chorus)
+		var top_entries: Array = session.zone_menu(EngineEnums.ZoneId.LIBRARY)
+		if not top_entries.is_empty():
+			_open_card_menu(0, top_entries, "Play from the top of your library")
+			return
 		_set_status("You have already drawn this turn.")
 		return
 	## Online guest: the host takes the card (and asks about dredge); the new hand comes back in the view.
@@ -2735,30 +2938,66 @@ func _paint_life(label: Label, life: int) -> void:
 	label.add_theme_color_override("font_color", low if life < 10 else GOLD)
 
 
+## Marks a key as used so nothing else acts on it (when the table is on screen).
+func _handled() -> void:
+	var vp := get_viewport()
+	if vp != null:
+		vp.set_input_as_handled()
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if not (event is InputEventKey):
 		return
 	var key := event as InputEventKey
 	if not key.pressed or key.echo:
 		return
+	## (keys typed into the chat box never get here: the text field takes them first)
+	if key.keycode >= KEY_1 and key.keycode <= KEY_9 and not key.ctrl_pressed and not key.alt_pressed:
+		## The number keys pick on an open choice screen (targets, decisions, a card's menu).
+		if _choice_dialog != null and _choice_dialog.pick_number(key.keycode - KEY_1):
+			_handled()
+		return
 	if key.keycode == KEY_SPACE:
 		_on_next_stage()
-		get_viewport().set_input_as_handled()
+		_handled()
 	elif key.keycode == KEY_ENTER or key.keycode == KEY_KP_ENTER:
 		_on_end_turn()
-		get_viewport().set_input_as_handled()
+		_handled()
 	elif key.keycode == KEY_F8:
 		_on_report_bug()
-		get_viewport().set_input_as_handled()
-	elif key.keycode == KEY_ESCAPE and not _override_op.is_empty():
-		_override_disarm()
-		get_viewport().set_input_as_handled()
+		_handled()
+	elif key.keycode == KEY_ESCAPE:
+		## One thing at a time: the inspector, the shortcut list, the open choice (if it can be cancelled), an Override, attackers.
+		if _close_inspector():
+			pass
+		elif _shortcut_help != null:
+			_toggle_shortcut_help()
+		elif _choice_dialog != null and _choice_dialog.press_cancel():
+			pass
+		elif not _override_op.is_empty():
+			_override_disarm()
+		elif _in_attack_mode() and not _pending_attackers.is_empty():
+			_pending_attackers.clear()
+			_set_status("Attackers cleared.")
+			_refresh()
+		else:
+			return
+		_handled()
+	elif key.keycode == KEY_A and not key.ctrl_pressed:
+		_on_attack()
+		_handled()
+	elif key.keycode == KEY_I and not key.ctrl_pressed:
+		_inspect(str(_board().selected_id) if _board() != null else "")
+		_handled()
+	elif key.keycode == KEY_F1:
+		_toggle_shortcut_help()
+		_handled()
 	elif key.keycode == KEY_F3 and DEBUG_MATCH:
 		_show_debug = not _show_debug
 		if debug_label:
 			debug_label.visible = _show_debug
 		_refresh_debug()
-		get_viewport().set_input_as_handled()
+		_handled()
 
 func _on_dice() -> void:
 	if dice_overlay:
@@ -2968,7 +3207,7 @@ func _open_card_menu(oid: int, entries: Array, title: String, sub: String = "") 
 	var options: Array = []
 	for i in entries.size():
 		var en: Dictionary = entries[i]
-		options.append({"value": i, "label": str(en.label), "detail": str(en.detail)})
+		options.append({"value": i, "label": str(en.label), "detail": str(en.detail), "disabled": bool(en.get("disabled", false))})
 	_choice_dialog = ChoiceDialog.new()
 	_choice_dialog.signature = "menu:%d:%d" % [oid, entries.size()]
 	add_child(_choice_dialog)
@@ -3068,6 +3307,10 @@ func _update_prompts() -> void:
 		_choice_dialog.queue_free()
 	_choice_dialog = ChoiceDialog.new()
 	_choice_dialog.signature = want_sig
+	## Choosing a target: the list docks at the side and the legal targets glow on the table (click one there, or in the list).
+	_choice_dialog.docked = kind == "target"
+	if kind == "target" and _targeting.size() > (1 if _targeting.has("targeting") else 0):
+		sub = (sub + "\n" if sub != "" else "") + "Legal targets glow red on the table: click one there or here."
 	add_child(_choice_dialog)
 	_choice_dialog.show_choices(title, sub, options, cancel_text, faces)
 	_choice_dialog.option_hovered.connect(_on_dialog_option_hover)
@@ -3122,6 +3365,11 @@ func _on_choice_picked(value: Variant, kind: String) -> void:
 			var r2: SubmitResult = session.choose_target(int(value))
 			_refresh()
 			_set_status(r2.error if not r2.ok else "Target chosen.")
+		"cost":
+			session.last_error = ""
+			session.answer_prompt(session.you_seat, "cost", value)
+			_refresh()
+			_set_status(session.last_error if session.last_error != "" else "Chosen.")
 		"decision":
 			var dec: PlayerDecision = session.engine.state.pending_decision as PlayerDecision
 			if dec != null and dec.kind == &"OPTIONAL_YES_NO":
@@ -3139,6 +3387,10 @@ func _on_choice_cancelled(kind: String) -> void:
 	match kind:
 		"target":
 			session.cancel_target()
+			_refresh()
+			_set_status("Cancelled.")
+		"cost":
+			session.answer_prompt(session.you_seat, "cost", null)
 			_refresh()
 			_set_status("Cancelled.")
 		"decision":
@@ -3938,11 +4190,12 @@ func _net_card_menu(kind: String, oid: int, index: int, player_id: int) -> void:
 	var obj: GameObject = session.engine.state.objects.get(oid)
 	var zone_battlefield: bool = obj != null and obj.zone == EngineEnums.ZoneId.BATTLEFIELD
 	var plain_only: bool = menu.size() == 1 and str((menu[0] as Dictionary).kind) == "cast" and (menu[0] as Dictionary).extra.is_empty()
-	var ask: bool = menu.size() > 1 or (menu.size() == 1 and not plain_only and not zone_battlefield)
+	var one_usable: bool = menu.size() == 1 and not bool((menu[0] as Dictionary).get("disabled", false))
+	var ask: bool = menu.size() > 1 or (menu.size() == 1 and not plain_only and not zone_battlefield) or (zone_battlefield and menu.size() == 1 and not one_usable)
 	if ask:
 		var entries: Array = []
 		for en in menu:
-			entries.append({"label": str(en.label), "detail": str(en.detail)})
+			entries.append({"label": str(en.label), "detail": str(en.detail), "disabled": bool((en as Dictionary).get("disabled", false))})
 		var name_s := "Card"
 		if obj != null and obj.definition is CardDefinition:
 			name_s = (obj.definition as CardDefinition).name
@@ -4306,7 +4559,13 @@ func _on_chip_input(ev: InputEvent, cid: String) -> void:
 			_last_chip_click = {"id": "", "t": 0}
 			_on_card_double_click.call_deferred(cid)
 	elif mb.button_index == MOUSE_BUTTON_RIGHT:
-		_on_card_right_click.call_deferred(cid)
+		_open_card_context.call_deferred(cid)
+
+
+func _on_hand_chip_input(ev: InputEvent, cid: String) -> void:
+	var mb := ev as InputEventMouseButton
+	if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
+		_open_card_context.call_deferred(cid)
 
 
 ## Double-click one of your creatures that can attack: it joins the attack (no menu, no confirmation). The first one
@@ -4337,25 +4596,219 @@ func _on_card_double_click(cid: String) -> void:
 	_on_attack_click(cid)
 
 
-## Right-click a creature while attackers are picked: Attack with them, or clear the choice.
-func _on_card_right_click(cid: String) -> void:
-	if not _in_attack_mode():
+# Right-click menu and the inspector ---------------------------------------------------------------------------------------
+
+const CTX_INSPECT := 9000
+const CTX_PLAY_LAND := 9001
+const CTX_GUEST_PLAY := 9002
+const CTX_TARGET := 9003
+const CTX_ATTACK := 9004
+const CTX_CLEAR_ATTACK := 9005
+const CTX_TOGGLE_ATTACK := 9006
+
+
+func _is_yours(cid: String) -> bool:
+	var v = _board()
+	if v == null:
+		return false
+	for key in ["hand", "creatures", "noncreatures", "lands", "command"]:
+		if _card_in(v.you.get(key, []), cid):
+			return true
+	return false
+
+
+## The entries of a card's menu (GameSession.card_menu), at the host (a guest asks the host). Another player's card offers only
+## what you may do with it ("Any player may activate this ability").
+func _menu_for(cid: String) -> Array:
+	if session == null or session.engine == null or _is_guest():
+		return []
+	return session.card_menu(int(cid))
+
+
+## Right-click a card: its menu. Inspect it; every way to play or use it (greyed out, with the reason as the tooltip, when it
+## can't be used now); choose it while a target is being chosen; attack or clear attackers while picking them.
+func _open_card_context(cid: String) -> void:
+	var menu := _card_context_menu(cid)
+	if menu == null:
 		return
-	var menu := PopupMenu.new()
-	var n := _pending_attackers.size()
-	menu.add_item("Attack with %d creature%s" % [n, "" if n == 1 else "s"], 0)
-	menu.set_item_disabled(0, n == 0)
-	menu.add_item("Clear attackers", 1)
-	menu.id_pressed.connect(func(id: int) -> void:
-		if id == 0:
-			_confirm_attack()
-		else:
-			_pending_attackers.clear()
-			_refresh()
-	)
 	menu.popup_hide.connect(menu.queue_free)
 	add_child(menu)
 	menu.popup(Rect2i(Vector2i(get_global_mouse_position()), Vector2i.ZERO))
+
+
+## The menu itself (not shown yet): null when the card isn't on the table.
+func _card_context_menu(cid: String) -> PopupMenu:
+	var v = _board()
+	var card: Dictionary = v.find_card(cid) if v != null else {}
+	if card.is_empty():
+		return null
+	var menu := PopupMenu.new()
+	menu.add_separator(str(card.get("name", "Card")))
+	if _targeting.has(cid):
+		menu.add_item("Choose as the target", CTX_TARGET)
+	menu.add_item("Inspect   (I)", CTX_INSPECT)
+	var entries := _menu_for(cid)
+	var yours := _is_yours(cid)
+	if yours and _is_guest() and _targeting.is_empty():
+		menu.add_item("Play or use…", CTX_GUEST_PLAY)
+	if yours and not _is_guest() and str(card.get("zone", "")) == "hand" and str(card.get("kind", "")) == "land":
+		menu.add_item("Play this land", CTX_PLAY_LAND)
+	if not entries.is_empty() and _targeting.is_empty():
+		menu.add_separator("Play or use")
+		for i in entries.size():
+			var e: Dictionary = entries[i]
+			var label := str(e.get("label", ""))
+			if label.length() > 72:
+				label = label.substr(0, 70) + "…"
+			menu.add_item(label, i)
+			var idx := menu.get_item_index(i)
+			menu.set_item_tooltip(idx, str(e.get("detail", "")))
+			menu.set_item_disabled(idx, bool(e.get("disabled", false)))
+	if _in_attack_mode() and _card_in(v.you.get("creatures", []), cid):
+		menu.add_separator("Attack")
+		menu.add_item("Take out of the attack" if _pending_attackers.has(cid) else "Add to the attack", CTX_TOGGLE_ATTACK)
+		var n := _pending_attackers.size()
+		menu.add_item("Attack with %d creature%s   (A)" % [n, "" if n == 1 else "s"], CTX_ATTACK)
+		menu.set_item_disabled(menu.get_item_index(CTX_ATTACK), n == 0)
+		menu.add_item("Clear attackers", CTX_CLEAR_ATTACK)
+	menu.id_pressed.connect(func(id: int) -> void: _on_card_context(id, cid, entries))
+	return menu
+
+
+## F1: the keyboard and mouse shortcuts, in a panel at the top of the table (it doesn't block the board; F1 or Esc closes it).
+func _toggle_shortcut_help() -> void:
+	if _shortcut_help != null:
+		_shortcut_help.queue_free()
+		_shortcut_help = null
+		return
+	var wrap := CenterContainer.new()
+	wrap.set_anchors_and_offsets_preset(PRESET_TOP_WIDE)
+	wrap.offset_top = 70
+	wrap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	wrap.z_index = 95
+	var panel := PanelContainer.new()
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color(0.035, 0.065, 0.06, 0.96)
+	st.border_color = GOLD
+	st.set_border_width_all(2)
+	st.set_corner_radius_all(10)
+	st.content_margin_left = 18
+	st.content_margin_right = 18
+	st.content_margin_top = 12
+	st.content_margin_bottom = 12
+	panel.add_theme_stylebox_override("panel", st)
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 18)
+	grid.add_theme_constant_override("v_separation", 6)
+	var title := Label.new()
+	title.text = "Shortcuts"
+	title.add_theme_color_override("font_color", GOLD)
+	title.add_theme_font_size_override("font_size", 18)
+	grid.add_child(title)
+	var hint := Label.new()
+	hint.text = "F1 or Esc to close"
+	hint.add_theme_color_override("font_color", MUTED)
+	grid.add_child(hint)
+	for row in SHORTCUTS:
+		var k := Label.new()
+		k.text = str(row[0])
+		k.add_theme_color_override("font_color", GOLD)
+		grid.add_child(k)
+		var what := Label.new()
+		what.text = str(row[1])
+		grid.add_child(what)
+	panel.add_child(grid)
+	wrap.add_child(panel)
+	add_child(wrap)
+	_shortcut_help = wrap
+
+
+func _on_card_context(id: int, cid: String, entries: Array) -> void:
+	match id:
+		CTX_INSPECT:
+			_inspect(cid)
+		CTX_PLAY_LAND:
+			_on_hand_card(cid)
+		CTX_GUEST_PLAY:
+			_client_net("menu", {"id": int(cid)})
+		CTX_TARGET:
+			_on_choice_picked(int(cid), "target")
+		CTX_ATTACK:
+			_confirm_attack()
+		CTX_CLEAR_ATTACK:
+			_pending_attackers.clear()
+			_refresh()
+		CTX_TOGGLE_ATTACK:
+			_on_attack_click(cid)
+		_:
+			if id >= 0 and id < entries.size():
+				_menu_entries = entries
+				_menu_oid = int(cid)
+				_on_menu_picked(id)
+
+
+## Look at a card closely in the docked side panel (CardInspector); the battlefield stays visible and clickable.
+func _inspect(cid: String) -> void:
+	var v = _board()
+	var card: Dictionary = v.find_card(cid) if v != null and cid != "" else {}
+	if card.is_empty():
+		_set_status("Select a card first (click it), then press I.")
+		return
+	if _inspector == null:
+		_inspector = CardInspector.new()
+		add_child(_inspector)
+		_inspector.closed.connect(func() -> void: _close_inspector())
+		_inspector.action_picked.connect(_on_inspector_action)
+	_fill_inspector(card)
+
+
+var _inspector_actions: Array = []
+
+
+func _fill_inspector(card: Dictionary) -> void:
+	var cat := _catalog()
+	var face: Control = null
+	var tex: Texture2D = cat.texture_for(card, "normal") if cat != null and CardFaceScript.mode(card) == CardFaceScript.MODE_ART else null
+	if tex != null:
+		var art := TextureRect.new()
+		art.texture = tex
+		art.custom_minimum_size = Vector2(250, 350)
+		art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		face = art
+	else:
+		face = _make_card_face(card, Vector2(250, 350))
+	_inspector_actions = _menu_for(str(card.get("id", "")))
+	_inspector.show_card(card, face, _inspector_actions)
+
+
+## Keeps the inspector in step with the board (counters, abilities that became usable); closes it when the card is gone.
+func _refresh_inspector() -> void:
+	if _inspector == null:
+		return
+	var v = _board()
+	var card: Dictionary = v.find_card(_inspector.card_id) if v != null else {}
+	if card.is_empty():
+		_close_inspector()
+	else:
+		_fill_inspector(card)
+
+
+func _on_inspector_action(idx: int) -> void:
+	if idx < 0 or idx >= _inspector_actions.size() or _inspector == null:
+		return
+	_menu_entries = _inspector_actions
+	_menu_oid = int(_inspector.card_id)
+	_on_menu_picked(idx)
+
+
+func _close_inspector() -> bool:
+	if _inspector == null:
+		return false
+	_inspector.queue_free()
+	_inspector = null
+	return true
 
 
 ## The inside of a life box: a panel that shades from a lighter top to a darker bottom in the player's colour, so the
@@ -4492,7 +4945,7 @@ func _pile_card(card: Dictionary, is_you: bool) -> Control:
 	var cid := str(card.get("id", ""))
 	var playable := false
 	if is_you and session != null and session.engine != null and not _is_guest():
-		playable = not session.card_menu(int(cid)).is_empty()
+		playable = session.can_use(int(cid))
 	var frame := Panel.new()
 	frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	frame.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -4510,6 +4963,8 @@ func _pile_card(card: Dictionary, is_you: bool) -> Control:
 		b.tooltip_text = "You can play this from here. Click to choose how."
 	if is_you:
 		b.pressed.connect(_on_pile_card_clicked.bind(cid))
+	## Right-click: inspect it (and its menu, for your own cards).
+	b.gui_input.connect(_on_hand_chip_input.bind(cid))
 	return b
 
 

@@ -208,6 +208,9 @@ func from_spec(spec: Dictionary) -> CardDefinition:
 	var rules: Array = spec.get("rules", [])
 	if not rules.is_empty():
 		d.oracle_text = (d.oracle_text + "\n" + "\n".join(PackedStringArray(rules))).strip_edges()
+	## Quoted rules, and keywords that are abilities of their own (decayed: "when it attacks, sacrifice it at end of combat").
+	## (prowess too: "a 1/1 blue and red Otter creature token with prowess", CR 702.108)
+	if not rules.is_empty() or d.keywords.has("Decayed") or d.keywords.has("Prowess"):
 		d.abilities = OracleIr.translate_permanent(d)
 	return d
 

@@ -89,9 +89,12 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 	var base: ManaCost = ManaCost.for_card(def.mana_cost, int(def.cmc))
 	match mode:
 		"flashback":
-			if not kw.has("flashback") or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
+			## (or flashback granted until end of turn, its cost equal to the card's mana cost: Snapcaster Mage)
+			var granted_fb := int(obj.marks.get("flashback_turn", -1)) == engine.state.turn_number
+			if (not kw.has("flashback") and not granted_fb) or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
 				return _fail(out, "can't flash this back")
-			base = _cost(str(kw.flashback))
+			if kw.has("flashback"):
+				base = _cost(str(kw.flashback))
 		"escape":
 			if not kw.has("escape") or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
 				return _fail(out, "can't escape")
@@ -526,6 +529,21 @@ func _additional_costs(pid: int, obj: GameObject, def: CardDefinition, kw: Dicti
 			_fail(out, "not enough life")
 			return
 		out.life = int(out.life) + int(kw.additional_life)
+	## "As an additional cost to cast this spell, exile a creature card from your graveyard." (CR 118.8): the least valuable match.
+	if kw.has("additional_exile_gy"):
+		var gwhat := str(kw.additional_exile_gy.what)
+		var gneed := int(kw.additional_exile_gy.n)
+		var gpool: Array = []
+		for gid in _zone_ids(EngineEnums.ZoneId.GRAVEYARD, pid):
+			var go := _obj(int(gid))
+			## (a card in a graveyard: its printed types)
+			if go != null and int(gid) != obj.object_id and _def(go) != null and (gwhat == "" or _def(go).type_line.to_lower().contains(gwhat) or _matches_word(go, gwhat)):
+				gpool.append(int(gid))
+		gpool.sort_custom(func(a, b) -> bool: return _value_of(int(a)) < _value_of(int(b)))
+		if gpool.size() < gneed:
+			_fail(out, "needs %d %scard%s in your graveyard to exile" % [gneed, (gwhat + " ") if gwhat != "" else "", "" if gneed == 1 else "s"])
+			return
+		out.exile_ids = (out.exile_ids as Array) + gpool.slice(0, gneed)
 
 
 func _matches_word(o: GameObject, what: String) -> bool:
@@ -900,6 +918,8 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 			out.append(_opt("Cast %s (aftermath) %s" % [def.other_half.name, def.other_half.mana_cost], "Exiled afterwards", {"mode": "aftermath"}))
 		if kw.has("flashback"):
 			out.append(_opt("Flashback %s" % str(kw.flashback), "Exiled afterwards", {"mode": "flashback"}))
+		elif int(obj.marks.get("flashback_turn", -1)) == engine.state.turn_number:
+			out.append(_opt("Flashback %s" % def.mana_cost, "Given flashback this turn; exiled afterwards", {"mode": "flashback"}))
 		if kw.has("escape"):
 			out.append(_opt("Escape %s" % str(kw.escape.cost), "Exile %d other cards from your graveyard" % int(kw.escape.n), {"mode": "escape"}))
 		if kw.has("retrace"):
@@ -913,6 +933,9 @@ func _may_cast_from_graveyard(obj: GameObject, def: CardDefinition) -> bool:
 	if def.is_land():
 		return false
 	if int(obj.marks.get("graveyard_cast_turn", -1)) == engine.state.turn_number:
+		return true
+	## "You may cast creature spells from your graveyard." on a permanent its owner controls.
+	if engine.can_play_from_graveyard(obj.owner_id, obj):
 		return true
 	for a in def.abilities:
 		if a is Ability and (a as Ability).kind == &"STATIC" and (a as Ability).static_spec.has("cast_from_graveyard_if"):
@@ -1150,6 +1173,9 @@ func pay_extras(pid: int, plan_dict: Dictionary, covered: Dictionary) -> void:
 		var so := _obj(int(sv))
 		if so != null:
 			_note_paid(plan_dict, so.object_id)
+			## "Fling deals damage equal to the sacrificed creature's power" / "... gain life equal to its toughness": as it was sacrificed.
+			plan_dict["sacrificed_power"] = int(plan_dict.get("sacrificed_power", 0)) + engine.power_of(so)
+			plan_dict["sacrificed_toughness"] = int(plan_dict.get("sacrificed_toughness", 0)) + engine.toughness_of(so)
 			engine.state.zones.move(so.object_id, EngineEnums.ZoneId.GRAVEYARD, so.owner_id)
 	for rid in plan_dict.get("return_ids", []):
 		var ro := _obj(int(rid))
@@ -1595,6 +1621,8 @@ func submit_special(action: GameAction) -> SubmitResult:
 			if engine.triggers != null:
 				engine.triggers.on_cycled(engine, obj, pid)
 				engine.triggers.fire_player_event(engine, "CYCLED", pid, {object_id = obj.object_id})
+				## "Whenever a player cycles a card" / "... an opponent cycles a card" (Stoic Champion)
+				engine.triggers.fire_any_player_event(engine, "PLAYER_CYCLED", pid, {object_id = obj.object_id})
 		"suspend":
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("suspend") or not engine._timing_ok_to_cast(pid, obj):
 				r.error = "can't suspend that"
@@ -2038,15 +2066,25 @@ func ward_of(o: GameObject) -> Dictionary:
 func check_ward(entry: StackEntry) -> void:
 	if entry == null:
 		return
+	var seen := {}
 	for tid in entry.targets:
 		var t := _obj(int(tid))
-		## "When ~ becomes the target of a spell or ability, sacrifice it." / "... an opponent controls, ..." (CR 603.2).
-		if t != null and t.zone == EngineEnums.ZoneId.BATTLEFIELD and engine.triggers != null:
+		## "When ~ becomes the target of a spell or ability, sacrifice it." / "... an opponent controls, ..." / "Whenever ~ becomes
+		## the target of a spell, ..." / "... a spell or ability you control for the first time each turn" (valiant) (CR 603.2):
+		## once per spell or ability, however many of its targets it is.
+		if t != null and t.zone == EngineEnums.ZoneId.BATTLEFIELD and engine.triggers != null and not seen.has(t.object_id):
+			seen[t.object_id] = true
 			engine.triggers.on_becomes_target(engine, t, entry.controller_id)
 			for tab in engine.triggers._triggered(engine, t, "BECOMES_TARGET"):
-				if bool((tab as Ability).trigger.get("opp_only", false)) and t.controller_id == entry.controller_id:
+				var trg: Dictionary = (tab as Ability).trigger
+				if bool(trg.get("opp_only", false)) and t.controller_id == entry.controller_id:
 					continue
-				engine.triggers._put_trigger(engine, t, tab as Ability, {"controller_of_source": entry.controller_id})
+				if bool(trg.get("spell_only", false)) and entry.kind != StackEntry.Kind.SPELL:
+					continue
+				var by := str(trg.get("by", "ANY"))
+				if (by == "YOU" and entry.controller_id != t.controller_id) or (by == "OPPONENT" and entry.controller_id == t.controller_id):
+					continue
+				engine.triggers._put_trigger(engine, t, tab as Ability, {"controller_of_source": entry.controller_id, "object_id": t.object_id, "player_id": entry.controller_id})
 		if t == null or t.zone != EngineEnums.ZoneId.BATTLEFIELD or t.controller_id == entry.controller_id:
 			continue
 		var w := ward_of(t)
@@ -2197,6 +2235,7 @@ func on_new_turn() -> void:
 		p.life_gained_this_turn = 0
 		p.life_lost_this_turn = 0
 		p.permanents_left_this_turn = 0
+		p.mana_spent_spells_turn = 0
 		p.spells_this_turn = []
 
 
@@ -2214,11 +2253,16 @@ func _day_night_turn() -> void:
 		return
 	var prev := (st.active_player_id - 1 + n) % n
 	var cast := (st.players[prev].spells_this_turn as Array).size()
+	var was := st.day_night
 	if st.day_night == "day" and cast == 0:
 		st.day_night = "night"
 	elif st.day_night == "night" and cast >= 2:
 		st.day_night = "day"
 	sync_day_night()
+	## "Whenever day becomes night or night becomes day" (CR 726.2): each player's permanents that watch it.
+	if st.day_night != was and engine.triggers != null:
+		for pid in n:
+			engine.triggers.fire_player_event(engine, "DAY_NIGHT_CHANGED", pid, {})
 
 
 func _bound_permanents() -> Array:
@@ -2289,6 +2333,8 @@ func with_goaded(pid: int, ids: Array, legal: Array) -> Array:
 	var out := ids.duplicate()
 	for oid in legal:
 		var o := _obj(int(oid))
-		if o != null and not o.goaded_by.is_empty() and not out.has(int(oid)):
+		## Goaded (CR 701.15b) by an effect, or by an Aura on it: "Enchanted creature gets +2/+2 and is goaded." (Psychic Impetus)
+		var by_aura := o != null and engine.layers != null and not engine.layers.attached_specs(engine.state, o, "goaded").is_empty()
+		if o != null and (not o.goaded_by.is_empty() or by_aura) and not out.has(int(oid)):
 			out.append(int(oid))
 	return out

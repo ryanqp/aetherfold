@@ -1,9 +1,11 @@
 {
-  "built_at": "2026-10-09T16:30:40",
+  "built_at": "2026-11-22T23:49:37",
   "built_by": "tools/build_catalog.gd",
   "bulk_type": "oracle_cards",
-  "card_count": 34896,
-  "multi_face_cards": 889,
+  "card_count": 35631,
+  "carried_over": 216,
+  "from_bulk": 35415,
+  "multi_face_cards": 891,
   "skipped_layouts": [
     "art_series",
     "token",

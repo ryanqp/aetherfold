@@ -33,7 +33,11 @@ func _initialize() -> void:
 			if not l.begins_with("•"):
 				continue
 			var rd := OracleIr.new()
-			if rd._read_effects(l.substr(1).strip_edges()):
+			var btext := l.substr(1).strip_edges()
+			var named := OracleIr._match("^[A-Z][A-Za-z' ,!?-]{0,40} — (.+)$", btext)
+			if named != null:
+				btext = named.get_string(1)
+			if rd._read_effects(btext):
 				continue
 			var key := RegEx.create_from_string("\\d+").sub(RegEx.create_from_string("\\{[^}]*\\}").sub(l.substr(1).strip_edges(), "{M}", true), "N", true)
 			freq[key] = int(freq.get(key, 0)) + 1

@@ -19,6 +19,8 @@ var sets_toughness: bool = false
 var set_toughness: int = 0
 ## Layer 6.
 var add_keywords: PackedStringArray = PackedStringArray()
+## Layer 6: keywords lost ("Target creature loses flying until end of turn"), in timestamp order with the grants (CR 613.7).
+var remove_keywords: PackedStringArray = PackedStringArray()
 var gain_ability_ids: Array = []
 
 ## Layer 4: card types added (a crewed Vehicle becomes an artifact creature).

@@ -206,9 +206,13 @@ static func _move_counters(engine: RulesEngine, entry: StackEntry, p: Dictionary
 	if t == null or not engine.is_creature_now(t):
 		return
 	var had: Dictionary = entry.ctx.get("counters", {})
-	var n := int(had.get(str(p.get("name", "+1/+1")), 0))
-	if n > 0:
-		t.counters["+1/+1"] = int(t.counters.get("+1/+1", 0)) + n
+	var cname := str(p.get("name", "+1/+1"))
+	## "When ~ dies, put its counters on target creature you control." (Star Pupil): every kind it had (last known, CR 608.2h).
+	## Counters are put on through the usual replacements (Hardened Scales, Doubling Season: CR 614.1a).
+	for k in (had.keys() if cname == "ALL" else [cname]):
+		var n := int(had.get(k, 0))
+		if n > 0:
+			engine.add_counters(t, str(k), n)
 
 
 ## Graft (CR 702.58a): you may move a +1/+1 counter from this onto the creature that entered.
@@ -607,6 +611,9 @@ static func transform(engine: RulesEngine, obj: GameObject) -> void:
 		obj.front_def = d
 		obj.definition = d.back_face
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, obj.controller_id, {object_id = obj.object_id, transformed = true})
+	## "When this creature enters or transforms into ~" (CR 701.28): the face it became triggers.
+	if engine.triggers != null:
+		engine.triggers.fire_object_event(engine, "TRANSFORMED", obj, {object_id = obj.object_id, player_id = obj.controller_id})
 
 
 ## Monstrosity N (CR 701.37a). "When ~ becomes monstrous" triggers.

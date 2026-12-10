@@ -62,9 +62,16 @@ static func slot_hostile(slot: Dictionary, fallback: bool) -> bool:
 	return fallback
 
 
-## False when any effect is clearly helpful to its target (gain life, a pump that doesn't shrink).
+## False when any effect is clearly helpful to its target (gain life, a pump that doesn't shrink). Only the effects that act
+## on a target count when some do: in "target player loses 1 life and you gain 1 life" (Blood Artist) the gain is yours and
+## the target is the one who loses.
 static func effects_hostile(effects: Array) -> bool:
-	for fx in effects:
+	var aimed: Array = []
+	for fx0 in effects:
+		var f0 := fx0 as AbilityEffect
+		if f0 != null and f0.params.has("target"):
+			aimed.append(f0)
+	for fx in (aimed if not aimed.is_empty() else effects):
 		var f := fx as AbilityEffect
 		if f == null:
 			continue
@@ -126,15 +133,43 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 				if o0 != null and engine.is_creature_now(o0) and (not (q0 is Dictionary) or Query._matches(o0, src_o, q0)) and not _cant_be_targeted(engine, o0, src):
 					out.append(o0.object_id)
 		return out
+	## "Counter target activated or triggered ability" (Stifle, CR 701.6b): an ability on the stack. query: activated / triggered
+	## (which kinds), opponents (only abilities an opponent controls). Mana abilities never use the stack (CR 605.3a).
+	if kind == "ABILITY_ON_STACK":
+		var aq: Variant = query.get("query", {})
+		var want_act := true
+		var want_trig := true
+		var opp_only := false
+		if aq is Dictionary:
+			want_act = bool((aq as Dictionary).get("activated", true))
+			want_trig = bool((aq as Dictionary).get("triggered", true))
+			opp_only = bool((aq as Dictionary).get("opponents", false))
+		var src_ab: GameObject = engine.state.objects.get(src) if src > 0 else null
+		if engine.state.stack is MagicStack:
+			for ea in (engine.state.stack as MagicStack).entries:
+				var ae := ea as StackEntry
+				if ae == null or ae.source_id == 0:
+					continue
+				if (ae.kind == StackEntry.Kind.ACTIVATED and want_act) or (ae.kind == StackEntry.Kind.TRIGGERED and want_trig):
+					if opp_only and src_ab != null and ae.controller_id == src_ab.controller_id:
+						continue
+					out.append(ae.stack_id)
+		return out
 	if kind == "SPELL_ON_STACK":
 		var spec: Dictionary = {}
 		var qv: Variant = query.get("query", {})
 		if qv is Dictionary:
-			spec = qv
+			spec = (qv as Dictionary).duplicate()
+		## "target instant or sorcery spell you control" / "... an opponent controls": whose spell, by the stack entry's controller.
+		var whose := str(spec.get("stack_controller", ""))
+		spec.erase("stack_controller")
+		var src_sp: GameObject = engine.state.objects.get(src) if src > 0 else null
 		if engine.state.stack is MagicStack:
 			for e in (engine.state.stack as MagicStack).entries:
 				var entry := e as StackEntry
 				if entry == null or entry.kind != StackEntry.Kind.SPELL:
+					continue
+				if whose != "" and src_sp != null and ((whose == "YOU") != (entry.controller_id == src_sp.controller_id)):
 					continue
 				if not spec.is_empty():
 					var spell: GameObject = engine.state.objects.get(entry.object_id)
@@ -192,6 +227,9 @@ static func combat_ok(engine: RulesEngine, obj: GameObject, q: Dictionary) -> bo
 	var want_atk := bool(q.get("attacking", false))
 	var want_blk := bool(q.get("blocking", false))
 	var want_any := bool(q.get("in_combat", false))
+	## "creatures that attacked this turn" (Relentless Assault): declared as an attacker in any combat this turn.
+	if bool(q.get("attacked_this_turn", false)) and obj.attacked_turn != engine.state.turn_number:
+		return false
 	if not (want_atk or want_blk or want_any):
 		return true
 	var cs: CombatState = engine.state.combat as CombatState if engine.state.combat is CombatState else null

@@ -544,3 +544,47 @@ func test_an_import_can_run_on_a_worker_thread() -> void:
 	assert_eq((result.get("unresolved", PackedStringArray()) as PackedStringArray).size(), 0, "all three cards found without the scene tree")
 	assert_eq((result.get("rows", {}) as Dictionary).size(), 3)
 	cat.free()
+
+
+# Printings (the edition a deck list chose: art only) -------------------------------------------------------------------
+
+func test_a_text_list_keeps_the_printing_it_names() -> void:
+	var deck := TextDeckParser.new().parse("1 Sol Ring (C21) 263\n1 Arcane Signet [CMR] 297\n1 Command Tower\nCommander\n1 Krenko, Mob Boss (DDT) 52")
+	var by_name := {}
+	for e in deck.mainboard:
+		by_name[str(e.name)] = e
+	assert_eq(by_name["Sol Ring"].get("printing", {}), {"set": "c21", "collector_number": "263"})
+	assert_eq(by_name["Arcane Signet"].get("printing", {}), {"set": "cmr", "collector_number": "297"})
+	assert_false((by_name["Command Tower"] as Dictionary).has("printing"), "no set given: the default printing")
+	assert_eq((deck.commanders[0] as Dictionary).get("printing", {}), {"set": "ddt", "collector_number": "52"})
+
+
+func test_moxfield_and_archidekt_keep_the_printing() -> void:
+	var mox := MoxfieldImporter.parse({"name": "P", "mainboard": {"Sol Ring": {"quantity": 1, "card": {"name": "Sol Ring", "set": "c21", "cn": "263", "scryfall_id": "91fdb56b-54d5-4272-8319-505ff987fe9b"}}}}, "")
+	assert_eq((mox.mainboard[0] as Dictionary).get("printing", {}), {"set": "c21", "collector_number": "263", "scryfall_id": "91fdb56b-54d5-4272-8319-505ff987fe9b"})
+	var arch := ArchidektImporter.parse({"name": "P", "cards": [{"quantity": 1, "categories": [], "card": {"uid": "91fdb56b-54d5-4272-8319-505ff987fe9b", "collectorNumber": "263", "edition": {"editioncode": "C21"}, "oracleCard": {"name": "Sol Ring"}}}]}, "")
+	assert_eq((arch.mainboard[0] as Dictionary).get("printing", {}), {"set": "c21", "collector_number": "263", "scryfall_id": "91fdb56b-54d5-4272-8319-505ff987fe9b"})
+
+
+func test_a_saved_deck_keeps_its_printings_and_the_game_cards_carry_them() -> void:
+	var deck := TextDeckParser.new().parse("1 Sol Ring (C21) 263")
+	var again := NormalizedDeck.from_dict(deck.to_dict())
+	assert_eq((again.mainboard[0] as Dictionary).get("printing", {}), {"set": "c21", "collector_number": "263"}, "kept through save and load")
+	var list := again.to_deck_list()
+	assert_eq((list.library[0] as Dictionary).get("printing", {}), {"set": "c21", "collector_number": "263"}, "and in the list the game deals from")
+	## On a game object, and still there after a zone change (a new object, the same physical card: CR 400.7).
+	var engine := RulesEngine.new()
+	engine.setup(FormatRules.commander_1v1_table(), 1)
+	var o: GameObject = engine.state.zones.create(0, EngineEnums.ZoneId.HAND, {printing = {"set": "c21", "collector_number": "263"}})
+	var moved: GameObject = engine.state.zones.move(o.object_id, EngineEnums.ZoneId.GRAVEYARD, 0)
+	assert_eq(moved.printing, {"set": "c21", "collector_number": "263"})
+
+
+func test_a_printing_has_its_own_picture_links() -> void:
+	var by_id := TableView.printing_images({"scryfall_id": "91fdb56b-54d5-4272-8319-505ff987fe9b"}, false)
+	assert_eq(str(by_id.get("normal", "")), "https://cards.scryfall.io/normal/front/9/1/91fdb56b-54d5-4272-8319-505ff987fe9b.jpg")
+	assert_true(str(TableView.printing_images({"scryfall_id": "91fdb56b-54d5-4272-8319-505ff987fe9b"}, true).get("normal", "")).contains("/back/"), "the back face")
+	var by_set := TableView.printing_images({"set": "c21", "collector_number": "263"}, false)
+	assert_eq(str(by_set.get("small", "")), "https://api.scryfall.com/cards/c21/263?format=image&version=small")
+	assert_ne(str(by_set.get("cache_id", "")), str(by_id.get("cache_id", "")), "each printing is cached apart")
+	assert_eq(TableView.printing_images({}, false), {}, "no printing: the catalog's picture")

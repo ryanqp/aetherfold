@@ -2,6 +2,12 @@ class_name CostManager
 extends RefCounted
 
 var _state_ref: WeakRef = null
+## The player's own picks for costs that choose ("Sacrifice a creature", "Discard a card", "Tap two untapped Elves you control"):
+## {str(index of the cost in ability.costs): [object ids]}, set by the engine just before pay() and cleared after. A pick that
+## isn't a legal candidate, or the wrong number of them, is ignored and the automatic choice is used instead.
+var picks: Dictionary = {}
+
+const CHOOSING_COSTS := [&"SACRIFICE", &"RETURN_OWN", &"TAP_PERMANENTS", &"UNTAP_PERMANENTS", &"DISCARD"]
 
 
 func bind(state: GameState) -> void:
@@ -58,11 +64,76 @@ func can_pay(obj: GameObject, ability: Ability) -> bool:
 	return true
 
 
+## The costs of `ability` where the player has a real choice to make (more candidates than the cost needs):
+## [{index, kind, need, candidates: [object ids], verb}], in the order the costs are paid. Empty when nothing is to choose.
+func choices(obj: GameObject, ability: Ability) -> Array:
+	var out: Array = []
+	if obj == null or ability == null:
+		return out
+	for i in ability.costs.size():
+		var cost := ability.costs[i] as AbilityCost
+		if cost == null or not (cost.kind in CHOOSING_COSTS):
+			continue
+		var cands := _candidates_for(obj, cost)
+		var need := 1 if cost.kind == &"DISCARD" else _spec_count(str(cost.mana))
+		if cands.size() <= need:
+			continue
+		var ids: Array = []
+		for c in cands:
+			ids.append((c as GameObject).object_id)
+		var verb: String = str({&"SACRIFICE": "sacrifice", &"RETURN_OWN": "return to your hand", &"TAP_PERMANENTS": "tap",
+			&"UNTAP_PERMANENTS": "untap", &"DISCARD": "discard"}.get(cost.kind, "use"))
+		out.append({"index": i, "kind": str(cost.kind), "need": need, "candidates": ids, "verb": verb})
+	return out
+
+
+func _candidates_for(obj: GameObject, cost: AbilityCost) -> Array:
+	match cost.kind:
+		&"SACRIFICE", &"RETURN_OWN":
+			return sacrifice_candidates(obj, str(cost.mana))
+		&"TAP_PERMANENTS":
+			return _untapped_candidates(obj, str(cost.mana))
+		&"UNTAP_PERMANENTS":
+			return _tapped_candidates(obj, str(cost.mana))
+		&"DISCARD":
+			var out: Array = []
+			var st := _state()
+			if st != null and st.zones != null:
+				var hand: Zone = st.zones.get_zone(EngineEnums.ZoneId.HAND, obj.controller_id)
+				if hand != null:
+					for oid in hand.object_ids:
+						var c: GameObject = st.objects.get(oid)
+						if c != null:
+							out.append(c)
+			return out
+	return []
+
+
+## What a choosing cost takes: the player's picks for cost `index` when they are `need` distinct legal candidates, else the
+## automatic choice (the first `need` candidates: tokens and cheap permanents first, see sacrifice_candidates).
+func _chosen(index: int, candidates: Array, need: int) -> Array:
+	var want: Variant = picks.get(str(index), null)
+	if want is Array and (want as Array).size() == need:
+		var by_id := {}
+		for c in candidates:
+			by_id[(c as GameObject).object_id] = c
+		var got: Array = []
+		for w in want:
+			var o: Variant = by_id.get(int(w))
+			if o == null or got.has(o):
+				got = []
+				break
+			got.append(o)
+		if got.size() == need:
+			return got
+	return candidates.slice(0, mini(need, candidates.size()))
+
+
 func pay(obj: GameObject, ability: Ability) -> bool:
 	if not can_pay(obj, ability):
 		return false
-	for c in ability.costs:
-		var cost := c as AbilityCost
+	for ci in ability.costs.size():
+		var cost := ability.costs[ci] as AbilityCost
 		if cost.kind == &"TAP":
 			obj.tapped = true
 		elif cost.kind == &"UNTAP":
@@ -86,31 +157,34 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 				est2.players[obj.controller_id].energy -= int(cost.mana)
 		elif cost.kind == &"DISCARD":
 			var dc := _discard_pick(obj)
+			if picks.has(str(ci)):
+				var dpick := _chosen(ci, _candidates_for(obj, cost), 1)
+				if not dpick.is_empty():
+					dc = dpick[0]
 			var st3 := _state()
 			if dc != null and st3 != null:
 				dc.discarded_turn = st3.turn_number
 				st3.zones.move(dc.object_id, EngineEnums.ZoneId.GRAVEYARD, dc.owner_id)
 		elif cost.kind in [&"SACRIFICE", &"RETURN_OWN"]:
-			var pick := sacrifice_candidates(obj, str(cost.mana))
+			var pick := _chosen(ci, sacrifice_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana)))
 			var st2 := _state()
-			for k in mini(_spec_count(str(cost.mana)), pick.size()):
+			for k in pick.size():
 				if st2 == null:
 					break
 				var victim: GameObject = pick[k]
 				## "X is the sacrificed creature's power" (Ghoulcaller Gisa): remembered for the ability that is being paid for.
 				if victim.definition is CardDefinition:
 					obj.marks["sac_power"] = int(obj.marks.get("sac_power", 0)) + (victim.definition as CardDefinition).power.to_int() + victim.counters.get("+1/+1", 0)
+					obj.marks["sac_toughness"] = int(obj.marks.get("sac_toughness", 0)) + (victim.definition as CardDefinition).toughness.to_int() + victim.counters.get("+1/+1", 0)
 				if cost.kind == &"SACRIFICE":
 					victim.marks["sacrificed"] = true  ## read by "Whenever you sacrifice a ..." (see TriggerManager)
 				st2.zones.move(victim.object_id, EngineEnums.ZoneId.HAND if cost.kind == &"RETURN_OWN" else EngineEnums.ZoneId.GRAVEYARD, victim.owner_id)
 		elif cost.kind == &"UNTAP_PERMANENTS":
-			var untap_list := _tapped_candidates(obj, str(cost.mana))
-			for k3 in mini(_spec_count(str(cost.mana)), untap_list.size()):
-				(untap_list[k3] as GameObject).tapped = false
+			for u in _chosen(ci, _tapped_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
+				(u as GameObject).tapped = false
 		elif cost.kind == &"TAP_PERMANENTS":
-			var tapped := _untapped_candidates(obj, str(cost.mana))
-			for k2 in mini(_spec_count(str(cost.mana)), tapped.size()):
-				(tapped[k2] as GameObject).tapped = true
+			for t in _chosen(ci, _untapped_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
+				(t as GameObject).tapped = true
 	return true
 
 

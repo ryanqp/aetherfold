@@ -244,7 +244,7 @@ func _deal(
 		var n := str(entry.get("name", ""))
 		var c := int(entry.get("count", 1))
 		for _i in c:
-			pool.append(n)
+			pool.append([n, entry.get("printing", {})])
 	var who := "Seat %d" % (player_id + 1)
 	for cn in commander_names:
 		var cmd_def: CardDefinition = db.definition_for(str(cn))
@@ -254,16 +254,19 @@ func _deal(
 		engine.state.zones.create(player_id, EngineEnums.ZoneId.COMMAND, {
 			definition = cmd_def,
 			is_commander = true,
+			printing = list.commander_printings.get(str(cn), {}),
 		})
-	for ln in pool:
-		var def: CardDefinition = db.definition_for(str(ln))
+	for pair in pool:
+		var ln := str(pair[0])
+		var def: CardDefinition = db.definition_for(ln)
 		if def == null:
-			var entry := "%s: %s" % [who, str(ln)]
+			var entry := "%s: %s" % [who, ln]
 			if not missing_cards.has(entry):
 				missing_cards.append(entry)
 			continue
 		engine.state.zones.create(player_id, EngineEnums.ZoneId.LIBRARY, {
 			definition = def,
+			printing = pair[1],
 		})
 	engine.shuffle_library(player_id)
 

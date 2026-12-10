@@ -58,10 +58,21 @@ static func parse(json: Dictionary, source_url: String = "") -> NormalizedDeck:
 			if str(c3) == "commander" or str(c3) == "commanders" or str(c3) == "partner" or premier.has(str(c3)):
 				is_cmd = true
 		if is_cmd:
-			deck.add_commander(n, q)
+			deck.add_commander(n, q, _printing(row))
 		else:
-			deck.add_main(n, q)
+			deck.add_main(n, q, _printing(row))
 	return deck
+
+
+## The printing the deck uses: Archidekt's card has "uid" (the Scryfall id), "collectorNumber" and edition.editioncode.
+static func _printing(row: Dictionary) -> Dictionary:
+	var card: Variant = row.get("card", {})
+	if not (card is Dictionary):
+		return {}
+	var cd: Dictionary = card
+	var ed: Variant = cd.get("edition", {})
+	return NormalizedDeck.clean_printing({"set": (ed as Dictionary).get("editioncode", "") if ed is Dictionary else "",
+		"collector_number": cd.get("collectorNumber", ""), "scryfall_id": cd.get("uid", "")})
 
 
 static func _name_of(row: Dictionary) -> String:

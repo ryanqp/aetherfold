@@ -78,7 +78,8 @@ func active_name() -> String:
 
 
 func find_card(card_id: String) -> Dictionary:
-	for pile in [you.get("hand", []), you.get("lands", []), you.get("creatures", []), you.get("noncreatures", []), you.get("command", []), rival.get("hand", []), rival.get("lands", []), rival.get("creatures", []), rival.get("noncreatures", []), rival.get("command", []), stack]:
+	for pile in [you.get("hand", []), you.get("lands", []), you.get("creatures", []), you.get("noncreatures", []), you.get("command", []), rival.get("hand", []), rival.get("lands", []), rival.get("creatures", []), rival.get("noncreatures", []), rival.get("command", []), stack,
+			you.get("graveyard_cards", []), you.get("exile_cards", []), rival.get("graveyard_cards", []), rival.get("exile_cards", [])]:
 		for card in pile:
 			if str(card.get("id", "")) == card_id:
 				return card
@@ -536,6 +537,8 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 		power = str(snap.get("power", "")) if def != null and creature_now else "",
 		toughness = str(snap.get("toughness", "")) if def != null and creature_now else "",
 		counters = obj.counters.duplicate(),
+		## Its keywords right now (printed and granted, CR 613): the table explains each one on hover and in the inspector.
+		keywords = Array(snap.get("keywords", PackedStringArray())) if on_bf else (Array(def.keywords) if def != null else []),
 		badge = _badge(engine, obj, snap, creature_now) if on_bf else "",
 		is_token = obj.is_token,
 		face_down = obj.face_down,
@@ -562,12 +565,49 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 			d["scryfall_id"] = str(row.get("id", ""))
 			d["cardId"] = str(row.get("oracle_id", d.cardId))
 			var imgs: Variant = row.get("images", {})
+			## A double-faced card with its back face up (transformed, a modal back face): that face's own picture, cached apart
+			## from the front's (the "-back" id keeps the two files separate).
+			var faces: Variant = row.get("faces", [])
+			if faces is Array and (faces as Array).size() >= 2:
+				for fi in range(1, (faces as Array).size()):
+					var face: Variant = (faces as Array)[fi]
+					if face is Dictionary and str((face as Dictionary).get("name", "")) == str(d.name) and (face as Dictionary).get("images") is Dictionary:
+						imgs = (face as Dictionary)["images"]
+						d["scryfall_id"] = str(row.get("id", "")) + "-back%d" % fi
+			## The printing the deck list chose (Moxfield / Archidekt / "(C21) 263" in a text list): its own art.
+			var pimgs := printing_images(obj.printing, str(d["scryfall_id"]).contains("-back"))
+			if not pimgs.is_empty():
+				imgs = pimgs
+				d["scryfall_id"] = str(pimgs.get("cache_id", d["scryfall_id"]))
 			if imgs is Dictionary:
 				d["images"] = imgs
 				d["imageUrl"] = str((imgs as Dictionary).get("normal", (imgs as Dictionary).get("small", "")))
 			if str(d.get("mana_cost", "")) == "" and row.has("mana_cost"):
 				d["mana_cost"] = str(row.get("mana_cost", ""))
 	return d
+
+
+## Picture links for one printing ({set, collector_number, scryfall_id}), and "cache_id" (the file name the art is kept under):
+## with a Scryfall id, Scryfall's image links (front or back face); with only set and number, the API link that answers with
+## the picture (format=image). {} when the printing names neither.
+static func printing_images(printing: Dictionary, back: bool) -> Dictionary:
+	var sid := str(printing.get("scryfall_id", ""))
+	var face := "back" if back else "front"
+	if sid.length() >= 8:
+		var base := "https://cards.scryfall.io/%s/" + face + "/%s/%s/%s.jpg"
+		var out := {"cache_id": "print-%s-%s" % [sid, face]}
+		for v in ["small", "normal", "large", "art_crop"]:
+			out[v] = base % [v, sid.substr(0, 1), sid.substr(1, 1), sid]
+		return out
+	var set_code := str(printing.get("set", "")).uri_encode()
+	var cn := str(printing.get("collector_number", "")).uri_encode()
+	if set_code == "" or cn == "":
+		return {}
+	var api := "https://api.scryfall.com/cards/%s/%s?format=image&version=%s" + ("&face=back" if back else "")
+	var out2 := {"cache_id": "print-%s-%s-%s" % [set_code, cn, face]}
+	for v2 in ["small", "normal", "large", "art_crop"]:
+		out2[v2] = api % [set_code, cn, v2]
+	return out2
 
 
 ## A short line drawn on a permanent: loyalty, counters, current P/T and what it is attached to or marked with.
@@ -592,6 +632,9 @@ static func _badge(engine: RulesEngine, obj: GameObject, snap: Dictionary, creat
 			parts.append("on %s" % (host.definition as CardDefinition).name)
 	if obj.face_down:
 		parts.append("face down")
+	## "As ~ enters, choose a card name" (Pithing Needle): the name is public.
+	if obj.chosen_name != "":
+		parts.append("Named: %s" % obj.chosen_name)
 	for flag in engine.designations(obj):
 		parts.append(str(flag))
 	return "  ".join(parts).strip_edges()
@@ -758,7 +801,9 @@ static func _exile_cards(engine: RulesEngine, player_id: int, cat: Object) -> Ar
 ## "You may look at the top card of your library any time." / "Play with the top card of your library revealed." (Courser of Kruphix,
 ## Oracle of Mul Daya, Future Sight ...): the top card as a card dict while the player has such a permanent, else {}.
 static func _revealed_top(engine: RulesEngine, player_id: int, cat: Object) -> Dictionary:
-	if not _top_is_public(engine, player_id) and not _has_top_text(engine, player_id, "you may look at the top card of your library any time"):
+	## (also when its owner may play it from there: "You may play lands from the top of your library")
+	if not _top_is_public(engine, player_id) and not _has_top_text(engine, player_id, "you may look at the top card of your library any time") \
+			and engine.play_from_top_permissions(player_id).is_empty():
 		return {}
 	var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, player_id)
 	if lib == null or lib.object_ids.is_empty():

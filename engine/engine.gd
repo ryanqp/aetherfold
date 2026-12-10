@@ -34,6 +34,8 @@ var _cast_from_command: bool = false
 var manual_draw_seats: Array = []
 var _act_ability_id: StringName = &""
 var _act_paying: bool = false
+## The player's picks for the activated ability's choosing costs (GameAction extra "cost_picks", see CostManager.picks).
+var _act_cost_picks: Dictionary = {}
 ## The spell or ability whose cost is being checked or paid: spend-restricted mana ("only to cast a Dinosaur spell")
 ## is usable only toward it. `_afford_ctx` covers the "could I pay for it?" questions asked before casting.
 var _afford_ctx: GameObject = null
@@ -82,6 +84,7 @@ func setup(rules: FormatRules, seed: int = 1) -> void:
 	state.zones.bind(state)
 	state.zones.setup(rules.player_count)
 	state.zones.lki_fn = Callable(self, "_lki")
+	state.zones.counter_fn = Callable(self, "counters_to_put")
 	state.stack = MagicStack.new()
 	mana = ManaManager.new()
 	mana.bind(state)
@@ -173,13 +176,41 @@ func legal_actions(player_id: int) -> Array:
 					xa.player_id = player_id
 					xa.object_id = int(xid)
 					out.append(xa)
-	for zone_id in [EngineEnums.ZoneId.HAND, EngineEnums.ZoneId.COMMAND, EngineEnums.ZoneId.EXILE]:
+		## "You may play lands from the top of your library." (Courser of Kruphix)
+		var tlib: Zone = state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, player_id)
+		if tlib != null and not tlib.object_ids.is_empty():
+			var tlo: GameObject = state.objects.get(int(tlib.object_ids[0]))
+			if tlo != null and _is_land(tlo) and can_play_from_top(player_id, tlo):
+				var tla := GameAction.new()
+				tla.kind = GameAction.Kind.PLAY_LAND
+				tla.player_id = player_id
+				tla.object_id = tlo.object_id
+				out.append(tla)
+		## "You may play lands from your graveyard." (Crucible of Worlds)
+		if not play_from_top_permissions(player_id, "play_from_graveyard").is_empty():
+			var glz: Zone = state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, player_id)
+			for glid in (glz.object_ids if glz != null else []):
+				var glo: GameObject = state.objects.get(glid)
+				if glo != null and _is_land(glo) and can_play_from_graveyard(player_id, glo):
+					var gla := GameAction.new()
+					gla.kind = GameAction.Kind.PLAY_LAND
+					gla.player_id = player_id
+					gla.object_id = glo.object_id
+					out.append(gla)
+	## (graveyard casts, including "you may cast creature spells from your graveyard", come from the cast options below)
+	for zone_id in [EngineEnums.ZoneId.HAND, EngineEnums.ZoneId.COMMAND, EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.LIBRARY]:
 		var z: Zone = state.zones.get_zone(zone_id, player_id)
 		if z == null:
 			continue
-		for oid in z.object_ids:
+		## (the library: only its top card, and only with a "cast ... from the top of your library" permission)
+		var zids: Array = z.object_ids
+		if zone_id == EngineEnums.ZoneId.LIBRARY:
+			zids = [] if z.object_ids.is_empty() else [z.object_ids[0]]
+		for oid in zids:
 			var obj: GameObject = state.objects.get(oid)
 			if obj == null or _is_land(obj) or _cast_forbidden(obj):
+				continue
+			if obj.zone == EngineEnums.ZoneId.LIBRARY and not can_play_from_top(player_id, obj):
 				continue
 			if obj.zone == EngineEnums.ZoneId.EXILE and not can_play_from_exile(player_id, obj):
 				## Foretold, plotted, warped and airbent cards are cast from exile in their own mode.
@@ -206,6 +237,9 @@ func legal_actions(player_id: int) -> Array:
 						sc.object_id = obj.object_id
 						sc.extra = (so.extra as Dictionary).duplicate()
 						out.append(sc)
+				continue
+			## CR 601.2c: a spell that needs a target can't be cast when there is nothing legal to target.
+			if _missing_required_target(obj):
 				continue
 			var c := GameAction.new()
 			c.kind = GameAction.Kind.CAST_SPELL
@@ -234,6 +268,22 @@ func legal_actions(player_id: int) -> Array:
 		dec.extra = {attackers = _legal_attacker_ids(player_id)}
 		out.append(dec)
 	return out
+
+
+## True when the card's spell ability has a required target slot (not "up to") with no legal choice right now, so a plain cast
+## of it would stop at choosing targets (CR 601.2c). Modal spells (targets inside their modes) are not judged here.
+func _missing_required_target(obj: GameObject) -> bool:
+	if obj == null or not (obj.definition is CardDefinition) or targeting == null:
+		return false
+	var sp: Ability = (obj.definition as CardDefinition).spell_ability()
+	if sp == null or sp.targets.is_empty():
+		return false
+	for slot in sp.targets:
+		if not (slot is Dictionary) or bool((slot as Dictionary).get("optional", false)):
+			continue
+		if targeting.legal_ids(self, slot, obj.object_id).is_empty():
+			return true
+	return false
 
 
 func submit(action: GameAction) -> SubmitResult:
@@ -327,9 +377,13 @@ func max_hand_size(player_id: int) -> int:
 		return base
 	for oid in bf.object_ids:
 		var o: GameObject = state.objects.get(oid)
-		if o == null or o.controller_id != player_id or not (o.definition is CardDefinition) or o.face_down or o.phased_out:
+		if o == null or not (o.definition is CardDefinition) or o.face_down or o.phased_out:
 			continue
-		if (o.definition as CardDefinition).oracle_text.to_lower().contains("you have no maximum hand size"):
+		var otext := (o.definition as CardDefinition).oracle_text.to_lower()
+		## "Players have no maximum hand size." (Price of Knowledge, Spellbook-style for everyone) from any permanent.
+		if otext.contains("players have no maximum hand size") or otext.contains("each player has no maximum hand size"):
+			return 1000000
+		if o.controller_id == player_id and otext.contains("you have no maximum hand size"):
 			return 1000000
 	return base
 
@@ -429,7 +483,8 @@ func _undaunted(player_id: int, spell: GameObject) -> int:
 func cost_reduction(player_id: int, spell: GameObject) -> int:
 	if spell == null:
 		return 0
-	var total := _own_discount(player_id, spell) + _affinity(player_id, spell) + _undaunted(player_id, spell)
+	## Taxes (Thalia, Sphere of Resistance) count as a negative reduction: callers floor the generic part at 0 (CR 601.2f).
+	var total := _own_discount(player_id, spell) + _affinity(player_id, spell) + _undaunted(player_id, spell) - cost_increase(player_id, spell)
 	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return 0
@@ -460,6 +515,39 @@ func cost_reduction(player_id: int, spell: GameObject) -> int:
 					for opp in state.players:
 						if opp.player_id != player_id:
 							total += int(spec.get("amount", 1)) * opp.life_lost_this_turn
+	return total
+
+
+## "Noncreature spells cost {1} more to cast." (Thalia), "Spells your opponents cast cost {1} more to cast." (Grand Arbiter),
+## "Spells your opponents cast that target ~ cost {2} more to cast." (Icefall Regent): statics {"cost_increase": {amount,
+## filter (a spell query), who ANY / YOU / OPPONENT (relative to the static's controller), targets_self}} on any permanent.
+func cost_increase(player_id: int, spell: GameObject) -> int:
+	var total := 0
+	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bf == null or spell == null:
+		return 0
+	for oid in bf.object_ids:
+		var src: GameObject = state.objects.get(oid)
+		if src == null or src.face_down or not (src.definition is CardDefinition) or not (src.definition as CardDefinition).oracle_text.contains(" more to cast"):
+			continue
+		for a in (layers.abilities_for(state, src) if layers != null else (src.definition as CardDefinition).abilities):
+			var ab := a as Ability
+			if ab == null or ab.kind != &"STATIC" or not ab.static_spec.has("cost_increase"):
+				continue
+			var spec: Dictionary = ab.static_spec["cost_increase"]
+			var who := str(spec.get("who", "ANY"))
+			if (who == "YOU" and player_id != src.controller_id) or (who == "OPPONENT" and player_id == src.controller_id):
+				continue
+			var f: Variant = spec.get("filter", {})
+			if f is Dictionary and not (f as Dictionary).is_empty():
+				## (the filter is about the spell; "controller" is handled by `who`)
+				var fq := (f as Dictionary).duplicate()
+				fq.erase("controller")
+				if not Query._matches(spell, spell, fq):
+					continue
+			if bool(spec.get("targets_self", false)) and not (_cast_source == spell.object_id and _cast_targets.has(src.object_id)):
+				continue
+			total += int(spec.get("amount", 1))
 	return total
 
 
@@ -519,16 +607,27 @@ func _own_discount(player_id: int, spell: GameObject) -> int:
 				if t != null and Query._matches(t, spell, q):
 					hit = true
 		elif _cast_source != spell.object_id:
+			## Before targets are chosen (can it be afforded?): some permanent it could target matches. The query says whose
+			## ("a Dinosaur you control" has controller SOURCE_CONTROLLER; "a tapped creature" is anyone's).
 			var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 			if bf != null:
 				for oid in bf.object_ids:
 					var t2: GameObject = state.objects.get(oid)
-					if t2 != null and t2.controller_id == player_id and Query._matches(t2, spell, q):
+					if t2 != null and Query._matches(t2, spell, q):
 						hit = true
 						break
 		if hit:
 			total += int(spec.get("amount", 0))
 	return total
+
+
+func _has_target_discount(spell: GameObject) -> bool:
+	if spell == null or not (spell.definition is CardDefinition):
+		return false
+	for a in (spell.definition as CardDefinition).abilities:
+		if a is Ability and (a as Ability).kind == &"STATIC" and (a as Ability).static_spec.has("cost_reduction_if_target"):
+			return true
+	return false
 
 
 ## The generic-and-colored cost to cast `spell` right now (commander tax and reductions included).
@@ -541,7 +640,10 @@ func effective_cost(player_id: int, spell: GameObject, extra_generic: int = 0) -
 
 
 func _lki(obj: GameObject) -> Dictionary:
-	return {power = power_of(obj), toughness = toughness_of(obj), counters = obj.counters.duplicate()}
+	var damaged_by: Array = []
+	if int(obj.marks.get("damaged_by_turn", -1)) == state.turn_number:
+		damaged_by = (obj.marks.get("damaged_by", {}) as Dictionary).keys()
+	return {power = power_of(obj), toughness = toughness_of(obj), counters = obj.counters.duplicate(), damaged_by = damaged_by}
 
 
 func resolve_top() -> void:
@@ -685,7 +787,8 @@ func _submit_play_land(action: GameAction) -> SubmitResult:
 	var obj: GameObject = state.objects.get(action.object_id)
 	var land_ok := obj != null and obj.controller_id == action.player_id and obj.zone == EngineEnums.ZoneId.HAND
 	var exile_land := obj != null and obj.zone == EngineEnums.ZoneId.EXILE and can_play_from_exile(action.player_id, obj)
-	if not land_ok and not exile_land:
+	var top_land := obj != null and (can_play_from_top(action.player_id, obj) or can_play_from_graveyard(action.player_id, obj))
+	if not land_ok and not exile_land and not top_land:
 		r.error = "land not in hand"
 		return r
 	if not _is_land(obj):
@@ -771,7 +874,11 @@ func _submit_activate_mana(action: GameAction) -> SubmitResult:
 			r.error = "needs %s from another source first" % ab_cost_text(ab)
 			return r
 		filter_pool.pay(filter_cost)
+	## "Sacrifice a creature: Add {C}{C}." (Ashnod's Altar): the player's pick, if the action carries one.
+	var mana_picks: Variant = action.extra.get("cost_picks", {})
+	costs.picks = mana_picks if mana_picks is Dictionary else {}
 	costs.pay(obj, ab)
+	costs.picks = {}
 	if _cast_source != 0 and (_payment != null or _act_paying):
 		_paid_by.append(obj.object_id)
 	var sacrificed := ab.has_sacrifice_cost()
@@ -786,9 +893,20 @@ func _submit_activate_mana(action: GameAction) -> SubmitResult:
 			var per_query: Variant = (fx as AbilityEffect).params.get("per_query")
 			if per_query is Dictionary:
 				mana_text = mana_text.repeat(Query.count_objects(state, obj, per_query))
+			## "Add an amount of {G} equal to ~'s power." (its power as the ability resolves)
+			if bool((fx as AbilityEffect).params.get("per_power", false)):
+				mana_text = mana_text.repeat(maxi(0, power_of(obj)))
 			if mana_text == "":
 				continue
+			## "Add two mana of any one color." (one color chosen, then that much of it); "Add X mana of any one color, where X is
+			## ~'s power." (a mana ability: worked out from the source now)
+			var same_raw: Variant = (fx as AbilityEffect).params.get("same_times", 1)
+			var same_n := int(same_raw) if not (same_raw is Dictionary) else (maxi(0, power_of(obj)) if str((same_raw as Dictionary).get("expr", "")) == "SELF_POWER" else 1)
+			if same_n <= 0:
+				continue
 			var produced := resolve_mana(action.player_id, ManaCost.parse(mana_text))
+			for _sx in same_n - 1:
+				mana.add(action.player_id, produced)
 			mana.add(action.player_id, produced)
 			## "Whenever you tap a land for mana, add one mana of any type that land produced" (Mirari's Wake-style doublers).
 			if obj.definition is CardDefinition and (obj.definition as CardDefinition).is_land() and _has_land_mana_doubler(action.player_id):
@@ -808,11 +926,18 @@ func _submit_activate_mana(action: GameAction) -> SubmitResult:
 			state.log.append(EngineEnums.EventType.DAMAGE, action.player_id, {to_player = action.player_id, amount = hurt, object_id = obj.object_id})
 			if sba != null:
 				sba.check(self)
+		elif fx is AbilityEffect and (fx as AbilityEffect).kind == &"FREEZE" and bool((fx as AbilityEffect).params.get("self", false)):
+			## "~ doesn't untap during your next untap step." (Mogg Hollows): spent by that untap step (TurnManager._untap).
+			obj.marks["frozen"] = true
 	_monarch_land_bonus(action.player_id, obj)
 	state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, action.player_id, {
 		object_id = obj.object_id,
 		ability_id = str(ab.ability_id),
 	})
+	## "Whenever enchanted land is tapped for mana, its controller adds an additional {G}." (CR 605.1b: right away, no stack)
+	if obj.definition is CardDefinition and (obj.definition as CardDefinition).is_land():
+		for extra_text in aura_extra_mana(obj):
+			mana.add(obj.controller_id, resolve_mana(obj.controller_id, ManaCost.parse(str(extra_text))))
 	## "Whenever an opponent taps a land for mana ..." (Manabarbs, Storm Cauldron and the like).
 	if triggers != null and obj.definition is CardDefinition and (obj.definition as CardDefinition).is_land():
 		triggers.on_tap_for_mana(self, obj, action.player_id)
@@ -842,7 +967,8 @@ func _submit_cast_spell(action: GameAction) -> SubmitResult:
 	var cast_mode := str(action.extra.get("mode", ""))
 	var from_exile := obj.zone == EngineEnums.ZoneId.EXILE and (can_play_from_exile(action.player_id, obj) or (cast_mode in KeywordRules.EXILE_MODES and obj.owner_id == action.player_id))
 	var from_graveyard := obj.zone == EngineEnums.ZoneId.GRAVEYARD and cast_mode in KeywordRules.GRAVEYARD_MODES
-	if obj.zone != EngineEnums.ZoneId.HAND and obj.zone != EngineEnums.ZoneId.COMMAND and not from_exile and not from_graveyard:
+	var from_top := can_play_from_top(action.player_id, obj)
+	if obj.zone != EngineEnums.ZoneId.HAND and obj.zone != EngineEnums.ZoneId.COMMAND and not from_exile and not from_graveyard and not from_top:
 		r.error = "not in hand or command"
 		return r
 	if from_exile and obj.controller_id != action.player_id and not can_play_from_exile(action.player_id, obj):
@@ -994,6 +1120,8 @@ func _put_spell_on_stack(player_id: int) -> SubmitResult:
 	_spend_riders(player_id, moved, paid_by)
 	if triggers != null:
 		triggers.on_spell_cast(self, moved, player_id)
+		triggers.check_crime(self, player_id, entry.targets)
+		triggers.on_expend(self, player_id, moved.mana_spent)
 	kw.check_ward(entry)
 	if sba != null and sba.check(self):
 		r.ok = true
@@ -1024,6 +1152,10 @@ func _spell_extras(entry: StackEntry, spell: GameObject, plan: Dictionary) -> vo
 	## X chosen as it was cast (CR 107.3a).
 	if spell.x_paid > 0:
 		entry.ctx["x"] = spell.x_paid
+	## A creature sacrificed as an additional cost (Fling, Bone Splinters): its power and toughness as it was sacrificed.
+	if plan.has("sacrificed_power"):
+		entry.ctx["sacrificed_power"] = int(plan["sacrificed_power"])
+		entry.ctx["sacrificed_toughness"] = int(plan.get("sacrificed_toughness", 0))
 	var pool: ManaPool = mana.pool(entry.controller_id)
 	if pool != null:
 		spell.mana_spent = pool.spent_total
@@ -1405,6 +1537,10 @@ func _begin_payment(player_id: int, def: CardDefinition, extra: Dictionary) -> S
 	var r := SubmitResult.new()
 	var spell_obj: GameObject = state.objects.get(_cast_source)
 	if _cast_plan.is_empty() and spell_obj != null:
+		_cast_plan = kw.plan(player_id, spell_obj, _cast_extra)
+	## "~ costs {2} less to cast if it targets a tapped creature" (CR 601.2f): the cost is planned again now that the targets are
+	## chosen (the plan made as casting began didn't know them).
+	elif spell_obj != null and not _cast_targets.is_empty() and (_has_target_discount(spell_obj) or _battlefield_text_has("that target ")):
 		_cast_plan = kw.plan(player_id, spell_obj, _cast_extra)
 	var spent_pool: ManaPool = mana.pool(player_id)
 	if spent_pool != null:
@@ -1809,38 +1945,57 @@ func damage_object(source: GameObject, target: GameObject, amount: int) -> void:
 	## CR 702.16e: damage from a source with a color the target has protection from is prevented.
 	if protected_from(target, source):
 		return
-	_mark_damage(source, target, amount)
+	## (prevented damage isn't dealt: no deathtouch, lifelink or "dealt damage" for it, CR 615.1)
+	amount = _mark_damage(source, target, amount)
+	if amount <= 0:
+		return
+	## "Whenever a creature dealt damage by ~ this turn dies" (Sengir Vampire, Blood Cultist): who damaged it, this turn.
+	if source != null:
+		var by: Dictionary = target.marks.get("damaged_by", {})
+		if int(target.marks.get("damaged_by_turn", -1)) != state.turn_number:
+			by = {}
+		by[source.object_id] = true
+		target.marks["damaged_by"] = by
+		target.marks["damaged_by_turn"] = state.turn_number
 	if source != null and has_keyword(source, "Deathtouch"):
 		target.deathtouch_damage = true
 	state.log.append(EngineEnums.EventType.DAMAGE, source.controller_id if source != null else 0, {
 		to_object = target.object_id,
 		amount = amount,
 		object_id = source.object_id if source != null else 0,
+		## (as it was, for "whenever ~ is dealt damage" if this damage destroys it)
+		to_def = target.definition,
+		to_controller = target.controller_id,
 	})
 	if source != null:
 		_apply_lifelink(source, amount)
 
 
 ## Damage to a creature: marked damage, or -1/-1 counters when the source has infect (CR 702.90b) or wither (CR 702.80a).
-func _mark_damage(source: GameObject, target: GameObject, amount: int) -> void:
+## Returns the damage actually dealt, after prevention.
+func _mark_damage(source: GameObject, target: GameObject, amount: int) -> int:
 	amount = _prevent_all_but_one(target, amount)
 	amount = apply_prevention(target, -1, amount, source.object_id if source != null else 0)
 	if amount <= 0:
-		return
+		return 0
 	## CR 120.3c: damage to a planeswalker removes that many loyalty counters from it.
 	if is_planeswalker_now(target) and not _is_creature_now(target):
 		target.counters["loyalty"] = maxi(0, int(target.counters.get("loyalty", 0)) - amount)
-		return
+		return amount
 	if source != null and (has_keyword(source, "Infect") or has_keyword(source, "Wither")):
 		target.counters["-1/-1"] = int(target.counters.get("-1/-1", 0)) + amount
 	else:
 		target.damage_marked += amount
+	return amount
 
 
 ## Damage prevention shields (CR 615): what is left of `amount` after the shields that cover this target. Shields end with the turn.
 func apply_prevention(target_obj: GameObject, target_player: int, amount: int, source_id: int = 0) -> int:
 	## "Damage can't be prevented." (Leyline of Punishment, Everlasting Torment): no shield applies.
 	if amount > 0 and _battlefield_text_has("damage can't be prevented"):
+		return amount
+	## "Damage can't be prevented this turn." (a spell's effect for the rest of the turn)
+	if amount > 0 and int(state.turn_marks.get("no_prevention", -1)) == state.turn_number:
 		return amount
 	## "Prevent all combat damage that would be dealt to ~" printed on the permanent (Seraph of the Sword).
 	if amount > 0 and target_obj != null and state.step == EngineEnums.Step.COMBAT_DAMAGE and _prints_combat_prevention(target_obj):
@@ -1862,6 +2017,9 @@ func apply_prevention(target_obj: GameObject, target_player: int, amount: int, s
 				covers = target_obj != null and target_obj.object_id == int(d.get("object_id", -2))
 			"YOUR_STUFF":
 				covers = (target_obj == null and target_player == int(d.get("player_id", -2))) or (target_obj != null and target_obj.controller_id == int(d.get("player_id", -2)))
+			"FROM_OBJECT":
+				## damage dealt by that object, to anything
+				covers = source_id != 0 and source_id == int(d.get("object_id", -2))
 		## "The next time a source of your choice would deal damage to you" (Circle of Protection): only that source, once.
 		if covers and int(d.get("source_id", 0)) != 0 and int(d["source_id"]) != source_id:
 			covers = false
@@ -1920,7 +2078,8 @@ func destroy_permanent(obj: GameObject) -> bool:
 				obj.deathtouch_damage = false
 				state.zones.move(a.object_id, EngineEnums.ZoneId.GRAVEYARD, a.owner_id)
 				return false
-	if obj.regen_shields > 0:
+	## "It can't be regenerated." (CR 701.19c): set for this turn by the spell or ability that destroys or damages it.
+	if obj.regen_shields > 0 and int(obj.marks.get("no_regen_turn", -1)) != state.turn_number:
 		obj.regen_shields -= 1
 		obj.tapped = true
 		obj.damage_marked = 0
@@ -2046,7 +2205,9 @@ func keyword_n(obj: GameObject, keyword: String) -> int:
 func _combat_damage_to_object(source: GameObject, target: GameObject, amount: int) -> void:
 	if protected_from(target, source):
 		return
-	_mark_damage(source, target, amount)
+	amount = _mark_damage(source, target, amount)
+	if amount <= 0:
+		return
 	if has_keyword(source, "Deathtouch"):
 		target.deathtouch_damage = true
 	state.log.append(EngineEnums.EventType.DAMAGE, source.controller_id, {
@@ -2054,6 +2215,8 @@ func _combat_damage_to_object(source: GameObject, target: GameObject, amount: in
 		amount = amount,
 		object_id = source.object_id,
 		combat = true,
+		to_def = target.definition,
+		to_controller = target.controller_id,
 	})
 	_apply_lifelink(source, amount)
 	if triggers != null and amount > 0 and is_creature_now(target):
@@ -2255,11 +2418,12 @@ func _submit_declare_blockers(action: GameAction) -> SubmitResult:
 	if (raw as Dictionary).is_empty() and not _player_is_defender(cs, action.player_id):
 		r.error = "not the defending player"
 		return r
-	## Menace (CR 702.110b): blocked only by two or more creatures.
+	## Menace (CR 702.110b) and "can't be blocked except by three or more creatures": that many blockers or none.
 	for key in next_blocks.keys():
 		var group: Variant = next_blocks[key]
-		if group is Array and (group as Array).size() == 1 and has_keyword(state.objects.get(int(key)), "Menace"):
-			r.error = "menace needs two blockers"
+		var need := min_blockers(state.objects.get(int(key)))
+		if group is Array and not (group as Array).is_empty() and (group as Array).size() < need:
+			r.error = "menace needs two blockers" if need == 2 else "needs %d or more blockers" % need
 			return r
 		if group is Array and (group as Array).size() > 1 and single_blocker_only(state.objects.get(int(key))):
 			r.error = "can't be blocked by more than one creature"
@@ -2278,6 +2442,40 @@ func _submit_declare_blockers(action: GameAction) -> SubmitResult:
 	if blocking_total == 1 and _printed_alone_rule(state.objects.get(lone_blocker), false):
 		r.error = "can't block alone"
 		return r
+	## "All creatures able to block ~ do so." (Lure, CR 509.1c): each creature that could block it must, unless it is blocking
+	## another attacker with the same requirement (that obeys as many requirements as it can).
+	for lure_id in cs.attacker_ids:
+		var lure: GameObject = state.objects.get(int(lure_id))
+		if lure == null or not lures_blockers(lure):
+			continue
+		for able_id in _creature_ids_of(action.player_id):
+			if not _can_block(int(able_id), action.player_id, int(lure_id)):
+				continue
+			var blocking_lure := false
+			for lk in next_blocks.keys():
+				if (next_blocks[lk] as Array).has(int(able_id)) and lures_blockers(state.objects.get(int(lk))):
+					blocking_lure = true
+			if not blocking_lure:
+				r.error = "every creature able to block %s must block it" % (lure.definition as CardDefinition).name
+				return r
+	## "Target creature blocks ~ this turn if able." (CR 509.1c): if it can block that attacker (or any, for "blocks this turn if
+	## able"), it must block one that its requirement names.
+	for req_id in _creature_ids_of(action.player_id):
+		var want := forced_block(state.objects.get(int(req_id)))
+		if want < 0:
+			continue
+		var obeys := false
+		var could := false
+		for fa in cs.attacker_ids:
+			if want != 0 and int(fa) != want:
+				continue
+			if _can_block(int(req_id), action.player_id, int(fa)):
+				could = true
+			if (next_blocks.get(int(fa), []) as Array).has(int(req_id)):
+				obeys = true
+		if could and not obeys:
+			r.error = "%s must block this turn if able" % (state.objects[int(req_id)].definition as CardDefinition).name
+			return r
 	## "~ must be blocked if able": some free creature of the defender has to block it.
 	for must_id in cs.attacker_ids:
 		var must_obj: GameObject = state.objects.get(int(must_id))
@@ -2305,6 +2503,33 @@ func _submit_declare_blockers(action: GameAction) -> SubmitResult:
 		state.log.append(EngineEnums.EventType.BLOCK, action.player_id, {blocker_id = 0, attacker_id = 0})
 	r.ok = true
 	return r
+
+
+## How many creatures it takes to block this attacker: 2 with menace (CR 702.110b), N for "~ can't be blocked except by N or
+## more creatures" (Troll of Khazad-dûm), else 1.
+func min_blockers(attacker: GameObject) -> int:
+	if attacker == null:
+		return 1
+	var need := 2 if has_keyword(attacker, "Menace") else 1
+	if attacker.definition is CardDefinition and not (layers != null and layers.loses_abilities(state, attacker)):
+		var m := RegEx.create_from_string("(?i)can't be blocked except by (two|three|four|five|\\d+) or more creatures").search((attacker.definition as CardDefinition).oracle_text)
+		if m != null:
+			var words := {"two": 2, "three": 3, "four": 4, "five": 5}
+			need = maxi(need, int(words.get(m.get_string(1).to_lower(), int(m.get_string(1)))))
+	return need
+
+
+## A blocking requirement on this creature this turn: the attacker it must block, 0 for "blocks this turn if able" (any
+## attacker), -1 for none.
+func forced_block(blocker: GameObject) -> int:
+	if blocker == null or int(blocker.marks.get("must_block_turn", -1)) != state.turn_number:
+		return -1
+	return int(blocker.marks.get("must_block_id", 0))
+
+
+## "All creatures able to block ~ do so." printed on the attacker (Lure-style, CR 509.1c).
+func lures_blockers(attacker: GameObject) -> bool:
+	return _printed_line(attacker, "all creatures able to block ~ do so")
 
 
 ## "~ can't be blocked by more than one creature." (printed) or Challenger Troll's "Each creature you control with power 4 or
@@ -2384,8 +2609,11 @@ func _can_block(object_id: int, defender_id: int, attacker_id: int = -1) -> bool
 		return false
 	if layers != null and layers.combat_restricted(state, obj):
 		return false
-	## "Target creature can't block this turn" grants the pseudo-keyword "Can't block".
-	if has_keyword(obj, "Can't block"):
+	## "Target creature can't block this turn" grants the pseudo-keyword "Can't block"; decayed (CR 702.147a) can't block either.
+	if has_keyword(obj, "Can't block") or has_keyword(obj, "Decayed"):
+		return false
+	## "Target creature can't block ~ this turn." (Shrewd Hatchling): only that attacker.
+	if attacker_id > 0 and int(obj.marks.get("cant_block_turn", -1)) == state.turn_number and (obj.marks.get("cant_block_ids", []) as Array).has(attacker_id):
 		return false
 	## "This token can't block." / "This creature can't block." on the card itself.
 	if obj.definition is CardDefinition and not (layers != null and layers.loses_abilities(state, obj)):
@@ -2425,6 +2653,9 @@ func _can_block(object_id: int, defender_id: int, attacker_id: int = -1) -> bool
 	if adef != null:
 		var pw_rule := RegEx.create_from_string("(?i)can't be blocked by creatures with power (\\d+) or (less|greater)").search(adef.oracle_text)
 		if pw_rule != null and (power_of(obj) <= int(pw_rule.get_string(1)) if pw_rule.get_string(2).to_lower() == "less" else power_of(obj) >= int(pw_rule.get_string(1))):
+			return false
+		## "Creatures with power less than ~'s power can't block it." (Wandering Wolf)
+		if _printed_line(attacker, "creatures with power less than ~'s power can't block it") and power_of(obj) < power_of(attacker):
 			return false
 	## "Target creature can't be blocked this turn" (Rogue's Passage) grants Unblockable (CR 509.1b).
 	if has_keyword(attacker, "Unblockable"):
@@ -2524,6 +2755,10 @@ func _pick_auto_mana(player_id: int) -> GameAction:
 		for flexible in [false, true]:
 			for a in acts:
 				var ga := a as GameAction
+				## Automatic payment never spends other cards: "Sacrifice a creature: Add {C}{C}" is the player's call (the table
+				## offers it in the card's menu).
+				if _consumes_cards(ga.object_id, ga.ability_id):
+					continue
 				var raw := _produced_mana(ga.object_id, ga.ability_id, false)
 				if raw == null or raw.choices.is_empty() == flexible:
 					continue
@@ -2538,6 +2773,18 @@ func _pick_auto_mana(player_id: int) -> GameAction:
 					if int(need[k]) > 0 and int(produced.get(k)) > 0:
 						return a
 	return null
+
+
+## True when the ability's costs take other cards: sacrifice another permanent, return one to hand, discard.
+func _consumes_cards(object_id: int, ability_id: StringName) -> bool:
+	var obj: GameObject = state.objects.get(object_id)
+	var ab: Ability = _ability_on(obj, ability_id) if obj != null else null
+	if ab == null:
+		return false
+	for c in ab.costs:
+		if c is AbilityCost and (c as AbilityCost).kind in [&"SACRIFICE", &"RETURN_OWN", &"DISCARD"]:
+			return true
+	return false
 
 
 ## What a mana ability makes. With `resolve` the "any color" choices are turned into real colors.
@@ -2761,7 +3008,38 @@ func mana_slots(player_id: int) -> Array:
 				for _k in fnet:
 					slots.append(funion.duplicate())
 				break
+	## "Whenever enchanted land is tapped for mana, its controller adds an additional {G}." (Wild Growth): more from that land.
+	for loid in by_object.keys():
+		var lo: GameObject = state.objects.get(int(loid))
+		if lo == null or not (lo.definition is CardDefinition) or not (lo.definition as CardDefinition).is_land():
+			continue
+		for extra_text in aura_extra_mana(lo):
+			slots.append_array(_slots_of(ManaCost.parse(str(extra_text)), identity))
 	return slots
+
+
+## The extra mana Auras on this land add when it's tapped for mana (a triggered mana ability, CR 605.1b: it doesn't use the
+## stack). "one mana of the chosen color" is the Aura's chosen color (Utopia Sprawl).
+func aura_extra_mana(land: GameObject) -> Array:
+	var out: Array = []
+	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bf == null or land == null:
+		return out
+	for aid in bf.object_ids:
+		var au: GameObject = state.objects.get(aid)
+		if au == null or au.attached_to != land.object_id or not (au.definition is CardDefinition):
+			continue
+		for a in (au.definition as CardDefinition).abilities:
+			var ab := a as Ability
+			if ab == null or ab.kind != &"STATIC" or ab.unparsed or not ab.static_spec.has("extra_mana"):
+				continue
+			var t := str(ab.static_spec["extra_mana"])
+			if t.contains("CHOSEN"):
+				if au.chosen_color == "":
+					continue
+				t = t.replace("{CHOSEN}", "{%s}" % au.chosen_color)
+			out.append(t)
+	return out
 
 
 func _slots_of(raw: ManaCost, identity: Array) -> Array:
@@ -2950,6 +3228,64 @@ func can_play_from_exile(pid: int, obj: GameObject) -> bool:
 	return false
 
 
+## "You may play lands / cast creature spells from the top of your library." (Courser of Kruphix, Elven Chorus, Future Sight):
+## the permissions on permanents this player controls, as [{lands, spells}] (empty when there are none).
+func play_from_top_permissions(pid: int, key: String = "play_from_top") -> Array:
+	var out: Array = []
+	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bf == null:
+		return out
+	for oid in bf.object_ids:
+		var o: GameObject = state.objects.get(oid)
+		if o == null or o.controller_id != pid or o.face_down or not (o.definition is CardDefinition):
+			continue
+		if layers != null and layers.loses_abilities(state, o):
+			continue
+		for a in (o.definition as CardDefinition).abilities:
+			var ab := a as Ability
+			if ab != null and ab.kind == &"STATIC" and not ab.unparsed and ab.static_spec.has(key) \
+					and (layers == null or layers.condition_met(state, o, ab.static_spec.get("condition", {}))):
+				out.append({"source": o, "spec": ab.static_spec[key]})
+	return out
+
+
+## "You may play lands from your graveyard." (Crucible of Worlds): a card in this player's own graveyard that such a permission covers.
+func can_play_from_graveyard(pid: int, obj: GameObject) -> bool:
+	if obj == null or obj.zone != EngineEnums.ZoneId.GRAVEYARD or obj.owner_id != pid or not (obj.definition is CardDefinition):
+		return false
+	var is_land_card := (obj.definition as CardDefinition).is_land()
+	for perm in play_from_top_permissions(pid, "play_from_graveyard"):
+		var spec: Dictionary = (perm as Dictionary)["spec"]
+		if is_land_card:
+			if bool(spec.get("lands", false)):
+				return true
+			continue
+		for f in spec.get("spells", []):
+			if (f as Dictionary).is_empty() or Query._matches(obj, (perm as Dictionary)["source"], f as Dictionary):
+				return true
+	return false
+
+
+## The top card of this player's library may be played now through such a permission (only the top card, and only its owner).
+func can_play_from_top(pid: int, obj: GameObject) -> bool:
+	if obj == null or obj.zone != EngineEnums.ZoneId.LIBRARY or obj.owner_id != pid or not (obj.definition is CardDefinition):
+		return false
+	var lib: Zone = state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, pid)
+	if lib == null or lib.object_ids.is_empty() or int(lib.object_ids[0]) != obj.object_id:
+		return false
+	var is_land_card := (obj.definition as CardDefinition).is_land()
+	for perm in play_from_top_permissions(pid):
+		var spec: Dictionary = (perm as Dictionary)["spec"]
+		if is_land_card:
+			if bool(spec.get("lands", false)):
+				return true
+			continue
+		for f in spec.get("spells", []):
+			if (f as Dictionary).is_empty() or Query._matches(obj, (perm as Dictionary)["source"], f as Dictionary):
+				return true
+	return false
+
+
 ## Discarding (CR 701.8): a card with madness goes to exile and its owner may cast it (CR 702.35).
 func discard_card(player_id: int, object_id: int) -> GameObject:
 	var obj: GameObject = state.objects.get(object_id)
@@ -3054,7 +3390,11 @@ func _legal_attacker_ids(player_id: int) -> Array:
 			continue
 		if obj.summoned_this_turn and not _has_haste(obj):
 			continue
-		if has_keyword(obj, "Defender") or _printed_cant(obj, "attack"):
+		## "~ can attack this turn as though it didn't have defender." (Skyclave Squid): a mark for this turn (CR 702.3b).
+		if (has_keyword(obj, "Defender") and int(obj.marks.get("ignore_defender_turn", -1)) != state.turn_number) or _printed_cant(obj, "attack"):
+			continue
+		## "Target creature can't attack this turn." (Martyred Rusalka) grants the pseudo-keyword "Can't attack".
+		if has_keyword(obj, "Can't attack"):
 			continue
 		if layers != null and layers.combat_restricted(state, obj, true):
 			continue
@@ -3086,6 +3426,9 @@ func _attack_allowed_vs_defenders(obj: GameObject) -> bool:
 func _block_text_allows(adef: CardDefinition, attacker: GameObject, blocker: GameObject) -> bool:
 	var text := adef.oracle_text.to_lower()
 	var except_m := RegEx.create_from_string("can't be blocked except by ([^.,]+)").search(text)
+	## ("except by three or more creatures" is a count, not a group: min_blockers.)
+	if except_m != null and RegEx.create_from_string("^(two|three|four|five|\\d+) or more creatures$").search(except_m.get_string(1)) != null:
+		except_m = null
 	if except_m != null:
 		var q := OracleIr.new()._event_subject(except_m.get_string(1), false)
 		if not q.is_empty() and not Query._matches(blocker, attacker, q):
@@ -3117,12 +3460,93 @@ func counters_prevented(obj: GameObject, counter: String) -> bool:
 	return false
 
 
+## Statics of permanents on the battlefield under `key` (with a cheap text pre-filter): [[source, spec], ...].
+func _replacement_statics(key: String, words: Array) -> Array:
+	var out: Array = []
+	var bfz: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bfz == null:
+		return out
+	for boid in bfz.object_ids:
+		var bsrc: GameObject = state.objects.get(boid)
+		if bsrc == null or not (bsrc.definition is CardDefinition):
+			continue
+		var low := (bsrc.definition as CardDefinition).oracle_text.to_lower()
+		var hit := false
+		for w in words:
+			if low.contains(str(w)):
+				hit = true
+		if not hit:
+			continue
+		for ba in (layers.abilities_for(state, bsrc) if layers != null else (bsrc.definition as CardDefinition).abilities):
+			var bab := ba as Ability
+			if bab != null and bab.kind == &"STATIC" and bab.static_spec.has(key):
+				out.append([bsrc, bab.static_spec[key]])
+	return out
+
+
+## CR 614.1a / 616.1: how many tokens are made when an effect would create `n` tokens under `controller_id`'s control, after
+## replacement statics: Doubling Season, Anointed Procession, Parallel Lives (creature tokens), Primal Vigor (anyone's),
+## Ojer Taq (three times). Each applies once; the order doesn't matter for multipliers.
+func tokens_to_create(controller_id: int, is_creature: bool, n: int) -> int:
+	var total := n
+	if n <= 0:
+		return total
+	for pair in _replacement_statics("token_mult", ["token"]):
+		var src: GameObject = pair[0]
+		var spec: Dictionary = pair[1]
+		if bool(spec.get("yours", true)) and src.controller_id != controller_id:
+			continue
+		if bool(spec.get("creature_only", false)) and not is_creature:
+			continue
+		total *= int(spec.get("factor", 2))
+	return total
+
+
+## CR 614.1a / 616.1: how many `counter_name` counters are put on `obj` when an effect would put `n` (n > 0) there, after
+## replacement statics: Doubling Season (any counters on a permanent you control), Corpsejack Menace and Branching Evolution
+## (twice, +1/+1 on your creatures), Primal Vigor (anyone's creatures), Hardened Scales (that many plus one). The affected
+## controller orders them (CR 616.1); the "plus" ones are applied first, which gives the most counters.
+func counters_to_put(obj: GameObject, counter_name: String, n: int) -> int:
+	if obj == null or n <= 0:
+		return n
+	var plus := 0
+	var factor := 1
+	for pair in _replacement_statics("counter_repl", ["counter"]):
+		var src: GameObject = pair[0]
+		var spec: Dictionary = pair[1]
+		if bool(spec.get("yours", true)) and src.controller_id != obj.controller_id:
+			continue
+		var only := str(spec.get("counter", ""))
+		if only != "" and only != counter_name:
+			continue
+		if str(spec.get("on", "permanent")) == "creature" and not is_creature_now(obj):
+			continue
+		plus += int(spec.get("plus", 0))
+		factor *= int(spec.get("factor", 1))
+	return (n + plus) * factor
+
+
+## Puts `n` counters named `counter_name` on `obj`, through the replacement statics above (and "can't have counters put on
+## it"). Returns how many were put.
+func add_counters(obj: GameObject, counter_name: String, n: int) -> int:
+	if obj == null or n <= 0 or counters_prevented(obj, counter_name):
+		return 0
+	var k := counters_to_put(obj, counter_name, n) if obj.zone == EngineEnums.ZoneId.BATTLEFIELD else n
+	obj.counters[counter_name] = int(obj.counters.get(counter_name, 0)) + k
+	return k
+
+
 ## Pithing Needle / Phyrexian Revoker: "Activated abilities of sources with the chosen name can't be activated [unless they're
 ## mana abilities]." A static {"cant_activate": query, "mana_too": bool} on a permanent locks the matching sources.
 func activation_locked(obj: GameObject, is_mana: bool) -> bool:
 	var bfz: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bfz == null or obj == null:
 		return false
+	## "Enchanted creature ... its activated abilities can't be activated" (Arrest): an Aura on it.
+	if layers != null:
+		for spec in layers.attached_specs(state, obj, "no_activate"):
+			if not is_mana or bool(((spec as Dictionary)["no_activate"] as Dictionary).get("mana_too", true)):
+				return true
 	for boid in bfz.object_ids:
 		var bsrc: GameObject = state.objects.get(boid)
 		if bsrc == null or not (bsrc.definition is CardDefinition):
@@ -3186,10 +3610,12 @@ func _submit_activate_ability(action: GameAction) -> SubmitResult:
 		r.error = "not your priority"
 		return r
 	var obj: GameObject = state.objects.get(action.object_id)
-	if obj == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD or obj.controller_id != action.player_id:
+	var in_gy := obj != null and obj.zone == EngineEnums.ZoneId.GRAVEYARD and obj.owner_id == action.player_id
+	var ab: Ability = _ability_on(obj, action.ability_id)
+	var anyone := ab != null and ab.restrictions.has("ANY_PLAYER")
+	if obj == null or (obj.zone != EngineEnums.ZoneId.BATTLEFIELD and not in_gy) or (obj.controller_id != action.player_id and not anyone):
 		r.error = "illegal source"
 		return r
-	var ab: Ability = _ability_on(obj, action.ability_id)
 	if ab == null or not ab.is_activated():
 		r.error = "not an activated ability"
 		return r
@@ -3201,6 +3627,9 @@ func _submit_activate_ability(action: GameAction) -> SubmitResult:
 	_cast_queries = []
 	_act_ability_id = ab.ability_id
 	_cast_source = obj.object_id
+	## "Sacrifice a creature" and other costs that choose: the player's picks, checked as the costs are paid.
+	var picks_raw: Variant = action.extra.get("cost_picks", {})
+	_act_cost_picks = (picks_raw as Dictionary).duplicate(true) if picks_raw is Dictionary else {}
 	if not ab.targets.is_empty():
 		_cast_queries = ab.targets.duplicate()
 		state.mode = EngineEnums.EngineMode.CASTING
@@ -3216,13 +3645,27 @@ func _legal_activated(player_id: int) -> Array:
 	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return out
-	for oid in bf.object_ids:
+	var sources: Array = bf.object_ids.duplicate()
+	## Cards in your graveyard with an ability that works there (CR 113.6k).
+	var gy: Zone = state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, player_id)
+	if gy != null:
+		for gid in gy.object_ids:
+			var g: GameObject = state.objects.get(gid)
+			if g != null and g.definition is CardDefinition and (g.definition as CardDefinition).oracle_text.contains("graveyard"):
+				sources.append(gid)
+	for oid in sources:
 		var obj: GameObject = state.objects.get(oid)
-		if obj == null or obj.controller_id != player_id:
+		if obj == null:
+			continue
+		var mine := obj.controller_id == player_id
+		## (another player's permanent: only "Any player may activate this ability", CR 602.2)
+		if not mine and not (obj.definition is CardDefinition and (obj.definition as CardDefinition).oracle_text.contains("Any player may activate")):
 			continue
 		for a in _active_abilities(obj):
 			var ab := a as Ability
 			if ab == null or not ab.is_activated():
+				continue
+			if not mine and not ab.restrictions.has("ANY_PLAYER"):
 				continue
 			if _activation_reason(obj, ab) != "LEGAL":
 				continue
@@ -3308,15 +3751,27 @@ func _ability_on(obj: GameObject, ability_id: StringName) -> Ability:
 	return null
 
 
+func _has_cost_kind(ab: Ability, kind: StringName) -> bool:
+	for c in ab.costs:
+		if c is AbilityCost and (c as AbilityCost).kind == kind:
+			return true
+	return false
+
+
 func _activation_reason(obj: GameObject, ab: Ability) -> String:
 	if obj == null or ab == null:
 		return "NO_ABILITY"
-	if obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+	## CR 113.6k: an ability whose cost or effect moves its card out of the graveyard ("Exile ~ from your graveyard", "Return ~
+	## from your graveyard to the battlefield") works only while the card is in its owner's graveyard.
+	if ab.restrictions.has("FROM_GRAVEYARD"):
+		if obj.zone != EngineEnums.ZoneId.GRAVEYARD:
+			return "NOT_IN_GRAVEYARD"
+	elif obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return "NOT_BATTLEFIELD"
 	var actor := int(state.awaiting.get("player_id", -1))
 	if state.mode != EngineEnums.EngineMode.GIVING_PRIORITY:
 		return "NOT_YOUR_PRIORITY"
-	if actor != obj.controller_id:
+	if actor != obj.controller_id and not ab.restrictions.has("ANY_PLAYER"):
 		return "NOT_CONTROLLER"
 	if ab.restrictions.has("SORCERY_SPEED"):
 		if actor != state.active_player_id or not _is_main_phase() or not _stack_empty():
@@ -3416,7 +3871,7 @@ func _put_activated_on_stack() -> SubmitResult:
 	r.ok = false
 	var obj: GameObject = state.objects.get(_cast_source)
 	var ab: Ability = _ability_on(obj, _act_ability_id)
-	if obj == null or ab == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+	if obj == null or ab == null or (obj.zone != EngineEnums.ZoneId.BATTLEFIELD and not (obj.zone == EngineEnums.ZoneId.GRAVEYARD and ab.restrictions.has("FROM_GRAVEYARD"))):
 		r.error = "source gone"
 		return r
 	if _payment != null and not _payment.is_zero():
@@ -3429,7 +3884,10 @@ func _put_activated_on_stack() -> SubmitResult:
 		r.error = "cannot pay"
 		return r
 	var player_id := obj.controller_id
+	costs.picks = _act_cost_picks
 	costs.pay(obj, ab)
+	costs.picks = {}
+	_act_cost_picks = {}
 	if ab.restrictions.has("LOYALTY"):
 		obj.loyalty_turn = state.turn_number
 	if ab.restrictions.has("BOAST"):
@@ -3441,8 +3899,9 @@ func _put_activated_on_stack() -> SubmitResult:
 	var entry := StackEntry.new()
 	entry.stack_id = state.next_stack_id
 	state.next_stack_id += 1
-	entry.ctx = {"x": _act_x, "sacrificed_power": int(obj.marks.get("sac_power", 0))}
+	entry.ctx = {"x": _act_x, "sacrificed_power": int(obj.marks.get("sac_power", 0)), "sacrificed_toughness": int(obj.marks.get("sac_toughness", 0))}
 	obj.marks.erase("sac_power")
+	obj.marks.erase("sac_toughness")
 	_act_x = 0
 	_paid_by = []
 	entry.kind = StackEntry.Kind.ACTIVATED
@@ -3461,8 +3920,12 @@ func _put_activated_on_stack() -> SubmitResult:
 	kw.check_ward(entry)
 	if triggers != null:
 		triggers.on_ability_activated(self, obj, player_id)
+		triggers.check_crime(self, player_id, entry.targets)
 	if ab.has_sacrifice_cost():
 		state.zones.move(obj.object_id, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
+	## "{2}, Exile ~ from your graveyard: Draw a card." (CR 113.6k): the card leaves its graveyard as the cost is paid.
+	elif _has_cost_kind(ab, &"EXILE_SELF") and obj.zone == EngineEnums.ZoneId.GRAVEYARD:
+		state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
 	_cast_source = 0
 	_payment = null
 	_cast_targets = []
@@ -3638,6 +4101,15 @@ func _submit_decision(action: GameAction, accept: bool) -> SubmitResult:
 
 
 ## Temporary selection report. Disable by ignoring the returned text.
+## The choices a player makes to pay an activated ability's costs ("Sacrifice a creature": which one), from CostManager.choices:
+## [{index, kind, need, candidates, verb}]. Send the picks as GameAction extra {"cost_picks": {str(index): [object ids]}}.
+func cost_choices(object_id: int, ability_id: StringName) -> Array:
+	var obj: GameObject = state.objects.get(object_id) if state != null else null
+	if obj == null or costs == null:
+		return []
+	return costs.choices(obj, _ability_on(obj, ability_id))
+
+
 func activation_report(object_id: int) -> Dictionary:
 	var obj: GameObject = state.objects.get(object_id) if state != null else null
 	var source_name := "Unknown"
@@ -3961,6 +4433,11 @@ func _battlefield_text_has(fragment: String) -> bool:
 func _extra_blocks(obj: GameObject) -> int:
 	if _printed_line(obj, "can block any number of creatures"):
 		return 99
+	## "~ can block any number of creatures this turn" / "... an additional creature this turn" (an effect, marked for the turn)
+	if obj != null and int(obj.marks.get("block_any_turn", -1)) == state.turn_number:
+		return 99
 	if _printed_line(obj, "can block an additional creature each combat"):
+		return 1
+	if obj != null and int(obj.marks.get("block_extra_turn", -1)) == state.turn_number:
 		return 1
 	return 0

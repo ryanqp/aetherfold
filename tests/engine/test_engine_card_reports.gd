@@ -1686,12 +1686,19 @@ func test_pay_two_then_bite_only_when_the_payment_is_made() -> void:
 		for fx in fxs:
 			kinds.append(str((fx as AbilityEffect).kind))
 		assert_false(kinds.has("MAY"), "no separate may step before the payment")
-		assert_true(kinds.has("PAY_OPTIONAL") and kinds.has("FIGHT"), "payment and bite were read: %s" % str(kinds))
+		## "When you do, ..." is a reflexive trigger (CR 603.12): the bite is its own ability, targeted after the payment.
+		assert_true(kinds.has("PAY_OPTIONAL") and kinds.has("REFLEXIVE"), "payment, then the reflexive bite: %s" % str(kinds))
 		if paid:
 			engine.mana.add(0, ManaCost.parse("{2}"))
-		var e := engine.put_synthetic(itz, 0, fxs, {})
-		e.targets = [itz.object_id, bear.object_id]
+		## (Test Itz's own enters trigger from being put onto the battlefield is taken off first: only the reflexive part is measured)
+		var stack := engine.state.stack as MagicStack
+		engine.process_zone_events()
+		stack.entries.clear()
+		engine.put_synthetic(itz, 0, fxs, {})
 		engine.resolve_top()
+		assert_eq(stack.entries.size(), 1 if paid else 0, "the reflexive trigger is on the stack only if the payment was made")
+		if paid:
+			engine.resolve_top()
 		engine.sba.check(engine)
 		assert_eq(_on_bf(engine, bear), not paid, "the bear %s" % ("died" if paid else "lives without the payment"))
 

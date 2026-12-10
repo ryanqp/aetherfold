@@ -78,6 +78,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 				break
 		if not any_counter:
 			return false
+	## "for each Aura attached to it" (Kor Spiritdancer): attached to the source of the ability.
+	if bool(spec.get("attached_to_source", false)) and (source == null or obj.attached_to != source.object_id):
+		return false
 	## Any one of several specs ("creature or Vehicle").
 	var any_specs: Variant = spec.get("any", [])
 	if any_specs is Array and not (any_specs as Array).is_empty():

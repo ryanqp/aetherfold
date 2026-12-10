@@ -7,6 +7,10 @@ var catalog: CatalogSource
 var ir: Dictionary = {}
 var tokens: TokenCatalog = TokenCatalog.new()
 var loader: IrLoader = IrLoader.new()
+## What the Oracle reader made of each card's text, so the same text is read once per database (99 Islands, a token copy,
+## every game started from the same deck). Ability objects are never changed after they are built, so copies of a card share
+## them; each definition still gets its own array.
+var _parsed: Dictionary = {}
 
 
 func setup(p_catalog: CatalogSource, ir_dir: String = DEFAULT_IR_DIR) -> void:
@@ -41,10 +45,19 @@ func _from_row(row: Dictionary) -> CardDefinition:
 func _abilities_for(d: CardDefinition) -> Array:
 	var abs: Array = _ir_for(d)
 	if abs.is_empty():
-		abs = OracleIr.translate(d)
+		abs = _read_oracle(d)
+	return abs
+
+
+## OracleIr's reading of the card (spell abilities, else a permanent's lines), cached by everything the reader looks at.
+func _read_oracle(d: CardDefinition) -> Array:
+	var key := "\u001f".join(PackedStringArray([d.name, d.type_line, d.mana_cost, d.oracle_text, d.power, d.toughness, d.loyalty, ",".join(PackedStringArray(d.keywords))]))
+	if not _parsed.has(key):
+		var abs := OracleIr.translate(d)
 		if abs.is_empty():
 			abs = OracleIr.translate_permanent(d)
-	return abs
+		_parsed[key] = abs
+	return (_parsed[key] as Array).duplicate()
 
 
 func _build_abilities(d: CardDefinition) -> void:
@@ -52,9 +65,7 @@ func _build_abilities(d: CardDefinition) -> void:
 	if abs.is_empty():
 		## No hand-written IR: read what Oracle text says (instants/sorceries, activated abilities,
 		## ETBs, mana abilities). Lands also get the mana ability their basic land types give (CR 305.6).
-		abs = OracleIr.translate(d)
-		if abs.is_empty():
-			abs = OracleIr.translate_permanent(d)
+		abs = _read_oracle(d)
 		if d.is_land():
 			var have := {}
 			for a in abs:
@@ -105,8 +116,8 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## Enforced while paying (Engine._creature_mana_only_ctx): only creatures' mana can pay for this spell.
 	if low_line.begins_with("spend only mana produced by creatures to cast"):
 		return true
-	## The engine does not enforce a maximum hand size, so "no maximum hand size" already holds.
-	if low_line == "you have no maximum hand size.":
+	## "No maximum hand size" is honoured by RulesEngine.max_hand_size (the cleanup discard, CR 514.1).
+	if low_line in ["you have no maximum hand size.", "players have no maximum hand size.", "each player has no maximum hand size."]:
 		return true
 	if low_line in ["~ can't block.", "~ can't attack.", "~ can't attack or block.", "~ can't block or attack."]:
 		return true
@@ -141,6 +152,16 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 			return true
 	if low_line == "~ can't be blocked by more than one creature." or low_line == "each creature you control with power 4 or greater can't be blocked by more than one creature." or low_line.begins_with("~ can't attack or block unless you control another creature with power"):
 		return true
+	## Blocking rules printed on the attacker, enforced as blockers are declared (RulesEngine._can_block, _block_text_allows,
+	## min_blockers, lures_blockers): only when the group of creatures is one the reader turns into a query.
+	if low_line in ["creatures with power less than ~'s power can't block it.", "all creatures able to block ~ do so."]:
+		return true
+	if RegEx.create_from_string("^~ can't be blocked except by (two|three|four|five|\\d+) or more creatures\\.$").search(low_line) != null:
+		return true
+	var blk := RegEx.create_from_string("^~ can't be blocked (except )?by ([^.,]+)\\.$").search(low_line)
+	if blk != null and not blk.get_string(2).begins_with("more than") and not blk.get_string(2).contains(" or more ") \
+			and not OracleIr.new()._event_subject(blk.get_string(2), false).is_empty():
+		return true
 	if low_line == "you may choose not to untap ~ during your untap step." or low_line == "~ doesn't untap during your untap step." \
 			or low_line == "skip your draw step." or low_line == "~ can block only creatures with flying." \
 			or (low_line.begins_with("~ can't be blocked by creatures with power ") and (low_line.ends_with(" or less.") or low_line.ends_with(" or greater."))):
@@ -151,8 +172,9 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 		return true
 	if low_line.ends_with("can be your commander.") or low_line.contains("causes a triggered ability of that creature to trigger"):
 		return true
+	## ("... triggers an additional time" is read by OracleIr as an extra_trigger static; a variant it can't read stays unread.)
 	if low_line.contains("can't be countered") or low_line.contains("have riot") or low_line.contains("prevent all but 1 of that damage") \
-			or low_line.contains("triggers an additional time") or low_line.contains("while you're the monarch, add an additional"):
+			or low_line.contains("while you're the monarch, add an additional"):
 		return true
 	## "enters tapped unless ..." / reveal-or-tapped / shock: handled as it enters (EtbRules).
 	if not etb.is_empty() and low_line.contains("enters") and (low_line.contains("tapped") or low_line.contains("reveal") or low_line.contains("pay")):
@@ -169,10 +191,13 @@ func line_status(d: CardDefinition) -> Array:
 		return out
 	var etb := EtbRules.parse(d)
 	var covered: Array = []
+	var noted: Array = []
 	for a in d.abilities:
-		## An ability that carries a "Not coded yet" note is only partly read: it doesn't count as covered.
+		## An ability that carries a "Not coded yet" note is only partly read: it doesn't count as covered, and its line is unread.
 		if not _has_note(a as Ability):
 			covered.append(str((a as Ability).text).strip_edges())
+		else:
+			noted.append(str((a as Ability).text).strip_edges())
 	var text := OracleIr.normalize(d)
 	var is_spell := d.is_instant() or d.is_sorcery()
 	var lines: Array = []
@@ -182,6 +207,9 @@ func line_status(d: CardDefinition) -> Array:
 		var raw_line: String = lines[i]
 		var line := OracleIr.strip_ability_word(raw_line)
 		if line == "" or line.begins_with("•") or _keyword_line(line) or _handled_elsewhere(d, line, etb):
+			continue
+		## A die's result rows ("1—9 | Draw a card.") are read with their "Roll a d20." line (OracleIr.die_table).
+		if OracleIr.die_row(line) != null:
 			continue
 		## Level up / station band headers and their P/T lines are applied by LayerManager (KeywordLines.read_bands).
 		if RegEx.create_from_string("^(LEVEL|STATION) \\d+(-\\d+|\\+)$").search(line) != null or RegEx.create_from_string("^\\d+/\\d+$").search(line) != null:
@@ -205,11 +233,19 @@ func line_status(d: CardDefinition) -> Array:
 				ok = not OracleIr.new()._modal_permanent_line(d, line, bullets).is_empty()
 		elif is_spell:
 			var rd := OracleIr.new()
-			## "~ costs {2} less to cast if it targets a Dinosaur you control." is read as a cost discount (OracleIr._read).
-			var target_discount := OracleIr._match("^~ costs \\{(\\d+)\\} less to cast if it targets an? ([a-z]+) you control$", clean) != null
-			ok = target_discount or not rd._self_discount(clean).is_empty() or rd._read_effects(line)
+			## (a "Roll a d20." line reads with the result rows under it)
+			OracleIr.die_table = []
+			var rj := i + 1
+			while rj < lines.size() and OracleIr.die_row(str(lines[rj])) != null:
+				OracleIr.die_table.append(OracleIr.die_row(str(lines[rj])))
+				rj += 1
+			## Rules about casting it (target / self discounts, "cast ~ only during combat") are read by OracleIr.spell_rule.
+			ok = not OracleIr.spell_rule(clean).is_empty() or rd._read_effects(line)
+			OracleIr.die_table = []
+		elif noted.has(line):
+			ok = false
 		else:
-			ok = not (OracleIr._read_whole_or_by_sentence(d, clean) as Array).is_empty()
+			ok = OracleIr.line_fully_read(d, clean)
 		out.append({"line": line, "read": ok})
 	return out
 

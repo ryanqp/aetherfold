@@ -37,9 +37,9 @@ static func parse(json: Dictionary, source_url: String = "") -> NormalizedDeck:
 			var n := _card_name(c)
 			var q := int(c.get("quantity", 1))
 			if board == "commanders" or board == "commander":
-				deck.add_commander(n, q)
+				deck.add_commander(n, q, _printing(c))
 			else:
-				deck.add_main(n, q)
+				deck.add_main(n, q, _printing(c))
 	return deck
 
 
@@ -63,9 +63,9 @@ static func _ingest_board(deck: NormalizedDeck, board: Variant, as_commander: bo
 					continue
 				var q := int(v.get("quantity", v.get("count", 1)))
 				if as_commander:
-					deck.add_commander(n, q)
+					deck.add_commander(n, q, _printing(v))
 				else:
-					deck.add_main(n, q)
+					deck.add_main(n, q, _printing(v))
 	elif board is Array:
 		for v2 in board:
 			if not (v2 is Dictionary):
@@ -73,9 +73,21 @@ static func _ingest_board(deck: NormalizedDeck, board: Variant, as_commander: bo
 			var n2 := _card_name(v2)
 			var q2 := int(v2.get("quantity", 1))
 			if as_commander:
-				deck.add_commander(n2, q2)
+				deck.add_commander(n2, q2, _printing(v2))
 			else:
-				deck.add_main(n2, q2)
+				deck.add_main(n2, q2, _printing(v2))
+
+
+## The printing the deck uses: Moxfield's card object has "set", "cn" and "scryfall_id".
+static func _printing(entry: Variant) -> Dictionary:
+	if not (entry is Dictionary):
+		return {}
+	var c: Variant = (entry as Dictionary).get("card", entry)
+	if not (c is Dictionary):
+		return {}
+	var cd: Dictionary = c
+	return NormalizedDeck.clean_printing({"set": cd.get("set", ""), "collector_number": cd.get("cn", cd.get("collector_number", "")),
+		"scryfall_id": cd.get("scryfall_id", "")})
 
 
 static func _card_name(entry: Dictionary) -> String:

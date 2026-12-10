@@ -16,7 +16,7 @@ extends RefCounted
 
 const PAY_LIFE_FLOOR := 8
 
-const NUMBERS := {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
+const NUMBERS := {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 
 
 static func parse(def: CardDefinition) -> Dictionary:
@@ -43,6 +43,14 @@ static func parse(def: CardDefinition) -> Dictionary:
 	m = _m("~ enters(?: the battlefield)? tapped unless you have (\\w+) or more opponents", text)
 	if m != null and NUMBERS.has(m.get_string(1)):
 		return {"kind": "MIN_OPPONENTS", "n": int(NUMBERS[m.get_string(1)])}
+	## "~ enters tapped unless a player has 13 or less life." (the Bond lands: Abandoned Campground ...)
+	m = _m("~ enters(?: the battlefield)? tapped unless a player has (\\d+) or less life", text)
+	if m != null:
+		return {"kind": "ANY_LIFE_MAX", "n": int(m.get_string(1))}
+	## "~ enters tapped unless your opponents control eight or more lands." (Turbulent Fen and the Zendikar Rising cycle)
+	m = _m("~ enters(?: the battlefield)? tapped unless your opponents control (\\w+) or more lands", text)
+	if m != null and (NUMBERS.has(m.get_string(1)) or m.get_string(1).is_valid_int()):
+		return {"kind": "OPP_LANDS_MIN", "n": int(NUMBERS.get(m.get_string(1), int(m.get_string(1))))}
 	m = _m("~ enters(?: the battlefield)? tapped unless you control an? (.+?)(?:\\.|$)", text)
 	if m != null:
 		return {"kind": "CONTROL", "types": _types(m.get_string(1))}
@@ -50,9 +58,14 @@ static func parse(def: CardDefinition) -> Dictionary:
 
 
 ## Whether `def` enters tapped for `controller`, given the board as it is just before it arrives.
-## `hand` and `battlefield` are arrays of GameObject; `life` is the controller's life.
-static func tapped_on_entry(rule: Dictionary, hand: Array, battlefield: Array, life: int, opponents: int = 1) -> bool:
+## `hand` and `battlefield` are arrays of GameObject; `life` is the controller's life. `world`: lowest_life (any player still
+## in the game), opponent_lands (lands the controller's opponents control).
+static func tapped_on_entry(rule: Dictionary, hand: Array, battlefield: Array, life: int, opponents: int = 1, world: Dictionary = {}) -> bool:
 	match str(rule.get("kind", "")):
+		"ANY_LIFE_MAX":
+			return int(world.get("lowest_life", life)) > int(rule.get("n", 0))
+		"OPP_LANDS_MIN":
+			return int(world.get("opponent_lands", 0)) < int(rule.get("n", 0))
 		"MIN_OTHER_TYPE":
 			var have := 0
 			for o in battlefield:

@@ -58,9 +58,16 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"GIFT":
 			_gift(engine, entry, fx)
 		"SELF_EXILE_ON_RESOLVE":
-			entry.ctx["exile_self"] = true
+			## A spell is exiled as it finishes resolving (MagicStack); a permanent's own ability ("{1}{W}{U}: Exile ~.") exiles it
+			## now, and "Return it to the battlefield ... at the beginning of the next end step" finds it as ctx.last_moved.
+			if source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD and entry.kind != StackEntry.Kind.SPELL:
+				var gone: GameObject = engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
+				if gone != null:
+					entry.ctx["last_moved"] = gone.object_id
+			else:
+				entry.ctx["exile_self"] = true
 		"DISCARD_ANY_DRAW":
-			_discard_any_draw(ex, engine, entry)
+			_discard_any_draw(ex, engine, entry, int(fx.params.get("most", 99)))
 		"TAP_ATTACHED":
 			if source != null and engine.state.objects.has(source.attached_to):
 				(engine.state.objects[source.attached_to] as GameObject).tapped = true
@@ -546,6 +553,8 @@ static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int) 
 			copy.targets.append(tid)
 	(engine.state.stack as MagicStack).push(copy)
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, controller, {object_id = spell.object_id, stack_id = copy.stack_id, copy = true})
+	if engine.triggers != null:
+		engine.triggers.on_spell_copied(engine, obj, controller, copy.stack_id)
 	return copy
 
 
@@ -576,11 +585,12 @@ static func _read_ahead(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 # --- More precon effects --------------------------------------------------------------------------------
 
 ## "Discard any number of cards, then draw that many cards." Cards are picked one at a time; "Done" stops.
-static func _discard_any_draw(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry) -> void:
+static func _discard_any_draw(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, most: int = 99) -> void:
 	var pid := entry.controller_id
 	var n := int(entry.ctx.get("dad_n", 0))
 	var guard := 0
-	while guard < 20:
+	## ("Discard up to two cards, then draw that many cards": no more than `most`)
+	while guard < 20 and n < most:
 		guard += 1
 		var hand: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.HAND, pid)
 		if hand == null or hand.object_ids.is_empty():

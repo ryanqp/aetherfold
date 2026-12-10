@@ -8,6 +8,9 @@ var _shared: Dictionary = {}
 var _player_zones: Array = []
 ## Optional: Callable(obj) -> {power, toughness} read just before a permanent leaves (last known information).
 var lki_fn: Callable = Callable()
+## Optional: Callable(obj, counter_name, n) -> int, the replacement statics that change how many counters a permanent enters
+## with (Doubling Season, Hardened Scales: RulesEngine.counters_to_put). Without it, `n`.
+var counter_fn: Callable = Callable()
 
 
 static func is_shared(zone_id: int) -> bool:
@@ -70,6 +73,8 @@ func create(owner_id: int, zone_id: int, opts: Dictionary = {}) -> GameObject:
 	obj.face_id = int(opts.get("face_id", 0))
 	obj.is_token = bool(opts.get("is_token", false))
 	obj.is_commander = bool(opts.get("is_commander", false))
+	var pr: Variant = opts.get("printing", {})
+	obj.printing = (pr as Dictionary).duplicate() if pr is Dictionary else {}
 	obj.tapped = bool(opts.get("tapped", false))
 	if zone_id == EngineEnums.ZoneId.BATTLEFIELD and not opts.has("tapped"):
 		obj.tapped = _etb_tapped(obj.definition, owner_id)
@@ -94,16 +99,23 @@ func _on_enter(gs: GameState, obj: GameObject) -> void:
 	if not (obj.definition is CardDefinition):
 		return
 	var def := obj.definition as CardDefinition
+	## (CR 122.6: entering with counters is putting counters on it, so Doubling Season and the like apply)
 	if def.type_line.contains("Planeswalker") and not obj.counters.has("loyalty") and not obj.face_down:
-		obj.counters["loyalty"] = int(def.loyalty) if def.loyalty.is_valid_int() else 0
+		obj.counters["loyalty"] = _entering_counters(obj, "loyalty", int(def.loyalty) if def.loyalty.is_valid_int() else 0)
 	if obj.cast_mode == "impending" and def.kw().has("impending"):
-		obj.counters["time"] = int(def.kw().impending.n)
+		obj.counters["time"] = _entering_counters(obj, "time", int(def.kw().impending.n))
 	if not def.is_land() and obj.controller_id >= 0 and obj.controller_id < gs.players.size():
 		gs.players[obj.controller_id].nonland_entered_this_turn += 1
 	_enters_with_extra(gs, obj)
 	for c in enters_with_counters(def):
 		var add_n: int = obj.x_paid if bool(c.get("x", false)) else int(c.n)
-		obj.counters[str(c.name)] = int(obj.counters.get(str(c.name), 0)) + add_n
+		obj.counters[str(c.name)] = int(obj.counters.get(str(c.name), 0)) + _entering_counters(obj, str(c.name), add_n)
+
+
+func _entering_counters(obj: GameObject, counter_name: String, n: int) -> int:
+	if n <= 0 or not counter_fn.is_valid():
+		return n
+	return int(counter_fn.call(obj, counter_name, n))
 
 
 func move(object_id: int, dest_zone: int, dest_owner: int = EngineIds.NONE, skip_replacement: bool = false) -> GameObject:
@@ -187,6 +199,7 @@ func move(object_id: int, dest_zone: int, dest_owner: int = EngineIds.NONE, skip
 	new_obj.face_id = old.face_id
 	new_obj.is_token = old.is_token
 	new_obj.is_commander = old.is_commander
+	new_obj.printing = old.printing  ## the same physical card (CR 400.7 makes a new object, not a new card)
 	new_obj.tapped = dest_zone == EngineEnums.ZoneId.BATTLEFIELD and _etb_tapped(old.definition, new_obj.controller_id)
 	new_obj.summoned_this_turn = dest_zone == EngineEnums.ZoneId.BATTLEFIELD
 	new_obj.damage_marked = 0
@@ -339,10 +352,19 @@ func _etb_tapped(definition, controller: int) -> bool:
 		gs.log.append(EngineEnums.EventType.LIFE_CHANGE, controller, {to_player = controller, amount = int(rule.get("n", 0))})
 		return false
 	var live_opponents := 0
+	var lowest_life := 1 << 30
 	for pl in gs.players:
+		if not pl.lost:
+			lowest_life = mini(lowest_life, int(pl.life))
 		if pl.player_id != controller and not pl.lost:
 			live_opponents += 1
-	var tapped := EtbRules.tapped_on_entry(rule, hand, mine, life, live_opponents)
+	var opp_lands := 0
+	if bz != null:
+		for oid2 in bz.object_ids:
+			var o2: GameObject = gs.objects.get(oid2)
+			if o2 != null and o2.controller_id != controller and o2.definition is CardDefinition and (o2.definition as CardDefinition).is_land():
+				opp_lands += 1
+	var tapped := EtbRules.tapped_on_entry(rule, hand, mine, life, live_opponents, {"lowest_life": lowest_life, "opponent_lands": opp_lands})
 	if str(rule.get("kind")) == "PAY_LIFE" and not tapped:
 		gs.players[controller].life -= int(rule.get("n", 0))
 		gs.log.append(EngineEnums.EventType.LIFE_CHANGE, controller, {to_player = controller, amount = int(rule.get("n", 0))})
@@ -454,4 +476,4 @@ func _enters_with_extra(gs: GameState, entering: GameObject) -> void:
 				if Query._matches(entering, src, spec["per"]):
 					already -= 1
 				n *= maxi(0, already)
-			entering.counters["+1/+1"] = int(entering.counters.get("+1/+1", 0)) + n
+			entering.counters["+1/+1"] = int(entering.counters.get("+1/+1", 0)) + _entering_counters(entering, "+1/+1", n)

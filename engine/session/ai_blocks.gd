@@ -6,7 +6,8 @@ extends RefCounted
 ##   1. a block that kills the attacker and survives, or one that simply survives;
 ##   2. an even-or-better trade (blocker worth no more power than the attacker);
 ##   3. chump blocks, only while the unblocked damage would be lethal.
-## Menace attackers are left alone unless chumping is forced (two blockers are spent).
+## Menace attackers are left alone unless chumping is forced (two blockers are spent); "can't be blocked except by three or more
+## creatures" likewise with three. Creatures able to block a Lure-style attacker ("all creatures able to block ~ do so") block it.
 
 
 ## Returns {attacker_id: [blocker ids]} ready for a DECLARE_BLOCKERS action.
@@ -33,9 +34,25 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 	for atk in attackers:
 		incoming += threat(engine, atk)
 
+	# 0. "All creatures able to block ~ do so." and "Target creature blocks ~ this turn if able." (CR 509.1c): every creature
+	# under such a requirement blocks an attacker it names.
+	for blk0 in _untapped_creatures(engine, defender_id):
+		var forced := engine.forced_block(blk0)
+		for atk0 in attackers:
+			var required: bool = engine.lures_blockers(atk0) or forced == 0 or forced == atk0.object_id
+			if required and engine.can_block_attacker(blk0.object_id, atk0.object_id):
+				var ids: Array = out.get(atk0.object_id, [])
+				ids.append(blk0.object_id)
+				out[atk0.object_id] = ids
+				used[blk0.object_id] = true
+				break
+	for atk1 in attackers:
+		if out.has(atk1.object_id):
+			incoming -= _prevented(engine, atk1, (out[atk1.object_id] as Array).map(func(i: int) -> GameObject: return engine.state.objects.get(i)))
+
 	# 1. Good blocks.
 	for atk in attackers:
-		if engine.has_keyword(atk, "Menace"):
+		if out.has(atk.object_id) or engine.min_blockers(atk) > 1:
 			continue
 		var best: GameObject = null
 		var best_score := 0
@@ -67,7 +84,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 
 	# 2. Trades.
 	for atk in attackers:
-		if out.has(atk.object_id) or engine.has_keyword(atk, "Menace"):
+		if out.has(atk.object_id) or engine.min_blockers(atk) > 1:
 			continue
 		for blk in _untapped_creatures(engine, defender_id):
 			if used.has(blk.object_id) or not engine.can_block_attacker(blk.object_id, atk.object_id):
@@ -85,7 +102,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 			break
 		if out.has(atk.object_id):
 			continue
-		var need := 2 if engine.has_keyword(atk, "Menace") else 1
+		var need := engine.min_blockers(atk)
 		var picks: Array = []
 		for blk in _weakest_first(engine, _untapped_creatures(engine, defender_id)):
 			if used.has(blk.object_id) or not engine.can_block_attacker(blk.object_id, atk.object_id):
@@ -215,7 +232,7 @@ static func choose_attackers(engine: RulesEngine, player_id: int, defender_id: i
 ## Two untapped blockers that together kill `atk`, where the attacker's damage can't kill both and what it can kill is worth less
 ## than the attacker. [] when no such pair exists. Pairs the weakest combination first.
 static func _gang_block(engine: RulesEngine, atk: GameObject, defender_id: int, used: Dictionary) -> Array:
-	if engine.single_blocker_only(atk):
+	if engine.single_blocker_only(atk) or engine.min_blockers(atk) > 2:
 		return []
 	var pool: Array = []
 	for blk in _untapped_creatures(engine, defender_id):

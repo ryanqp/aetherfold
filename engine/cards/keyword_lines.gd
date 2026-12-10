@@ -181,6 +181,11 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if m != null:
 		out["additional_life"] = int(m.get_string(1))
 		return true
+	## "As an additional cost to cast this spell, exile a creature card from your graveyard." (Cobbled Lancer, Makeshift Mauler)
+	m = _m("^as an additional cost to cast (?:this spell|~), exile (a|an|two|three) ([a-z]+ )?cards? from your graveyard$", low)
+	if m != null:
+		out["additional_exile_gy"] = {"n": {"a": 1, "an": 1, "two": 2, "three": 3}[m.get_string(1)], "what": m.get_string(2).strip_edges()}
+		return true
 	## Sephara: "You may pay {W} and tap four untapped creatures you control with flying rather than pay ~'s mana cost."
 	m = _m("^you may pay " + MANA + " and tap (two|three|four|five|\\d+) untapped creatures you control with ([a-z]+) rather than pay (?:~'s|this spell's) mana cost$", low)
 	if m != null:

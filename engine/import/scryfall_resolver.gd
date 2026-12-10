@@ -127,15 +127,31 @@ func _normalize_api_card(card: Dictionary) -> Dictionary:
 	var legs: Variant = card.get("legalities", {})
 	if legs is Dictionary:
 		legal = str((legs as Dictionary).get("commander", "legal")) == "legal"
-	## Every face with its own rules (transform, MDFC, split, adventure): the engine plays the other face too.
+	## Every face with its own rules (transform, MDFC, split, adventure): the engine plays the other face too. A double-faced
+	## card's faces have their own pictures (the table shows the back face while it is up).
 	var faces_out: Array = []
 	if card.get("card_faces") is Array:
 		for f in card.get("card_faces"):
 			if f is Dictionary:
 				var fd: Dictionary = f
-				faces_out.append({name = str(fd.get("name", "")), mana_cost = str(fd.get("mana_cost", "")), type_line = str(fd.get("type_line", "")),
+				var face_row := {name = str(fd.get("name", "")), mana_cost = str(fd.get("mana_cost", "")), type_line = str(fd.get("type_line", "")),
 					oracle_text = str(fd.get("oracle_text", "")), power = str(fd.get("power", "")), toughness = str(fd.get("toughness", "")),
-					loyalty = str(fd.get("loyalty", "")), colors = fd.get("colors", card.get("colors", []))})
+					loyalty = str(fd.get("loyalty", "")), colors = fd.get("colors", card.get("colors", []))}
+				if str(fd.get("defense", "")) != "":
+					face_row["defense"] = str(fd.get("defense", ""))
+				var fimg: Variant = fd.get("image_uris", {})
+				if fimg is Dictionary and not (fimg as Dictionary).is_empty():
+					face_row["images"] = {small = str(fimg.get("small", "")), normal = str(fimg.get("normal", "")),
+						large = str(fimg.get("large", "")), art_crop = str(fimg.get("art_crop", ""))}
+				faces_out.append(face_row)
+	## The tokens this card can make (Scryfall's related cards): shown and checked by token-producing effects.
+	var token_names: Array = []
+	if card.get("all_parts") is Array:
+		for part in card.get("all_parts"):
+			if part is Dictionary and str((part as Dictionary).get("component", "")) == "token":
+				var tn := str((part as Dictionary).get("name", ""))
+				if tn != "" and not token_names.has(tn):
+					token_names.append(tn)
 	var out_row := {
 		id = str(card.get("id", "")),
 		oracle_id = str(card.get("oracle_id", "")),
@@ -158,6 +174,14 @@ func _normalize_api_card(card: Dictionary) -> Dictionary:
 		faces = faces_out,
 		images = images,
 	}
+	## Optional fields, only kept when the card has them (most cards don't): a battle's defense (CR 310.4), the mana a
+	## permanent can make, and the tokens it makes.
+	if str(card.get("defense", "")) != "":
+		out_row["defense"] = str(card.get("defense", ""))
+	if card.get("produced_mana") is Array and not (card.get("produced_mana") as Array).is_empty():
+		out_row["produced_mana"] = card.get("produced_mana")
+	if not token_names.is_empty():
+		out_row["token_names"] = token_names
 	return with_front_face(out_row, card)
 
 
@@ -177,6 +201,8 @@ static func with_front_face(row: Dictionary, card: Dictionary) -> Dictionary:
 	for k in ["power", "toughness", "loyalty"]:
 		if str(row.get(k, "")) == "":
 			row[k] = str(f.get(k, ""))
+	if str(row.get("defense", "")) == "" and str(f.get("defense", "")) != "":
+		row["defense"] = str(f.get("defense", ""))
 	## A transform / modal card has no top-level colors either: the front face's colors are the card's colors.
 	var row_colors: Variant = row.get("colors", [])
 	if (row_colors is Array and (row_colors as Array).is_empty()) and f.get("colors") is Array:

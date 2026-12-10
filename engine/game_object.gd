@@ -76,6 +76,9 @@ var marks: Dictionary = {}
 var regen_shields: int = 0
 ## Double-faced cards (CR 712): the front face's definition while the back face is up (transformed / converted).
 var front_def = null
+## The printing of this physical card from the player's deck list ({set, collector_number, scryfall_id}): only the art the table
+## shows; the rules come from the card's Oracle text, whatever the printing. {} = the catalog's default printing.
+var printing: Dictionary = {}
 ## Detain (CR 701.35): the player whose next turn ends it (-1 = not detained).
 var detained_by: int = -1
 ## Space sculptor (CR 702.158): "alpha", "beta" or "gamma".

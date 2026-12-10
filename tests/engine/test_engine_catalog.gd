@@ -93,6 +93,59 @@ func test_double_faced_cards_have_art() -> void:
 	assert_true(str((row.get("images", {}) as Dictionary).get("normal", "")) != "", "the front face's picture is used")
 
 
+func test_each_face_of_a_double_faced_card_has_its_own_picture() -> void:
+	var row: Dictionary = cat.find_by_name("Delver of Secrets")
+	var faces: Array = row.get("faces", [])
+	assert_eq(faces.size(), 2)
+	var front: Dictionary = (faces[0] as Dictionary).get("images", {})
+	var back: Dictionary = (faces[1] as Dictionary).get("images", {})
+	assert_true(str(back.get("normal", "")) != "", "the back face has a picture")
+	assert_ne(str(front.get("normal", "")), str(back.get("normal", "")), "a different one")
+
+
+func test_the_table_shows_the_back_face_while_it_is_up() -> void:
+	## Transformed (the definition in play is the back face): the back face's picture, cached under its own id.
+	var engine := RulesEngine.new()
+	engine.setup(FormatRules.commander_1v1_table(), 1)
+	var d := _definition("Delver of Secrets")
+	var obj: GameObject = engine.state.zones.create(0, EngineEnums.ZoneId.BATTLEFIELD, {definition = d.back_face})
+	var card: Dictionary = TableView._card_dict(engine, obj, cat)
+	var back: Dictionary = ((cat.find_by_name("Delver of Secrets").get("faces", []) as Array)[1] as Dictionary).get("images", {})
+	assert_eq(str((card.get("images", {}) as Dictionary).get("normal", "")), str(back.get("normal", "")))
+	assert_true(str(card.get("scryfall_id", "")).ends_with("-back1"), "its own cache id: %s" % str(card.get("scryfall_id", "")))
+
+
+func test_a_battle_has_its_defense() -> void:
+	var row: Dictionary = cat.find_by_name("Invasion of Zendikar")
+	assert_eq(str(row.get("defense", "")), "3", "CR 310.4: a battle's defense")
+
+
+func test_a_card_that_makes_tokens_names_them() -> void:
+	var row: Dictionary = cat.find_by_name("Raise the Alarm")
+	assert_true((row.get("token_names", []) as Array).has("Soldier"), str(row.get("token_names", [])))
+
+
+func test_no_token_is_stored_as_a_card() -> void:
+	## Tokens, emblems and the double-sided Role tokens Scryfall files under "flip" are never game cards.
+	var tokens: Array = []
+	for row in cat.cards_by_id.values():
+		if str((row as Dictionary).get("type_line", "")).begins_with("Token ") or str((row as Dictionary).get("layout", "")) in ["token", "double_faced_token", "emblem"]:
+			tokens.append(str((row as Dictionary).get("name", "")))
+	assert_eq(tokens, [], "token rows")
+
+
+func test_cards_dropped_from_the_bulk_file_are_kept_and_marked() -> void:
+	## AUDIT-style safety: a rebuild never drops a card silently (tools/build_catalog.gd carries them over).
+	var meta: Dictionary = cat.meta if cat.meta is Dictionary else {}
+	if int(meta.get("carried_over", 0)) == 0:
+		return
+	var marked := 0
+	for row in cat.cards_by_name.values():
+		if bool((row as Dictionary).get("not_in_bulk", false)):
+			marked += 1
+	assert_true(marked > 0, "carried-over rows are marked not_in_bulk")
+
+
 func test_an_old_saved_deck_gets_its_double_faced_cards_back() -> void:
 	## A deck saved before the catalog kept faces holds "Delver of Secrets" with bare face names (AUDIT-003).
 	var old_row := {name = "Delver of Secrets // Insectile Aberration", layout = "transform", faces = ["Delver of Secrets", "Insectile Aberration"], oracle_text = ""}

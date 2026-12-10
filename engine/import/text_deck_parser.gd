@@ -33,12 +33,13 @@ func parse(raw: String) -> NormalizedDeck:
 			continue
 		var n := str(parsed.get("name", ""))
 		var q := int(parsed.get("quantity", 1))
+		var pr: Dictionary = parsed.get("printing", {})
 		if section in CMD_SECTIONS or n.to_lower().begins_with("commander:"):
 			if n.to_lower().begins_with("commander:"):
 				n = n.substr(10).strip_edges()
-			deck.add_commander(n, q)
+			deck.add_commander(n, q, pr)
 		else:
-			deck.add_main(n, q)
+			deck.add_main(n, q, pr)
 		pending_name = n
 	if deck.name == "Imported Deck" and pending_name != "":
 		deck.name = "Imported Deck"
@@ -71,6 +72,7 @@ func _card_line(line: String) -> Dictionary:
 	if m:
 		qty = int(m.get_string(1))
 		rest = m.get_string(2).strip_edges()
+	var printing := _printing(rest)
 	rest = _strip_set(rest)
 	rest = DeckText.sanitize_name(rest)
 	if rest == "" or rest.to_lower() == "deck" or rest.to_lower() == "sideboard":
@@ -79,13 +81,31 @@ func _card_line(line: String) -> Dictionary:
 		qty = 1
 	if qty > 99:
 		qty = 99
-	return {name = rest, quantity = qty}
+	var out := {name = rest, quantity = qty}
+	if not printing.is_empty():
+		out["printing"] = printing
+	return out
+
+
+## The edition after the name, as Moxfield / Arena / MTGO lists write it: "Sol Ring (C21) 263", "Sol Ring [C21] 263",
+## "Sol Ring (C21)". {} when the line names no set.
+func _printing(rest: String) -> Dictionary:
+	var re := RegEx.create_from_string("\\s[\\(\\[]([A-Za-z0-9]{2,6})[\\)\\]](?:\\s+([0-9A-Za-z★-]+))?")
+	var m := re.search(rest)
+	if m == null:
+		return {}
+	var p := {"set": m.get_string(1).to_lower()}
+	if m.get_string(2) != "":
+		p["collector_number"] = m.get_string(2)
+	return p
 
 
 func _strip_set(name: String) -> String:
 	var s := name.strip_edges()
-	var cut := s.find(" (")
-	if cut > 0:
-		s = s.substr(0, cut)
+	## "Sol Ring (C21) 263" and "Arcane Signet [CMR] 297": the name ends where the edition starts.
+	for opener in [" (", " ["]:
+		var cut := s.find(opener)
+		if cut > 0:
+			s = s.substr(0, cut)
 	s = s.replace("*F*", "").replace("*f*", "")
 	return s.strip_edges()

@@ -8,12 +8,14 @@ var commanders: Array = []
 var mainboard: Array = []
 
 
-func add_commander(card_name: String, quantity: int = 1) -> void:
-	_add_to(commanders, card_name, quantity)
+## `printing` is the edition the deck list chose, when it says: {set, collector_number, scryfall_id} (any of them). It is kept
+## on the entry ("printing") so the table can show that printing's art; the rules come from the card, whichever printing it is.
+func add_commander(card_name: String, quantity: int = 1, printing: Dictionary = {}) -> void:
+	_add_to(commanders, card_name, quantity, printing)
 
 
-func add_main(card_name: String, quantity: int = 1) -> void:
-	_add_to(mainboard, card_name, quantity)
+func add_main(card_name: String, quantity: int = 1, printing: Dictionary = {}) -> void:
+	_add_to(mainboard, card_name, quantity, printing)
 
 
 ## Drops every copy of a card from the mainboard (tokens that a list site includes by mistake).
@@ -79,10 +81,10 @@ static func from_dict(d: Dictionary) -> NormalizedDeck:
 	deck.source_url = str(d.get("sourceUrl", d.get("source_url", "")))
 	for e in d.get("commander", d.get("commanders", [])):
 		if e is Dictionary:
-			deck.add_commander(str(e.get("name", "")), int(e.get("quantity", 1)))
+			deck.add_commander(str(e.get("name", "")), int(e.get("quantity", 1)), e.get("printing", {}))
 	for e2 in d.get("mainboard", []):
 		if e2 is Dictionary:
-			deck.add_main(str(e2.get("name", "")), int(e2.get("quantity", 1)))
+			deck.add_main(str(e2.get("name", "")), int(e2.get("quantity", 1)), e2.get("printing", {}))
 	return deck
 
 
@@ -95,11 +97,17 @@ func to_deck_list() -> DeckList:
 			oid = str(e.get("name", "")).strip_edges().to_lower()
 		ids.append(oid)
 	list.commander_oracle_ids = ids
+	for e in commanders:
+		if (e as Dictionary).has("printing"):
+			list.commander_printings[str(e.get("name", ""))] = e["printing"]
 	for e2 in mainboard:
-		list.library.append({
+		var row := {
 			name = str(e2.get("name", "")),
 			count = int(e2.get("quantity", 1)),
-		})
+		}
+		if (e2 as Dictionary).has("printing"):
+			row["printing"] = e2["printing"]
+		list.library.append(row)
 	return list
 
 
@@ -120,13 +128,31 @@ func _stamp(e: Dictionary, row: Dictionary) -> void:
 		e["name"] = str(row.get("name", ""))
 
 
-func _add_to(arr: Array, card_name: String, quantity: int) -> void:
+func _add_to(arr: Array, card_name: String, quantity: int, printing: Dictionary = {}) -> void:
 	var n := DeckText.sanitize_name(card_name)
 	if n == "":
 		return
 	var q := maxi(1, quantity)
+	var p := clean_printing(printing)
 	for e in arr:
 		if str(e.get("name", "")) == n:
 			e["quantity"] = int(e.get("quantity", 1)) + q
+			if not p.is_empty() and not (e as Dictionary).has("printing"):
+				e["printing"] = p
 			return
-	arr.append({name = n, quantity = q})
+	var entry := {name = n, quantity = q}
+	if not p.is_empty():
+		entry["printing"] = p
+	arr.append(entry)
+
+
+## Only the known keys, as strings, with empty ones left out: {set, collector_number, scryfall_id}.
+static func clean_printing(printing: Variant) -> Dictionary:
+	var out := {}
+	if not (printing is Dictionary):
+		return out
+	for k in ["set", "collector_number", "scryfall_id"]:
+		var v := str((printing as Dictionary).get(k, "")).strip_edges()
+		if v != "" and v != "<null>":
+			out[k] = v.to_lower() if k == "set" else v
+	return out

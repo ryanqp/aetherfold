@@ -105,7 +105,7 @@ func _parse_catalog() -> Dictionary:
 			continue
 		## Art cards, tokens, emblems and the like are not cards you can put in a deck; they must never answer to a real
 		## card's name ("Delver of Secrets" used to find the art card).
-		if str(card.get("layout", "normal")) in NOT_GAME_LAYOUTS:
+		if str(card.get("layout", "normal")) in NOT_GAME_LAYOUTS or str(card.get("type_line", "")).begins_with("Token "):
 			continue
 		var cid := str(card.get("id", ""))
 		if cid != "":

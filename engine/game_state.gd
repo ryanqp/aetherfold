@@ -13,6 +13,13 @@ var end_turn_requested: bool = false
 ## Extra turns (CR 500.7), next one first: [{pid, lose}]; "lose" ends that player's game at the end step of that turn.
 var extra_turns: Array = []
 var lose_at_end_turn: int = -1
+## Additional phases (CR 500.8): [{end_step, phases: ["COMBAT", "MAIN"]}] waiting for the phase that ends with `end_step` to end;
+## step_queue is the steps still to come before the normal order resumes. combats_this_turn counts beginning of combat steps.
+var pending_phases: Array = []
+var step_queue: Array = []
+var combats_this_turn: int = 0
+## Game-wide effects for one turn, as {name: turn_number} ("Damage can't be prevented this turn": no_prevention).
+var turn_marks: Dictionary = {}
 ## CR 724: the player who is the monarch (draws at their end step), -1 for none.
 var monarch_id: int = -1
 var active_player_id: int = 0

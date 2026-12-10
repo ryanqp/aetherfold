@@ -106,10 +106,16 @@ func _finish_step_and_enter_next() -> void:
 		if st.step == EngineEnums.Step.CLEANUP:
 			_rotate_turn(st)
 		else:
-			st.step = _next_step(st.step)
+			_queue_additional_phases(st)
+			if not st.step_queue.is_empty():
+				st.step = int(st.step_queue.pop_front())
+			else:
+				st.step = _next_step(st.step)
 			## CR 508.8: no attackers means the declare blockers and combat damage steps are skipped.
 			if st.step == EngineEnums.Step.DECLARE_BLOCKERS and not _has_attackers(st):
 				st.step = EngineEnums.Step.END_COMBAT
+				while not st.step_queue.is_empty() and int(st.step_queue[0]) in [EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT]:
+					st.step_queue.pop_front()
 		_sync_phase(st)
 		st.passed_since_action.clear()
 		st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
@@ -132,6 +138,9 @@ func end_the_turn() -> void:
 		return
 	var st := eng.state
 	st.passed_since_action.clear()
+	## (no additional phases are left to come)
+	st.pending_phases = []
+	st.step_queue = []
 	st.step = EngineEnums.Step.CLEANUP
 	_sync_phase(st)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {step = st.step, phase = st.phase, turn = st.turn_number})
@@ -157,6 +166,9 @@ func _rotate_turn(st: GameState) -> void:
 	if lose_this_turn:
 		st.lose_at_end_turn = st.turn_number
 	st.draw_pending = false
+	st.pending_phases = []
+	st.step_queue = []
+	st.combats_this_turn = 0
 	for i in n:
 		st.land_played[i] = false
 	_clear_sickness(st, st.active_player_id)
@@ -194,8 +206,41 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 					st.draw_pending = true
 				else:
 					eng.draw_card(st.active_player_id)
+		EngineEnums.Step.BEGIN_COMBAT:
+			## An additional combat phase (CR 500.8): the creatures of the last combat were removed from combat as it ended (CR 511.3).
+			st.combats_this_turn += 1
+			if st.combats_this_turn > 1 and st.combat is CombatState:
+				var pcs := st.combat as CombatState
+				pcs.attacker_ids.clear()
+				pcs.blockers.clear()
+				pcs.defenders.clear()
+				pcs.blocks_declared = false
+				pcs.damage_plans.clear()
+				pcs.damage_passes_done = 0
+				pcs.damage_split = false
 		EngineEnums.Step.COMBAT_DAMAGE:
 			eng.apply_combat_damage()
+		EngineEnums.Step.END_COMBAT:
+			## Decayed (CR 702.147a) and "When ~ attacks or blocks, sacrifice it at end of combat.": done as the end of combat step
+			## begins (the delayed trigger, applied directly).
+			var bfz: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+			if bfz != null:
+				for soid in bfz.object_ids.duplicate():
+					var so: GameObject = st.objects.get(soid)
+					if so != null and bool(so.marks.get("sacrifice at end of combat", false)):
+						so.marks.erase("sacrifice at end of combat")
+						so.marks["sacrificed"] = true
+						st.zones.move(so.object_id, EngineEnums.ZoneId.GRAVEYARD, so.owner_id)
+					## "Destroy that creature at end of combat." (Infernal Medusa, Cockatrice)
+					elif so != null and bool(so.marks.get("destroy at end of combat", false)):
+						so.marks.erase("destroy at end of combat")
+						eng.destroy_permanent(so)
+					## "Whenever ~ blocks, return it to its owner's hand at end of combat." (Wall of Junk)
+					elif so != null and int(so.marks.get("return_hand_end_combat", -1)) == st.turn_number:
+						so.marks.erase("return_hand_end_combat")
+						st.zones.move(so.object_id, EngineEnums.ZoneId.HAND, so.owner_id)
+				if eng.sba != null:
+					eng.sba.check(eng)
 		EngineEnums.Step.CLEANUP:
 			## CR 514.1: discard down to the maximum hand size (the player picks which cards).
 			var over := eng.hand_size(st.active_player_id) - eng.max_hand_size(st.active_player_id)
@@ -252,6 +297,13 @@ func _untap(st: GameState) -> void:
 			if obj.marks.has("frozen"):
 				obj.marks.erase("frozen")
 				continue
+			## "That creature doesn't untap during its controller's untap step for as long as you control ~." (Icefall Regent,
+			## Frost Titan-style): held while that permanent is still on the battlefield under the same player.
+			if obj.marks.has("frozen_while"):
+				var holder: GameObject = st.objects.get(int((obj.marks["frozen_while"] as Dictionary).get("id", 0)))
+				if holder != null and holder.zone == EngineEnums.ZoneId.BATTLEFIELD and holder.controller_id == int((obj.marks["frozen_while"] as Dictionary).get("controller", -1)):
+					continue
+				obj.marks.erase("frozen_while")
 			## Stun counter (CR 122.1g): instead of untapping, a stunned permanent loses one stun counter.
 			if obj.tapped and int(obj.counters.get("stun", 0)) > 0:
 				obj.counters["stun"] = int(obj.counters["stun"]) - 1
@@ -317,6 +369,38 @@ func _receives_priority(step: int) -> bool:
 		var eng := _eng()
 		return eng != null and eng.state.stack is MagicStack and not (eng.state.stack as MagicStack).is_empty()
 	return true
+
+
+## "After this phase, there is an additional combat phase [followed by an additional main phase]." (CR 500.8): as the phase they
+## were made in ends, its additional phases come next, the most recently made first, then the step that would have followed.
+func _queue_additional_phases(st: GameState) -> void:
+	if st.pending_phases.is_empty():
+		return
+	var ending := st.step
+	var due: Array = []
+	var keep: Array = []
+	for pp in st.pending_phases:
+		if int((pp as Dictionary).get("end_step", -1)) == ending:
+			due.append(pp)
+		else:
+			keep.append(pp)
+	if due.is_empty():
+		return
+	st.pending_phases = keep
+	var inserted: Array = []
+	for pp2 in due:
+		var steps: Array = []
+		for ph in (pp2 as Dictionary).get("phases", []):
+			if str(ph) == "COMBAT":
+				steps.append_array([EngineEnums.Step.BEGIN_COMBAT, EngineEnums.Step.DECLARE_ATTACKERS, EngineEnums.Step.DECLARE_BLOCKERS,
+					EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT])
+			elif str(ph) == "MAIN":
+				steps.append(EngineEnums.Step.POSTCOMBAT_MAIN)
+		inserted = steps + inserted
+	## then what would have come next (unless steps were already queued after this one)
+	if st.step_queue.is_empty():
+		inserted.append(_next_step(ending))
+	st.step_queue = inserted + st.step_queue
 
 
 func _next_step(step: int) -> int:

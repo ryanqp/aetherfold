@@ -4,6 +4,8 @@ extends Control
 ## A centered pick screen over the table: a title, an optional subtitle and a list of options, each with a
 ## name and a line of detail. Used for targets, hideaway, discard, colors, creature types and yes/no
 ## questions. Emits `picked(value)` for an option and `cancelled` for the optional last button.
+## An option with "disabled": true is shown greyed out and can't be picked; its detail says why (an ability that can't be
+## activated right now, in a card's menu).
 
 signal picked(value)
 signal cancelled
@@ -16,22 +18,57 @@ const INK := Color(0.93, 0.91, 0.86)
 const MUTED := Color(0.66, 0.66, 0.62)
 
 var signature := ""
+## Docked (choosing a target): nothing is dimmed and the list sits at the right edge, so the table stays clickable; the table
+## highlights the legal targets and a click on one of them answers too.
+var docked := false
+
+
+var _options: Array = []
+var _cancel_text := ""
+
+
+## Keyboard: the number keys pick the n-th option that can be picked (0-based here; the table maps 1-9). False when there is none.
+func pick_number(n: int) -> bool:
+	var k := 0
+	for o in _options:
+		if bool((o as Dictionary).get("disabled", false)):
+			continue
+		if k == n:
+			picked.emit((o as Dictionary).get("value"))
+			return true
+		k += 1
+	return false
+
+
+## Keyboard: Esc presses the cancel button when the screen has one. False when it can't be cancelled.
+func press_cancel() -> bool:
+	if _cancel_text == "":
+		return false
+	cancelled.emit()
+	return true
 
 
 ## `faces` are ready-made card pictures (Controls) shown across the top, for questions about specific cards.
 func show_choices(title: String, sub: String, options: Array, cancel_text: String = "", faces: Array = []) -> void:
 	for ch in get_children():
 		ch.queue_free()
+	_options = options
+	_cancel_text = cancel_text
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	mouse_filter = Control.MOUSE_FILTER_STOP
+	mouse_filter = Control.MOUSE_FILTER_IGNORE if docked else Control.MOUSE_FILTER_STOP
 	z_index = 100
-	var dim := ColorRect.new()
-	dim.color = Color(0, 0, 0, 0.55)
-	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	dim.mouse_filter = Control.MOUSE_FILTER_STOP
-	add_child(dim)
+	if not docked:
+		var dim := ColorRect.new()
+		dim.color = Color(0, 0, 0, 0.55)
+		dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		dim.mouse_filter = Control.MOUSE_FILTER_STOP
+		add_child(dim)
 	var center := CenterContainer.new()
-	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	center.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE if docked else Control.PRESET_FULL_RECT)
+	if docked:
+		center.offset_left = -470
+		center.offset_right = -16
+		center.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(center)
 	var panel := PanelContainer.new()
 	var st := StyleBoxFlat.new()
@@ -44,7 +81,7 @@ func show_choices(title: String, sub: String, options: Array, cancel_text: Strin
 	st.content_margin_top = 18
 	st.content_margin_bottom = 18
 	panel.add_theme_stylebox_override("panel", st)
-	panel.custom_minimum_size = Vector2(520, 0)
+	panel.custom_minimum_size = Vector2(440 if docked else 520, 0)
 	center.add_child(panel)
 	var col := VBoxContainer.new()
 	col.add_theme_constant_override("separation", 10)
@@ -76,8 +113,14 @@ func show_choices(title: String, sub: String, options: Array, cancel_text: Strin
 	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	list.add_theme_constant_override("separation", 6)
 	scroll.add_child(list)
+	var shown := 0
 	for o in options:
-		list.add_child(_option_button(o))
+		var ob := _option_button(o)
+		## (the first nine pickable options show their number key)
+		if not bool((o as Dictionary).get("disabled", false)) and shown < 9:
+			shown += 1
+			ob.text = "%d  %s" % [shown, ob.text]
+		list.add_child(ob)
 	if cancel_text != "":
 		var c := Button.new()
 		c.text = cancel_text
@@ -110,6 +153,16 @@ func _option_button(o: Dictionary) -> Button:
 	if card is Dictionary and not (card as Dictionary).is_empty():
 		b.mouse_entered.connect(func() -> void: option_hovered.emit(card))
 		b.mouse_exited.connect(func() -> void: option_unhovered.emit())
+	if bool(o.get("disabled", false)):
+		var d := n.duplicate() as StyleBoxFlat
+		d.bg_color = Color(0.07, 0.08, 0.08)
+		d.border_color = Color(0.25, 0.25, 0.24)
+		d.set_border_width_all(1)
+		b.add_theme_stylebox_override("disabled", d)
+		b.add_theme_color_override("font_disabled_color", MUTED)
+		b.disabled = true
+		b.mouse_default_cursor_shape = Control.CURSOR_FORBIDDEN
+		return b
 	var v: Variant = o.get("value")
 	b.pressed.connect(func() -> void: picked.emit(v))
 	return b

@@ -51,3 +51,5 @@ var commander_hit_this_turn: bool = false
 ## This player attacked with a creature this turn (raid), and how many permanents left the battlefield under their control (revolt).
 var attacked_this_turn: bool = false
 var permanents_left_this_turn: int = 0
+## Total mana spent to cast spells this turn ("Whenever you expend 4": your fourth total mana this turn).
+var mana_spent_spells_turn: int = 0

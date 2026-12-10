@@ -435,9 +435,28 @@ static func _cast_free_from_hand(ex: AbilityExecutor, engine: RulesEngine, entry
 
 
 ## "You may pay {G}. If you do, ...": records whether the cost was paid in entry.choices[link] for if_link effects.
+## `who` names another payer: "... unless that player pays {1}" (Rhystic Study) asks the player the trigger is about.
 static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
 	var pid := entry.controller_id
 	var link := str(fx.params.get("link", "paid"))
+	var who := str(fx.params.get("who", ""))
+	if who != "":
+		var payers: Array = ex._players_for(engine, entry, who)
+		if payers.is_empty():
+			entry.choices[link] = false
+			return
+		pid = int(payers[0])
+		var tax := ManaCost.parse(str(fx.params.get("cost", "")))
+		if not engine.can_afford(pid, tax):
+			entry.choices[link] = false
+			return
+		var src_name := ex._name_of(engine, entry.source_id)
+		var tans := ex._ask_yes_no(engine, entry, pid, link + "_q", "Pay %s for %s? If you don't, %s gets its effect." % [tax.to_text(), src_name, engine.state.players[entry.controller_id].name])
+		if tans.s == "paused":
+			return
+		var tyes := true if tans.s == "auto" else bool(tans.value)
+		entry.choices[link] = tyes and engine.pay_now(pid, tax)
+		return
 	## Energy or life instead of mana: "you may pay {E}{E}" / "you may pay 2 life".
 	if fx.params.has("energy") or fx.params.has("life"):
 		var ps: PlayerState = engine.state.players[pid]
