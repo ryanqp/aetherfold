@@ -14,10 +14,23 @@ func on_step_end() -> void:
 		return
 	for p in gs.players:
 		if p.mana is ManaPool:
+			var mp := p.mana as ManaPool
 			## Leyline Tyrant: "You don't lose unspent red mana as steps and phases end."
-			var kept_red := (p.mana as ManaPool).r if _keeps_red(gs, p.player_id) else 0
-			(p.mana as ManaPool).empty()
-			(p.mana as ManaPool).r = kept_red
+			var kept_red := mp.r if _keeps_red(gs, p.player_id) else 0
+			## "Until end of turn, you don't lose this mana as steps and phases end." (Colossal Plow): what's left of that mana, color
+			## by color (the spent part is gone), stays.
+			var keep_turn: Dictionary = gs.turn_mana.get(p.player_id, {})
+			var stays := {}
+			for ck in keep_turn.keys():
+				stays[ck] = mini(int(keep_turn[ck]), int(mp.get(ck)))
+			gs.turn_mana[p.player_id] = stays
+			mp.empty()
+			mp.r = kept_red
+			for ck2 in stays.keys():
+				if str(ck2) == "r":
+					mp.r = maxi(mp.r, int(stays[ck2]))
+				else:
+					mp.set(ck2, int(mp.get(ck2)) + int(stays[ck2]))
 	## Firebending (CR 702.189a): its {R} stays until end of combat. Unspent, it comes back after each combat step.
 	if gs.step == EngineEnums.Step.END_COMBAT:
 		gs.combat_mana.clear()

@@ -35,6 +35,11 @@ static func parse(def: CardDefinition) -> Dictionary:
 	m = _m("~ enters(?: the battlefield)? tapped unless you control (\\w+) or (fewer|more) other lands", text)
 	if m != null and NUMBERS.has(m.get_string(1)):
 		return {"kind": "MAX_OTHER" if m.get_string(2) == "fewer" else "MIN_OTHER", "n": int(NUMBERS[m.get_string(1)])}
+	## "If you control two or more other lands, ~ enters tapped." (the dungeon lands: Hall of Storm Giants): tapped unless one or
+	## fewer other lands.
+	m = _m("if you control (\\w+) or more other lands, ~ enters(?: the battlefield)? tapped", text)
+	if m != null and NUMBERS.has(m.get_string(1)):
+		return {"kind": "MAX_OTHER", "n": int(NUMBERS[m.get_string(1)]) - 1}
 	## "~ enters tapped unless you control three or more other Swamps." (Witch's Cottage)
 	m = _m("~ enters(?: the battlefield)? tapped unless you control (\\w+) or more other ([a-z]+?)s(?:\\.|$)", text)
 	if m != null and NUMBERS.has(m.get_string(1)) and m.get_string(2) != "land":

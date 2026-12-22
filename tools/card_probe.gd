@@ -56,12 +56,28 @@ func _initialize() -> void:
 		print("== %s%s" % [def.name, "" if bad == 0 else "   (%d unread)" % bad])
 		for st2 in rows:
 			print("  %s %s" % ["ok " if bool((st2 as Dictionary).read) else "-- ", str((st2 as Dictionary).line)])
+		## A modal line is unread when any one mode is: show each bullet ("•") on its own.
+		if bad > 0 and def.oracle_text.contains("•"):
+			for raw in OracleIr.normalize(def).split("\n"):
+				var bl := str(raw).strip_edges()
+				if not bl.begins_with("•"):
+					continue
+				var btext := bl.substr(1).strip_edges()
+				var rx := RegEx.create_from_string("^[A-Z][A-Za-z' ,!?-]{0,40} — (.+)$")
+				var nm := rx.search(btext)
+				if nm != null:
+					btext = nm.get_string(1)
+				var rd := OracleIr.new()
+				rd._self_it = true
+				print("     mode %s %s" % ["ok " if rd._read_effects(btext) else "-- ", btext])
 		if dump:
 			for ab in def.abilities:
 				var a := ab as Ability
 				print("     [%s] %s" % [str(a.kind), str(a.text)])
 				if not a.trigger.is_empty():
 					print("        trigger ", JSON.stringify(a.trigger))
+				if not a.restrictions.is_empty():
+					print("        restrictions ", JSON.stringify(a.restrictions))
 				if not a.static_spec.is_empty():
 					print("        static ", JSON.stringify(a.static_spec))
 				for fx in a.effects:

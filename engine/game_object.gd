@@ -5,6 +5,8 @@ extends RefCounted
 
 var object_id: int = 0
 var instance_uuid: String = ""
+## The game it's in (set by ZoneManager), for Query's checks that need more than the object itself (attacking, enchanted ...).
+var game: WeakRef = null
 var owner_id: int = 0
 var controller_id: int = 0
 var zone: int = EngineEnums.ZoneId.LIBRARY
@@ -76,6 +78,20 @@ var marks: Dictionary = {}
 var regen_shields: int = 0
 ## Double-faced cards (CR 712): the front face's definition while the back face is up (transformed / converted).
 var front_def = null
+## The card's own definition while a copy effect makes it something else (Clone, CR 707): it's that card again once it leaves
+## the battlefield (CR 400.7). null = not a copy.
+var printed_def = null
+## Layer 5 (CR 613.1e): the colors an effect set ("Target permanent becomes white until end of turn."), or null for its own.
+var color_override = null
+
+
+## Its colors now: an effect's (color_override) or the card's.
+func colors_now() -> PackedStringArray:
+	if color_override is PackedStringArray:
+		return color_override
+	if definition is CardDefinition:
+		return (definition as CardDefinition).colors
+	return PackedStringArray()
 ## The printing of this physical card from the player's deck list ({set, collector_number, scryfall_id}): only the art the table
 ## shows; the rules come from the card's Oracle text, whatever the printing. {} = the catalog's default printing.
 var printing: Dictionary = {}

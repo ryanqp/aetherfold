@@ -54,7 +54,64 @@ static func count_objects(state: GameState, source: GameObject, spec: Dictionary
 	return n
 
 
+## Checks that need the game around the object, not just the object.
+const STATE_KEYS := ["attacking", "blocking", "in_combat", "nonattacking", "nonblocking", "enchanted", "equipped", "modified"]
+
+
+## What the object is doing and wearing: attacking, blocking, enchanted, equipped, modified (CR 700.9: it has a counter, is equipped,
+## or is enchanted by an Aura its controller controls). A permanent that left the battlefield answers from marks.lki_situation (last
+## known information, CR 603.10a).
+static func situation(obj: GameObject) -> Dictionary:
+	if obj.marks.has("lki_situation"):
+		return obj.marks["lki_situation"]
+	var out := {"attacking": false, "blocking": false, "enchanted": false, "equipped": false, "modified": false}
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+		return out
+	if gs.combat is CombatState:
+		var cs := gs.combat as CombatState
+		out.attacking = cs.attacker_ids.has(obj.object_id)
+		for raw in cs.blockers.values():
+			if raw is Array and (raw as Array).has(obj.object_id):
+				out.blocking = true
+	for c in obj.counters:
+		if int(obj.counters[c]) > 0:
+			out.modified = true
+	for oid in gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+		var on: GameObject = gs.objects.get(oid)
+		if on == null or on.attached_to != obj.object_id or not (on.definition is CardDefinition):
+			continue
+		var tl := (on.definition as CardDefinition).type_line
+		if tl.contains("Equipment"):
+			out.equipped = true
+			out.modified = true
+		if tl.contains("Aura"):
+			out.enchanted = true
+			if on.controller_id == obj.controller_id:
+				out.modified = true
+	return out
+
+
+static func _situation_ok(obj: GameObject, spec: Dictionary) -> bool:
+	var asked := false
+	for k in STATE_KEYS:
+		if bool(spec.get(k, false)):
+			asked = true
+			break
+	if not asked:
+		return true
+	var s := situation(obj)
+	for k2 in ["attacking", "blocking", "enchanted", "equipped", "modified"]:
+		if bool(spec.get(k2, false)) and not bool(s[k2]):
+			return false
+	if bool(spec.get("in_combat", false)) and not (bool(s.attacking) or bool(s.blocking)):
+		return false
+	return not (bool(spec.get("nonattacking", false)) and bool(s.attacking)) and not (bool(spec.get("nonblocking", false)) and bool(s.blocking))
+
+
 static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> bool:
+	if not _situation_ok(obj, spec):
+		return false
 	var ctrl := str(spec.get("controller", "ANY"))
 	if ctrl == "SOURCE_CONTROLLER" and source != null and obj.controller_id != source.controller_id:
 		return false
@@ -63,6 +120,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	if ctrl == "SOURCE_OWNER" and source != null and obj.owner_id != source.owner_id:
 		return false
 	if spec.has("controller_id") and obj.controller_id != int(spec["controller_id"]):
+		return false
+	## "Commander creatures you own" (owned by the source's controller, whoever controls them now)
+	if str(spec.get("owner", "")) == "SOURCE_CONTROLLER" and source != null and obj.owner_id != source.controller_id:
 		return false
 	if bool(spec.get("commander", false)) and not obj.is_commander:
 		return false
@@ -107,11 +167,15 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		sub = source.chosen_type if source != null else ""
 		if sub == "":
 			return false
-	if sub != "" and type_line.find(sub) == -1 and not _is_changeling(def, type_line):
+	if sub != "" and not _has_subtype(def, type_line, sub):
 		return false
 	var not_sub := str(spec.get("not_subtype", "")).strip_edges()
-	if not_sub != "" and _subtype_words(type_line).has(not_sub):
+	if not_sub != "" and _has_subtype(def, type_line, not_sub):
 		return false
+	## "non-Vampire, non-Werewolf, non-Zombie creature" (Victim of Night): none of them
+	for nsub in spec.get("not_subtypes", []):
+		if _has_subtype(def, type_line, str(nsub)):
+			return false
 	## Any of several types ("artifact or enchantment").
 	var any_types: Variant = spec.get("type_any", [])
 	if any_types is Array and not (any_types as Array).is_empty():
@@ -127,21 +191,27 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	if any_subs is Array and not (any_subs as Array).is_empty():
 		var hit2 := false
 		for t2 in any_subs:
-			if _subtype_words(type_line).has(str(t2)):
+			if _has_subtype(def, type_line, str(t2)):
 				hit2 = true
 				break
 		if not hit2:
 			return false
-	if bool(spec.get("basic_land", false)) and not type_line.begins_with("Basic Land"):
+	## ("Basic Snow Land" is basic too)
+	if bool(spec.get("basic_land", false)) and not (type_line.begins_with("Basic ") and type_line.contains("Land")):
+		return false
+	if bool(spec.get("nonbasic", false)) and type_line.begins_with("Basic "):
+		return false
+	## Historic (CR 700.6): an artifact, a legendary or a Saga.
+	if bool(spec.get("historic", false)) and not (type_line.contains("Artifact") or type_line.contains("Legendary") or type_line.contains("Saga")):
 		return false
 	## "one or more colors" (All Is Dust): not colorless.
-	if bool(spec.get("colored", false)) and (def == null or def.colors.is_empty()):
+	if bool(spec.get("colored", false)) and (def == null or obj.colors_now().is_empty()):
 		return false
-	if bool(spec.get("multicolored", false)) and (def == null or def.colors.size() < 2):
+	if bool(spec.get("multicolored", false)) and (def == null or obj.colors_now().size() < 2):
 		return false
-	if bool(spec.get("monocolored", false)) and (def == null or def.colors.size() != 1):
+	if bool(spec.get("monocolored", false)) and (def == null or obj.colors_now().size() != 1):
 		return false
-	if bool(spec.get("colorless", false)) and (def == null or not def.colors.is_empty()):
+	if bool(spec.get("colorless", false)) and (def == null or not obj.colors_now().is_empty()):
 		return false
 	if bool(spec.get("nontoken", false)) and obj.is_token:
 		return false
@@ -199,14 +269,17 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	elif spec.has("name") and (def == null or def.name != str(spec["name"])):
 		return false
 	var not_color := str(spec.get("not_color", "")).strip_edges()
-	if not_color != "" and def != null and def.colors.has(not_color):
+	if not_color != "" and def != null and obj.colors_now().has(not_color):
 		return false
+	for ncol in spec.get("not_colors", []):
+		if def != null and obj.colors_now().has(str(ncol)):
+			return false
 	var color_need := str(spec.get("color", "")).strip_edges()
 	if color_need == "$chosen":
 		color_need = source.chosen_color if source != null else ""
 		if color_need == "":
 			return false
-	if color_need != "" and (def == null or not def.colors.has(color_need)):
+	if color_need != "" and (def == null or not obj.colors_now().has(color_need)):
 		return false
 	return true
 
@@ -230,6 +303,13 @@ static func _is_changeling(def: CardDefinition, type_line: String) -> bool:
 	if def == null or not type_line.contains("Creature"):
 		return false
 	return def.keywords.has("Changeling") or def.oracle_text.to_lower().begins_with("changeling")
+
+
+## Whether the type line has the subtype; a changeling has every creature type (CR 702.73a) but isn't an Equipment or a Forest.
+static func _has_subtype(def: CardDefinition, type_line: String, sub: String) -> bool:
+	if _subtype_words(type_line).has(sub) or (sub.contains(" ") and type_line.contains(sub)):
+		return true
+	return SubtypeDb.is_creature_type(sub) and _is_changeling(def, type_line)
 
 
 static func _subtype_words(type_line: String) -> PackedStringArray:

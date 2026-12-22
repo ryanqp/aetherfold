@@ -630,6 +630,10 @@ static func _badge(engine: RulesEngine, obj: GameObject, snap: Dictionary, creat
 		var host: GameObject = engine.state.objects[obj.attached_to]
 		if host.definition is CardDefinition:
 			parts.append("on %s" % (host.definition as CardDefinition).name)
+	## A Curse shows whom it enchants.
+	var cursed := TargetingManager.decode_player(obj.attached_to)
+	if cursed >= 0 and cursed < engine.state.players.size():
+		parts.append("on %s" % str(engine.state.players[cursed].name))
 	if obj.face_down:
 		parts.append("face down")
 	## "As ~ enters, choose a card name" (Pithing Needle): the name is public.

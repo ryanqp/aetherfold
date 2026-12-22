@@ -82,3 +82,8 @@ var creatures_died_this_turn: int = 0
 var earthbent: Array = []
 ## Firebending mana a player keeps until end of combat: player id -> amount of {R}.
 var combat_mana: Dictionary = {}
+## Mana a player keeps until end of turn ("you don't lose this mana as steps and phases end"): player id -> {w, u, b, r, g, colorless}.
+var turn_mana: Dictionary = {}
+## "When you next cast an instant or sorcery spell this turn, copy that spell." (Chandra, the Firebrand): {pid, turn, types, times,
+## mv_max} waiting for that spell (TriggerManager.on_spell_cast).
+var next_spell_copies: Array = []

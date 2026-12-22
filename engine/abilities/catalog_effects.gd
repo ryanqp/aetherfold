@@ -30,8 +30,15 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			var back: GameObject = engine.state.zones.move(source.object_id, to, source.owner_id)
 			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and bool(p.get("tapped", false)):
 				back.tapped = true
+			## "... with a finality counter on it" (CR 122.1g: if it would die, it's exiled instead)
+			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and bool(p.get("finality", false)):
+				back.counters["finality"] = 1
+			## "... with a +1/+1 counter on it"
+			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and str(p.get("counter", "")) != "":
+				var ck := str(p["counter"])
+				back.counters[ck] = int(back.counters.get(ck, 0)) + 1
 		"RETURN_EXILED":
-			_return_exiled(engine, source, str(p.get("to", "BATTLEFIELD")))
+			_return_exiled(engine, entry, source, str(p.get("to", "BATTLEFIELD")))
 		"TAP_OR_UNTAP":
 			_tap_or_untap(ex, engine, entry, source, p)
 		"FLIP_COIN":
@@ -82,7 +89,7 @@ static func _prevent_next_from_source(ex: AbilityExecutor, engine: RulesEngine, 
 		var o: GameObject = engine.state.objects.get(int(oid))
 		if o == null or not (o.definition is CardDefinition) or options.any(func(x) -> bool: return int(x.value) == int(oid)):
 			continue
-		if color != "" and not (o.definition as CardDefinition).colors.has(color):
+		if color != "" and not o.colors_now().has(color):
 			continue
 		options.append(ex._card_option(engine, int(oid)))
 		if o.controller_id != pid and o.zone == EngineEnums.ZoneId.BATTLEFIELD and engine.is_creature_now(o) and engine.power_of(o) > best_power:
@@ -105,9 +112,7 @@ static func _grave_card_move(ex: AbilityExecutor, engine: RulesEngine, entry: St
 		return
 	match str(p.get("to", "EXILE")):
 		"EXILE":
-			var gone: GameObject = engine.state.zones.move(card.object_id, EngineEnums.ZoneId.EXILE, card.owner_id)
-			if gone != null and source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD:
-				source.imprinted.append(gone.object_id)
+			ex._remember_exiled(engine, entry, engine.state.zones.move(card.object_id, EngineEnums.ZoneId.EXILE, card.owner_id))
 		"HAND":
 			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.HAND, card.owner_id)
 		"BATTLEFIELD":
@@ -151,11 +156,20 @@ static func _attached_act(engine: RulesEngine, source: GameObject, act: String) 
 
 ## "Return the exiled card to the battlefield under its owner's control" (the older Oblivion Ring wording): every card this
 ## permanent exiled comes back.
-static func _return_exiled(engine: RulesEngine, source: GameObject, to: String) -> void:
+static func _return_exiled(engine: RulesEngine, entry: StackEntry, source: GameObject, to: String) -> void:
 	if source == null:
 		return
 	var ids: Array = source.imprinted.duplicate()
 	ids.append_array(engine.state.exile_links.get(source.object_id, []))
+	## "When ~ leaves the battlefield, return the exiled card": the source is a new object by now (CR 400.7), so what it exiled is
+	## found through the cards' own mark and the id it had on the battlefield (ctx.object_id of its own leaving, CR 607.2a).
+	var holder_ids: Array = [source.object_id]
+	if int(entry.ctx.get("new_id", 0)) == source.object_id or int(entry.ctx.get("object_id", 0)) == source.object_id:
+		holder_ids.append(int(entry.ctx.get("object_id", 0)))
+	for xid in engine.state.objects:
+		var xo: GameObject = engine.state.objects[xid]
+		if xo != null and xo.zone == EngineEnums.ZoneId.EXILE and holder_ids.has(int(xo.marks.get("exiled_with", 0))) and not ids.has(xo.object_id):
+			ids.append(xo.object_id)
 	for oid in ids:
 		var card: GameObject = engine.state.objects.get(int(oid))
 		if card == null or card.zone != EngineEnums.ZoneId.EXILE:
@@ -259,7 +273,7 @@ static func _protect_color_choice(ex: AbilityExecutor, engine: RulesEngine, entr
 	for oid in engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
 		var o: GameObject = engine.state.objects.get(oid)
 		if o != null and o.controller_id != entry.controller_id and o.definition is CardDefinition:
-			for c in (o.definition as CardDefinition).colors:
+			for c in o.colors_now():
 				tally[str(c)] = int(tally.get(str(c), 0)) + 1
 	var best := "R"
 	for c2 in tally.keys():

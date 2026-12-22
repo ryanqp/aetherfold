@@ -44,7 +44,7 @@ func can_pay(obj: GameObject, ability: Ability) -> bool:
 			return false
 		if cost.kind == &"UNTAP_PERMANENTS" and _tapped_candidates(obj, str(cost.mana)).size() < _spec_count(str(cost.mana)):
 			return false
-		if cost.kind == &"DISCARD" and _discard_pick(obj) == null:
+		if cost.kind == &"DISCARD" and _discard_pick(obj, str(cost.mana)) == null:
 			return false
 		if cost.kind == &"REMOVE_COUNTER" and int(obj.counters.get(_counter_spec(str(cost.mana))[0], 0)) < int(_counter_spec(str(cost.mana))[1]):
 			return false
@@ -103,7 +103,7 @@ func _candidates_for(obj: GameObject, cost: AbilityCost) -> Array:
 				if hand != null:
 					for oid in hand.object_ids:
 						var c: GameObject = st.objects.get(oid)
-						if c != null:
+						if c != null and c.definition is CardDefinition and discard_fits(c.definition as CardDefinition, str(cost.mana)):
 							out.append(c)
 			return out
 	return []
@@ -156,7 +156,7 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 			if est2 != null:
 				est2.players[obj.controller_id].energy -= int(cost.mana)
 		elif cost.kind == &"DISCARD":
-			var dc := _discard_pick(obj)
+			var dc := _discard_pick(obj, str(cost.mana))
 			if picks.has(str(ci)):
 				var dpick := _chosen(ci, _candidates_for(obj, cost), 1)
 				if not dpick.is_empty():
@@ -176,6 +176,7 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 				if victim.definition is CardDefinition:
 					obj.marks["sac_power"] = int(obj.marks.get("sac_power", 0)) + (victim.definition as CardDefinition).power.to_int() + victim.counters.get("+1/+1", 0)
 					obj.marks["sac_toughness"] = int(obj.marks.get("sac_toughness", 0)) + (victim.definition as CardDefinition).toughness.to_int() + victim.counters.get("+1/+1", 0)
+					obj.marks["sac_mv"] = int(obj.marks.get("sac_mv", 0)) + (victim.definition as CardDefinition).cmc
 				if cost.kind == &"SACRIFICE":
 					victim.marks["sacrificed"] = true  ## read by "Whenever you sacrifice a ..." (see TriggerManager)
 				st2.zones.move(victim.object_id, EngineEnums.ZoneId.HAND if cost.kind == &"RETURN_OWN" else EngineEnums.ZoneId.GRAVEYARD, victim.owner_id)
@@ -243,7 +244,19 @@ func sacrifice_candidates(obj: GameObject, spec: String) -> Array:
 
 
 ## The card thrown away for a "Discard a card" cost: an extra land first, otherwise the cheapest card in hand.
-func _discard_pick(obj: GameObject) -> GameObject:
+## "Discard a creature card: ..." (Vampire Hounds): a DISCARD cost's `mana` names the card type it needs ("" = any card,
+## "nonland" = not a land).
+static func discard_fits(d: CardDefinition, filter: String) -> bool:
+	if d == null:
+		return false
+	if filter == "":
+		return true
+	if filter == "nonland":
+		return not d.is_land()
+	return d.type_line.to_lower().contains(filter)
+
+
+func _discard_pick(obj: GameObject, filter: String = "") -> GameObject:
 	var st := _state()
 	if st == null or st.zones == null or obj == null:
 		return null
@@ -254,7 +267,7 @@ func _discard_pick(obj: GameObject) -> GameObject:
 	var best_v := 1000000
 	for oid in hand.object_ids:
 		var c: GameObject = st.objects.get(oid)
-		if c == null or not (c.definition is CardDefinition):
+		if c == null or not (c.definition is CardDefinition) or not discard_fits(c.definition as CardDefinition, filter):
 			continue
 		var d := c.definition as CardDefinition
 		var v := (-1 if d.is_land() else 0) + d.cmc * 2

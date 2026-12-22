@@ -131,7 +131,8 @@ func _check_creatures(engine: RulesEngine) -> void:
 
 func _check_life(st: GameState) -> void:
 	for p in st.players:
-		if (p.life <= 0 or p.poison >= 10) and not _cant_lose(st, p):
+		## "You don't lose the game for having 0 or less life." (Platinum Angel's narrower cousins: Georgiou) covers life only (CR 704.5a).
+		if ((p.life <= 0 and not _cant_lose(st, p, "no_lose_life")) or p.poison >= 10) and not _cant_lose(st, p):
 			p.lost = true
 
 
@@ -219,6 +220,10 @@ func _check_auras(engine: RulesEngine) -> void:
 			continue
 		if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD:
 			continue
+		## A Curse enchants a player (CR 303.4): legal while that player is in the game.
+		var cursed := TargetingManager.decode_player(obj.attached_to)
+		if cursed >= 0 and cursed < st.players.size() and not st.players[cursed].lost:
+			continue
 		var was_on := obj.attached_to
 		var moved: GameObject = st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 		if moved != null:
@@ -252,7 +257,7 @@ func _check_sagas(engine: RulesEngine) -> void:
 
 
 ## "You can't lose the game and your opponents can't win the game." (Herald of Eternal Dawn, Platinum Angel).
-func _cant_lose(st: GameState, p: PlayerState) -> bool:
+func _cant_lose(st: GameState, p: PlayerState, key: String = "cant_lose") -> bool:
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return false
@@ -262,7 +267,7 @@ func _cant_lose(st: GameState, p: PlayerState) -> bool:
 			continue
 		for a in (o.definition as CardDefinition).abilities:
 			var ab := a as Ability
-			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has("cant_lose"):
+			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has(key):
 				return true
 	return false
 

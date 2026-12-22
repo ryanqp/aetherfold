@@ -161,14 +161,31 @@ func _rotate_turn(st: GameState) -> void:
 		var et: Dictionary = st.extra_turns.pop_front()
 		next_pid = int(et.get("pid", next_pid))
 		lose_this_turn = bool(et.get("lose", false))
+	else:
+		## "You skip your next turn." (CR 500.7): that player's turn is passed over (as many times as they must skip).
+		var guard := 0
+		while guard < n and st.players[next_pid].turns_to_skip > 0:
+			guard += 1
+			st.players[next_pid].turns_to_skip -= 1
+			st.log.append(EngineEnums.EventType.NOTE, next_pid, {"text": "%s skips this turn." % st.players[next_pid].name})
+			next_pid = (next_pid + 1) % n
 	st.active_player_id = next_pid
 	st.turn_number += 1
+	## "... until your next turn" ends as that player's turn begins (CR 611.2b).
+	var lasting: Array = []
+	for ce in st.effects:
+		if ce is ContinuousEffect and (ce as ContinuousEffect).until_turn_of == next_pid:
+			continue
+		lasting.append(ce)
+	st.effects = lasting
 	if lose_this_turn:
 		st.lose_at_end_turn = st.turn_number
 	st.draw_pending = false
 	st.pending_phases = []
 	st.step_queue = []
 	st.combats_this_turn = 0
+	st.turn_mana.clear()
+	st.next_spell_copies.clear()
 	for i in n:
 		st.land_played[i] = false
 	_clear_sickness(st, st.active_player_id)
@@ -242,6 +259,15 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 				if eng.sba != null:
 					eng.sba.check(eng)
 		EngineEnums.Step.CLEANUP:
+			## Spider Climb cast when a sorcery couldn't have been: "the controller of the permanent it becomes sacrifices it at the
+			## beginning of the next cleanup step."
+			var cbf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+			if cbf != null:
+				for cid in cbf.object_ids.duplicate():
+					var co: GameObject = st.objects.get(cid)
+					if co != null and bool(co.marks.get("sac_cleanup", false)):
+						co.marks["sacrificed"] = true
+						st.zones.move(co.object_id, EngineEnums.ZoneId.GRAVEYARD, co.owner_id)
 			## CR 514.1: discard down to the maximum hand size (the player picks which cards).
 			var over := eng.hand_size(st.active_player_id) - eng.max_hand_size(st.active_player_id)
 			if over > 0:
@@ -290,6 +316,12 @@ func _untap(st: GameState) -> void:
 	var optional: Array = []
 	for oid in bf.object_ids:
 		var obj: GameObject = st.objects.get(oid)
+		## "Untap ~ during each other player's untap step." (Bender's Waterskin, Ivorytusk Fortress-style): it untaps on other turns too.
+		if obj != null and obj.controller_id != st.active_player_id and obj.tapped and obj.definition is CardDefinition \
+				and OracleIr.normalize(obj.definition as CardDefinition).to_lower().contains("untap ~ during each other player's untap step") \
+				and not (eng != null and eng.layers != null and eng.layers.loses_abilities(st, obj)):
+			obj.tapped = false
+			continue
 		if obj != null and obj.controller_id == st.active_player_id:
 			if eng != null and eng.layers != null and _held_tapped(st, eng.layers, obj):
 				continue
@@ -301,7 +333,10 @@ func _untap(st: GameState) -> void:
 			## Frost Titan-style): held while that permanent is still on the battlefield under the same player.
 			if obj.marks.has("frozen_while"):
 				var holder: GameObject = st.objects.get(int((obj.marks["frozen_while"] as Dictionary).get("id", 0)))
-				if holder != null and holder.zone == EngineEnums.ZoneId.BATTLEFIELD and holder.controller_id == int((obj.marks["frozen_while"] as Dictionary).get("controller", -1)):
+				## ("... for as long as ~ remains tapped": only while the source is tapped too)
+				var need_tapped := bool((obj.marks["frozen_while"] as Dictionary).get("tapped", false))
+				if holder != null and holder.zone == EngineEnums.ZoneId.BATTLEFIELD and holder.controller_id == int((obj.marks["frozen_while"] as Dictionary).get("controller", -1)) \
+						and (not need_tapped or holder.tapped):
 					continue
 				obj.marks.erase("frozen_while")
 			## Stun counter (CR 122.1g): instead of untapping, a stunned permanent loses one stun counter.
@@ -331,11 +366,29 @@ func _held_tapped(st: GameState, layers: LayerManager, obj: GameObject) -> bool:
 			var l := str(raw_line).strip_edges()
 			if l.contains("doesn't untap during your untap step") and not l.contains(" if ") and not l.contains("unless") and not l.begins_with("enchanted") and not l.begins_with("equipped"):
 				return true
+			## "~ doesn't untap during your untap step if it has a depletion counter on it." (Veldt, Bottomless Vault's cousins)
+			var dm := RegEx.create_from_string("doesn't untap during your untap step if it has an? ([a-z]+) counter on it").search(l)
+			if dm != null and int(obj.counters.get(dm.get_string(1), 0)) > 0:
+				return true
 	for spec in layers.attached_specs(st, obj, "doesnt_untap"):
 		var sp: Dictionary = spec
 		if bool(sp.get("unless_monarch", false)) and st.monarch_id == obj.controller_id:
 			continue
 		return true
+	## "Creatures don't untap during their controllers' untap steps." (Intruder Alarm) and the artifact / land versions, from any
+	## permanent on the battlefield.
+	## (the card types only, before the dash: "Creature — Kor Islander" isn't a land)
+	var tl := (obj.definition as CardDefinition).type_line.to_lower().split("—")[0] if obj.definition is CardDefinition else ""
+	var hbf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if hbf != null:
+		for hid in hbf.object_ids:
+			var h: GameObject = st.objects.get(hid)
+			if h == null or not (h.definition is CardDefinition) or layers.loses_abilities(st, h):
+				continue
+			var ht := (h.definition as CardDefinition).oracle_text.to_lower()
+			for kind in ["creature", "artifact", "land"]:
+				if ht.contains("%ss don't untap during their controllers' untap steps" % kind) and tl.contains(kind):
+					return true
 	return false
 
 

@@ -172,6 +172,18 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if m != null:
 		out["collect_evidence"] = int(m.get_string(1))
 		return true
+	## "As an additional cost to cast this spell, sacrifice a creature or pay {3}{B}." / "... discard a card or pay {1}." / "... pay {2}
+	## or sacrifice an artifact or creature." (CR 118.8: the caster picks one as it's cast; KeywordRules: the mana by default, the
+	## other as its own cast option)
+	m = _m("^as an additional cost to cast (?:this spell|~), (sacrifice|discard) (a|an) ([a-z ]+?) or pay " + MANA + "$", low)
+	if m == null:
+		var m2 := _m("^as an additional cost to cast (?:this spell|~), pay " + MANA + " or (sacrifice|discard) (a|an) ([a-z ]+?)$", low)
+		if m2 != null:
+			out["or_pay_" + m2.get_string(2)] = {"what": m2.get_string(4), "cost": _cost(m2.get_string(1))}
+			return true
+	if m != null:
+		out["or_pay_" + m.get_string(1)] = {"what": m.get_string(3), "cost": _cost(m.get_string(4))}
+		return true
 	## "As an additional cost to cast this spell, sacrifice a creature / discard a card / pay N life." (CR 118.8)
 	m = _m("^as an additional cost to cast (?:this spell|~), (sacrifice|discard) (a|an|two) ([a-z ,]+?)(?: or ([a-z]+))?$", low)
 	if m != null:
@@ -180,6 +192,15 @@ static func _one(low: String, out: Dictionary) -> bool:
 	m = _m("^as an additional cost to cast (?:this spell|~), pay (\\d+) life$", low)
 	if m != null:
 		out["additional_life"] = int(m.get_string(1))
+		return true
+	## "As an additional cost to cast this spell, pay X life." (Toxic Deluge) / "... discard X cards [at random]." (Firestorm):
+	## X is chosen as it's cast (CR 107.3a; one cast option per X, KeywordRules.cast_options).
+	if _m("^as an additional cost to cast (?:this spell|~), pay x life$", low) != null:
+		out["additional_life_x"] = true
+		return true
+	m = _m("^as an additional cost to cast (?:this spell|~), discard x cards( at random)?$", low)
+	if m != null:
+		out["additional_discard_x"] = {"random": m.get_string(1) != ""}
 		return true
 	## "As an additional cost to cast this spell, exile a creature card from your graveyard." (Cobbled Lancer, Makeshift Mauler)
 	m = _m("^as an additional cost to cast (?:this spell|~), exile (a|an|two|three) ([a-z]+ )?cards? from your graveyard$", low)
@@ -190,6 +211,13 @@ static func _one(low: String, out: Dictionary) -> bool:
 	m = _m("^you may pay " + MANA + " and tap (two|three|four|five|\\d+) untapped creatures you control with ([a-z]+) rather than pay (?:~'s|this spell's) mana cost$", low)
 	if m != null:
 		out["alt_tap"] = {"cost": _cost(m.get_string(1)), "n": OracleIr._num(m.get_string(2)), "keyword": m.get_string(3)}
+		return true
+	## Force of Will / Force of Negation / Unmask: "[If it's not your turn, ]you may [pay 1 life and ]exile a blue card from your hand
+	## rather than pay this spell's mana cost." (an alternative cost, CR 118.9)
+	m = _m("^(if it's not your turn, )?you may (?:pay (\\d+) life and )?exile an? (white|blue|black|red|green) card from your hand rather than pay (?:~'s|this spell's) mana cost$", low)
+	if m != null:
+		out["alt_pitch"] = {"color": {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}[m.get_string(3)],
+			"life": int(m.get_string(2)) if m.get_string(2) != "" else 0, "not_your_turn": m.get_string(1) != ""}
 		return true
 	## Flawless Maneuver / Fierce Guardianship: "If you control a commander, you may cast ~ without paying its mana cost."
 	if _m("^if you control a commander, you may cast (?:this spell|~) without paying its mana cost$", low) != null:

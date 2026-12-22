@@ -455,6 +455,262 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
   put into your graveyard from anywhere", and "one or more ... cards are put into your graveyard from your library" with `batch` +
   `from_zone`), "~ can't be blocked as long as defending player controls an Island", "it deals that much damage to any target" on
   an Equipment's trigger (the creature is the source).
+- Batch 16 (`test_engine_oracle_batch16.gd`): `BECOME_CREATURE` `target` and `subtypes` ("Target land you control becomes a 3/3
+  Elemental creature with haste until end of turn. It's still a land."; `ContinuousEffect.add_subtypes` adds layer-4 subtypes to
+  the ones it has); group "can't be blocked this turn" / "with power 3 or less can't block this turn" / "don't untap during your
+  next untap step" (`FREEZE each`); "Double target creature's power"; "Target player draws a card, then discards a card"; "you
+  may have it fight / deal ..."; Aura `must_attack` ("Enchanted creature attacks each combat if able") and "... and can't block";
+  static `must_attack` with a query (Grand Melee); `DISCARD` cost with a card type in `mana` ("Discard a creature card:",
+  `CostManager.discard_fits`); condition `attacking_alone`; `DAMAGE_DEALT` ("You gain life equal to the damage dealt this way",
+  the damage after prevention); pronouns for a character on its own trigger ("put a +1/+1 counter on him"). Damage an ability
+  deals to a player now gets lifelink (CR 702.15b), and `RulesEngine.damage_object` returns the damage dealt.
+- Mana abilities: `spend_only` now comes from any "Spend this mana only to cast an instant or sorcery spell / artifact spells or
+  activate abilities of artifacts / activate abilities" (`OracleIr._spend_only`: `query` for spells, `ability_query` and
+  `no_spells` for abilities); "Activate only if you control a Plains or a Swamp" is a `cond` (the Verge lands); "{T}: Add X mana of
+  any one color, where X is ~'s power" (`SELF_POWER` / `SELF_TOUGHNESS`).
+- Granted quoted abilities (batch 17, `test_engine_oracle_batch17.gd`): 'Enchanted / Equipped creature [gets +2/+2 and] has
+  "<ability>"' is a static `grant_text`; `LayerManager.abilities_for` gives the creature the abilities read from the quote
+  (`LayerManager.granted_abilities`, "~" being the creature), activated and triggered alike. The line only counts as read when
+  the whole quote reads (`OracleIr.quote_reads`).
+- Batch 18 (`test_engine_oracle_batch18.gd`): static `dies_exile_query` ("If a creature an opponent controls would die, exile it
+  instead", `ZoneManager._dies_exiled`, CR 614.6); `SELF_SHUFFLE_ON_RESOLVE` ("Shuffle ~ into its owner's library" at the end of a
+  spell); "the upkeep of enchanted land's controller"; MAIN2 step triggers ("your second main phase"); `YOU_LOSE_LIFE` (+
+  `first_each_turn`), `DICE_ROLLED`, DRAWS `who: OPPONENT` + `nth`; SPELL_CAST `from_hand`; ATTACKS `you_power_min` ("Whenever you
+  attack while creatures you control have total power 8 or greater"); kinship (`TOP_SHARES_TYPE {link}`, the effect gated on it);
+  `EXILE_FROM_HAND {who}` (that player picks); `ENCHANTED_BECOMES_TARGET` (an Aura's "whenever enchanted creature becomes the
+  target of a spell or ability"); `MOVE_ZONE trigger_object` ("exile that creature", "return that creature to its owner's hand");
+  `RETURN_SELF_FROM_GY finality`.
+- Batch 19 (`test_engine_oracle_batch19.gd`): static `flash_cost` ("You may cast ~ as though it had flash if you pay {2} more to
+  cast it": cast mode `flash_paid`, `KeywordRules.flash_for`; not `flash_for`, which is Yeva's "cast green creature spells as though
+  they had flash" query); keyword lines `additional_life_x` / `additional_discard_x` ("As an additional cost to cast ~, pay X life /
+  discard X cards [at random]": the cast menu lists one option per X, `extra.x`; life paid as an additional cost is now actually
+  paid, `KeywordRules.pay_extras`); "All creatures get -X/-X until end of turn"; "Each other player loses X life".
+- Batch 20: Clone and friends — static `enter_as_copy {query, add_types, add_subtypes, not_legendary, add_keywords, base_pt,
+  plus_counters}` ("You may have ~ enter as a copy of any creature on the battlefield[, except ...]", CR 707.2 / 614.1c). The copy
+  is made as it enters (`ZoneManager._enter_as_copy`, so the copied card's enter triggers fire); a person picks the permanent as
+  the spell resolves (`enter_copy` decision), the bot takes the highest mana value. `GameObject.printed_def` keeps the card's own
+  definition while it's a copy, so it's itself again in any other zone (also for `BECOME_COPY`). "Enters with N counters" lines
+  are no longer triggers: abilities marked `trigger.enters_with` run as the permanent enters (CR 614.1c), so a 0/0 survives and
+  Torpor Orb / Panharmonicon don't touch them (`TriggerManager._apply_enters_with`). Also `SKIP_TURN` ("you skip your next turn",
+  `PlayerState.turns_to_skip`), "Creatures don't untap during their controllers' untap steps", "Prevent all damage that would be
+  dealt to ~", "~ can't block creatures with power N or greater", "If you control two or more other lands, ~ enters tapped",
+  `MANA_SPENT`, `SELF_COUNTERS` ("for each +1/+1 counter on it"; last known when it died), "~ is also a Cleric, Rogue, Warrior, and
+  Wizard", "as long as ..., ~ gets +2/+2 and can't block", "investigate twice", depletion counters ("enters tapped with two
+  depletion counters", "if there are no depletion counters on ~, sacrifice it").
+- Batch 21: static `damage_by_toughness {query}` (+ `toughness_gt_power`, Doran / Ghalta: `RulesEngine._combat_amount`),
+  `attack_despite_defender`, `no_lose_life` (Georgiou), colored taxes (`cost_increase.mana`, "Black spells you cast cost {B} more",
+  `RulesEngine.colored_tax`), `SAC_UNLESS_DISCARD {type}`, `DESTROY self`, "two target X" (one slot each), "defending player /
+  target opponent exiles the top N cards of their library", "~ can't attack if defending player controls an untapped creature with
+  power 3 or greater", DIES `has_counter` for any player's creature, "that creature" on an enchanted-controller upkeep trigger.
+- Batch 22: colors are layer 5 now (CR 613.1e): `GameObject.colors_now()` (an effect's `color_override` or the card's colors) is
+  what Query, protection, fear / intimidate and the rest read; `SET_COLOR {target, colors, eot, colorless}` ("becomes white until
+  end of turn", "the color of your choice"). `ADD_MANA keep_turn` ("Until end of turn, you don't lose this mana as steps and
+  phases end", `GameState.turn_mana`); party size (`RulesEngine.party_size`, CR 700.8; `PARTY`, `cost_reduction_self.party`);
+  DAMAGED `combat_only` ("is dealt combat damage"); "Untap ~ during each other player's untap step"; Darksteel Colossus's "If ~ would
+  be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead" (`ZoneManager.move`);
+  `EXILED_CREATURES` ("for each creature card exiled this way").
+- Batch 23: `FIGHT a: SELF` for Vein Drinker's two-way damage; DELAY `ref: ALL_CREATED` ("exile them at the beginning of the next
+  end step"); `cant_activate` by card type ("Activated abilities of artifacts can't be activated", Collector Ouphe); the
+  `spells_cast_min` condition and its negation; `PUT_COUNTER each` with `has_counter`; `TAP_EACH` / `UNTAP_EACH` with `controller:
+  TARGET_n` (resolved by `AbilityExecutor._each`); "add eight {C}"; `cost_reduction_self.greatest` (The Great Henge, Ghalta).
+- Batch 24: keyword line `alt_pitch {color, life, not_your_turn}` (Force of Will, Force of Negation, Unmask; cast mode
+  `alt_pitch`, one cast option per card that could be exiled, `extra.pitch_id`); static `flash_sac_cleanup` (Spider Climb: cast any
+  time, sacrificed at the next cleanup if cast when a sorcery couldn't have been).
+- Batch 25: `NEXT_SPELL_COPY {types, times, mv_max}` ("When you next cast an instant or sorcery spell this turn, copy that
+  spell", `GameState.next_spell_copies`, a delayed trigger fired by `TriggerManager.on_spell_cast`); ADD_MANA `same_times` from an
+  amount ("Add {B} for each charge counter on ~").
+- Batch 26-28: "You may have ~ assign its combat damage as though it weren't blocked" (CR 510.1c; a person is asked before
+  combat damage, the bot does it when it can't kill every blocker; Indomitable Might grants it); YOU_DAMAGED `source_filter`
+  ("Whenever a creature deals damage to you, destroy it"); in an enchanted / equipped creature's trigger "it" is that creature (the
+  Ordeals; condition `attached_counters`); `SACRIFICED_MV`; `cost_reduction.nth` ("The second spell you cast each turn costs {2}
+  less").
+- Batch 29: Curses (CR 303.4). "Enchant player" / "Enchant opponent" makes the Aura spell target a player; `AURA_ATTACH player`
+  puts `TargetingManager.encode_player(pid)` in `attached_to`, and `SbaManager._check_auras` keeps it while that player is in the
+  game. Triggers: BEGIN_STEP `whose: ENCHANTED_PLAYER` ("At the beginning of enchanted player's upkeep / draw step / end step",
+  "that player" is them) and `ENCHANTED_PLAYER_ATTACKED` ("Whenever enchanted player is attacked", once per combat; ctx
+  `attacking_player`); `SAME_FOR_ATTACKING_OPPONENT` ("Each opponent attacking that player does the same": the effects before it
+  again, with the attacking player as controller, if they're your opponent).
+- Batch 30: "That player may pay {2}. If the player doesn't, ..." (Smothering Tithe: `PAY_OPTIONAL who` + `if_not_link`);
+  `SAC_UNLESS_SAC {query}` ("Sacrifice ~ unless you sacrifice a creature"); "unless that player pays {X}, where X is ~'s power"
+  (`PAY_OPTIONAL x`, Esper Sentinel); "an opponent casts their first noncreature spell each turn".
+- Batch 31: "Its controller may search their library for a basic land card, put it onto the battlefield [tapped]" (Assassin's
+  Trophy, Erode); the Phantoms' "If damage would be dealt to ~, prevent that damage. Remove a +1/+1 counter from ~"
+  (`RulesEngine.apply_prevention`); "Untap / Tap those creatures" after several targets; `SELF_EXILE_ON_RESOLVE time` ("Exile ~
+  with three time counters on it": a card with suspend is suspended again, `MagicStack.resolve_top`).
+- Batch 32: two-color discounts ("Red spells and white spells you cast cost {1} less", filter `any`); `cant_cast on_your_turn`
+  (Kutzil); `prevent_color_to_you {color, n}` (the Spheres); "doesn't untap during your untap step if it has a depletion counter
+  on it"; "~ escapes with a +1/+1 counter on it" (`ZoneManager._on_enter`, cast mode `escape`); restriction `TWICE_EACH_TURN`. A
+  spell's damage to a player now names the spell on the stack as its source (it used to be the card's old hand id).
+- Batch 33: an Aura's "Enchanted creature can't be blocked by black creatures" (`RulesEngine._block_text_allows`) and "gets +2/+2 as
+  long as an opponent controls a black permanent" (condition `controls` with `controller: OPPONENT`); `REMOVE_FROM_COMBAT target:
+  SELF` (Gustcloak); `FREEZE while_tapped` ("for as long as ~ remains tapped").
+- Batch 34: adamant (`ManaPool.spent_amounts` → `marks.spent_amounts`, condition `spent_min {color | same, n}`); a kicked "instead"
+  pump; "Spend this mana only to ..." on any mana ability line (peeled off in `OracleIr._read_clean`, kept only on MANA abilities);
+  mana abilities can use `SACRIFICED_MV`, `SELF_COUNTERS` and `PARTY` amounts.
+- Batch 35: static `choose_player {opponent}` ("As ~ enters, choose a player / an opponent": `GameObject.chosen_player`, set by
+  `ZoneManager._enter_choose_player`; a person picks as the spell resolves when there's a choice); protection from the chosen
+  player (True-Name Nemesis, `RulesEngine.protected_from`); `who: CHOSEN_PLAYER`; BEGIN_STEP `whose: CHOSEN_PLAYER`;
+  `TRIGGER_PLAYER_HAND` ("the number of cards in their hand minus 4"); `DEAL_DAMAGE to_self`.
+- Batch 36: restricted mana in the pool (CR 106.6). `ADD_MANA spend_only {query, abilities, ability_query, no_spells}` puts the
+  mana in `ManaPool.restricted`; `RulesEngine.pool_spend_ok` / `_spend_spec_ok` say whether it may pay for the spell or ability
+  being paid for (or asked about), `ManaPool.can_pay` / `pay` count it only then and spend it before unrestricted mana, and
+  `mana_slots` / the auto-payer see it through `ManaPool.usable`. A trigger, loyalty ability or spell reads "Spend this mana only to
+  ..." as that param (`OracleIr._clause`); a mana ability keeps it as a restriction on activating it, and its mana goes into the pool
+  marked too, so what's left over can't buy anything else. `_spend_only` reads subtypes and supertypes ("Dragon spells",
+  "legendary spells", "an Elf creature spell", "activate abilities of Dragons") and "cast spells". A line read sentence by sentence
+  where some sentence isn't understood now counts as unread: the abilities that were read keep a `NOTE_UNREAD` for the rest
+  (`OracleIr._read_whole_or_by_sentence`), and `CardDatabase.line_status` checks that note before the "covered" shortcut.
+- Batch 37: "Creatures target player / opponent controls get ... / gain ..." (`PUMP each {controller: TARGET_n}`), damage to "each
+  creature [and planeswalker] target player controls" and "each creature and planeswalker [you don't control]" (battles aren't
+  modelled, so "..., and battle" stays unread); "one or two target X" (`_singular_rest`: a required slot and an optional one);
+  "Return all <group> to their owners' hands"; "<group> gain <keywords> until end of turn" (`_event_subject` now reads a leading
+  "other" as `other: true`, not a creature type); "... until your next turn" on a pump (`PUMP duration: UNTIL_YOUR_NEXT_TURN`,
+  `ContinuousEffect.until_turn_of`, removed in `TurnManager._rotate_turn` as that player's turn begins, CR 611.2b); "gets -2/-0
+  and loses flying"; gate `if_target_matches {target, query, spell}` ("Counter target spell if it's blue", Pyroblast); "Remove all
+  counters from target permanent" (`REMOVE_COUNTERS any_kind`), "Remove two loyalty counters from each planeswalker"; "Each player
+  draws seven cards / gains 2 life / mills X cards"; "you may pay {X}" (`PAY_OPTIONAL` asks for X, the bot pays the most, `ctx.x`;
+  an X the card sets is passed as `x`); a "When you do" reflexive ability takes the rest of the ability's sentences (CR 603.12a).
+  Modal modes now run each effect behind its gates (`AbilityExecutor.gate_passes`; a mode's "you may" is asked before any mode
+  runs) - they used to skip every "if you do", condition and kicker gate.
+- Batch 38: "[Scry N, then] reveal the top card of your library" followed by sentences the look-chain reader doesn't know:
+  `REVEAL_TOP` (keeps `ctx.revealed_id`, and the card's mana value / power / toughness as `REVEALED_MV` / `REVEALED_POWER` /
+  `REVEALED_TOUGHNESS`), gate `if_revealed {query}` ("If it's a creature or land card, draw a card"; decided the first time it's
+  checked, since a draw moves the card), `MOVE_REVEALED {to, tapped}` ("Put it into your hand"); "draw cards equal to its power and
+  gain life equal to its toughness" reads each half with its own X. General X pumps ("~ gets -X/-X", "Target creature gets +X/+0",
+  "Each creature gets -X/-X", `_signed_amt`). "... until end of turn and can't be blocked / can't block this turn" adds
+  `Unblockable` / `Can't block` to the pump it follows; "It / That creature / Those creatures can't block this turn" after targets.
+  `LIFE_GAINED_TURN` ("the amount of life you gained this turn": `PlayerState.life_gained_this_turn` plus gains logged earlier in the
+  same resolution, which TriggerManager hasn't tallied yet); "each opponent mills X cards".
+- Batch 39: "Untap those creatures / them" after a group pump (`UNTAP_EACH` with the pump's query); "Put a stun counter on each of
+  them" after targets; "put a +1/+1 counter on that creature" in a trigger about another creature (`trigger_object`); "target
+  creature or Vehicle you control" (`{any: [type, subtype]}`); `CLASH link` and "If you win, ..." after a clash (CR 701.23);
+  `RETURN_SELF_HAND` now also sends a resolving spell to its owner's hand instead of the graveyard (`ctx.hand_self`, MagicStack) and
+  bounces a permanent's own source; `SHUFFLE_HAND_DRAW` ("Shuffle the cards from your hand into your library, then draw that many").
+- Batch 40: `DISCARD_CHOSEN exile` ("Target opponent reveals their hand. You choose a nonland card from it [and] exile that card",
+  "... a card from it with mana value 4 or greater"); fog shields `PREVENT to: PLAYERS` ("dealt to players this turn"),
+  `YOU_AND_CREATURES`, and `FROM_QUERY {query}` ("dealt by nongreen creatures this turn", "dealt this turn by creatures target opponent
+  controls": the group's controller is fixed as the spell resolves; `RulesEngine.apply_prevention`).
+- Batch 41: "tap / sacrifice ~ unless you pay 1 life / {E}" (PAY_OPTIONAL life / energy, then TAP / SACRIFICE self); "you lose 2
+  life for each card in your hand"; "~ deals 2 damage to you for each Treasure you control" (`_damage` reads "you"); "put a +1/+1
+  counter on each creature each opponent controls"; condition `descended` ("if you descended this turn", CR 701.58:
+  `PlayerState.descended_this_turn`, set by `ZoneManager.move` when a permanent card goes to its owner's graveyard) and
+  "a permanent left the battlefield under your control this turn" (`permanent_left`); `SAC_UNLESS_SAC return_it` ("Sacrifice ~
+  unless you return a land you control to its owner's hand"); damage to "each planeswalker".
+- Batch 42: combat-damage triggers - "it deals that much damage to each other opponent / each creature that player controls"
+  (query `controller: TRIGGER_PLAYER`, resolved by `AbilityExecutor._each`), "you and that player each draw that many cards", "that
+  player loses life equal to the number of ...", "that player loses / gains X life"; counter amounts up to ten ("put six +1/+1
+  counters on ~").
+- Batch 43: `SEARCH_LIB_GY_NAMED {name}` ("search your library and/or graveyard for a card named <name>, reveal it, and put it
+  into your hand. If you search your library this way, shuffle": the graveyard copy first, else the library, shuffled); library
+  searches accept "reveal that card" and "a basic land card or a Gate card" (filter `any`).
+- Batch 44: "If ~ was kicked, it deals 4 damage [to that creature] instead" (the first DEAL_DAMAGE gets `if_cond {kicked: false}`,
+  the kicked one `if_kicked`); "deals 2 damage to each of two targets / target creatures"; "deals 2 damage to any target and 1
+  damage to any other target" (separate slots; a target already chosen isn't offered for the next); "deals 2 damage to target player
+  and [1 damage to] each creature that player controls"; "Put a -1/-1 counter on that creature" after a target.
+- Batch 45: CREATE_TOKEN `attacking` ("... tokens that are tapped and attacking", "... token with vigilance that's attacking": put
+  into combat against the player the source attacks, CR 506.3 - never declared, so no attack triggers); PUMP `created` (the tokens
+  this ability just made: "That token gains haste until end of turn and attacks this combat if able" - `Must attack`).
+- Batch 46: condition `spells_kind_min {kind, n, another}` ("if you've cast another spell / a noncreature spell / another blue
+  spell / a historic spell this turn"; `PlayerState.spells_this_turn` now also records each spell's colors, `legendary` and
+  `historic`; "another" doesn't count a permanent's own spell on its ETB). `cast_timing` accepts any "if <condition>" part ("Cast
+  ~ only if you've cast another green spell this turn"); "Activate only as a sorcery and only if <condition>".
+- Batch 47: `_general_query` reads "with a [+1/+1] counter on it" / "with one or more counters on it" (`has_counter` /
+  `has_any_counter`); trigger header "a creature you control <group> deals combat damage to a player" for any group the subject
+  reader knows.
+- Batch 48: "As long as ~ is equipped / untapped / tapped, it gets +1/+1 and has vigilance" (the self-static reader takes "it" after
+  the condition); condition "~ is renowned" (`self_counter: renowned`).
+- Batch 49: Aura and Equipment clause lists (`_attached_clauses`, now also for "Equipped creature ...") read "and loses flying" (static
+  `lose_keywords`: `LayerManager._static_mods` collects them and the snapshot applies them as the oldest keyword loss, so a later
+  "gains flying until end of turn" still wins, CR 613.7) and "and can't be blocked" (Unblockable).
+- Batch 50: an Aura's or Equipment's "[gets +N/+N and] can't be blocked [except] by <group>" - the pump is the static, the block rule
+  is read from the text by `RulesEngine._block_text_allows` (now for Equipment and "except by" too; `CardDatabase._handled_elsewhere`
+  marks the bare line).
+- Batch 51: damage prevention by group. A permanent's static `prevent_damage` (one shield or a list) {to: SELF | ENCHANTED | YOU |
+  QUERY + to_query | ANY, from: ANY | SELF | ENCHANTED | QUERY + from_query, combat_only}, checked by `RulesEngine._static_prevents`
+  ("Prevent all damage that would be dealt to ~ by creatures", "... to creatures you control", "... dealt to and dealt by ~ /
+  enchanted creature"); one-turn PREVENT `to: TO_QUERY` + `to_query` and `query` (the sources) - "... dealt to creatures this turn",
+  "... to you this turn by attacking creatures" (`_source_group`: "sources you don't control" is any source of an opponent's, not
+  only permanents; "attacking" is checked against the combat). Dawn Elemental's / Seraph of the Sword's printed rule now needs the
+  whole sentence ("... dealt to ~."), so the narrower "... dealt to ~ by creatures" isn't mistaken for it.
+- Batch 52: "You may tap another untapped <X> you control. If you do / When you do, ..." (PAY_OPTIONAL `tap_own {query}`: the
+  payment is tapping one of your untapped matching permanents, so the payoff happens only when one was tapped; read only inside
+  "you may", `OracleIr._may_body`); damage to "each creature [with / without flying] defending player controls".
+- Batch 53: "create a 1/1 ... token, then attach ~ to it" / "Attach ~ to it." after a token (ATTACH `created`: the token this ability
+  just made); "create a number of ... tokens equal to your devotion to <color> / the number of <group> / the number of opponents you
+  have" (amount OPPONENTS).
+- Batch 54: a sentence split on " and " / ", then " keeps a trailing ", where X is ..." for each half that uses X
+  (`_clause_body`, `_mentions_x`) - "target opponent loses X life and you gain X life, where X is the number of +1/+1 counters on
+  it" used to give the first half the X paid (0); "target player / opponent / each opponent loses X life"; "Those creatures gain
+  <keywords> until end of turn" after a group effect; "Each creature you control <group> gains <keywords> until end of turn".
+- Batch 55: library searches read "with mana value X or less" (filter `mv_max_x`, resolved by `_search_library` from the X paid or
+  the "where X is" amount), "up to four ... ten / X cards" (SEARCH_LIBRARY `n` may be an amount) and "basic land cards and/or Gate
+  cards" (filter `any`).
+- Batch 56: 'Until end of turn, target creature [gets +2/+0 and] gains [keywords and] "<ability>"' (PUMP `grant_text`: the quoted
+  ability, read by `LayerManager.granted_abilities`, is the creature's own while the effect lasts; the quote must read
+  (`quote_reads`)). "When ~ dies, return it to the battlefield [tapped] under its owner's control" (RETURN_SELF_FROM_GY). Dies
+  triggers now also look at the abilities the permanent had as it left (`TriggerManager._fire`, CR 603.10a), so a granted dies
+  trigger fires - before, only the card in the graveyard was asked. "... return it ... with a +1/+1 counter on it" (`counter`).
+- Batch 57: "As an additional cost to cast this spell, sacrifice a creature or pay {3}{B}" / "discard a card or pay {5}" / "pay
+  {2} or sacrifice an artifact or creature" (KeywordLines `or_pay_sacrifice` / `or_pay_discard`; KeywordRules: "Cast" pays the
+  mana, a second cast option `{or_pay_alt: true}` sacrifices the least valuable match / discards instead).
+- Batch 58: "target opponent reveals their hand and you choose a nonland card from it. Exile that card." (one sentence for the reveal
+  and the choice); "each opponent gains N life"; "each opponent creates <token>" (CREATE_TOKEN `for: EACH_OPPONENT`); "creatures in
+  your party" as a count.
+- Batch 59: '<group> have [keywords and] "<ability>"' for any group the subject reader knows that names a controller ("Sliver
+  creatures you control have ...", "Other Elves you control have ...") and "Commander creatures you own" (Query `owner:
+  SOURCE_CONTROLLER` + `commander`): a static `{scope: ALL, query, grant_text}` - LayerManager gives each matching permanent the
+  quoted ability (`granted_abilities`) while the source is on the battlefield.
+- Batch 60: "~ deals N damage instead" after a targeted damage (`OracleIr._damage_instead`): "If that creature is white or blue,
+  ~ deals 4 damage to it instead." / "It deals 5 damage instead if that target is white and/or blue." / "If it's an artifact
+  creature, ..." / "If that creature has a +1/+1 counter on it, ..." put `if_target_matches` (the first damage with `negate`) on
+  both; "... instead if <condition>" / "If <condition>, it deals N damage instead." use `if_cond` (the first with `{not: ...}`).
+  Kicker, gift and "as you cast" checks stay unread. `CardDatabase.line_status` reads a spell line that fails alone again after
+  the line above it, the way `OracleIr._read` reads a spell's lines into one effect list (Brimstone Volley's morbid line).
+- Batch 61: "[Until end of turn,] target creature loses all abilities and becomes a blue Frog with base power and toughness 1/1"
+  / "... becomes a blue Dragon Illusion with base power and toughness 4/4, loses all abilities, and gains flying" / "... has base
+  power and toughness 0/1" / "... becomes an Avatar in addition to its other types and gains ..." (`OracleIr._become_parts`): one
+  PUMP with `lose_all` (ContinuousEffect.lose_all, layer 6: keywords and abilities given by the same or a later effect stay, CR
+  613.7), `base_pt` (7b), `set_subtypes` (4: instead of its other creature types) or `add_subtypes`, `set_colors` (5, until end
+  of turn). A permanent whose abilities are lost this way has no static abilities working (`LayerManager.timed_loss`, checked in
+  the static source loops) and `loses_abilities` is true for it.
+- Batch 62: combat damage triggers about the damaged player: "for each <permanent> they control / that player controls"
+  (`_count_expr` with `controller: TRIGGER_PLAYER`; AbilityExecutor COUNT counts it through `_each`), "that player loses N life
+  for each ...", "create a Treasure token for each ...", "put a +1/+1 counter on it for each ...", "create that many tapped
+  Treasure tokens" (artifact tokens accept X), "investigate that many times", "<player> exiles the top N cards of their library"
+  (EXILE_TOP, up to ten).
+- Batch 63: "target Elf you control gains trample and gets +X/+X until end of turn" (gains before gets; the "target ... gets"
+  readers leave such a sentence alone), "up to one [other] target creature gains K until end of turn", "you may have target
+  Vampire get +2/+0 until end of turn" (MAY + PUMP; "have target ... get" after the MAY reader took "you may" off), "..., where X
+  is one plus the amount of ..." (`add` on the count), "becomes a Bird with base power and toughness 1/1 and flying".
+- Batch 64: "you may sacrifice another creature / discard a land card / exile a creature card (two cards) from your graveyard. If
+  you do / When you do, ..." (`OracleIr._may_cost`, read first inside "you may"): PAY_OPTIONAL `opt_cost {kind: sacrifice |
+  discard | exile_gy, query, n, other}` - the player picks what to pay with or declines (the bot pays with the least valuable),
+  and what follows needs it paid; after a sacrifice "that creature's power" is the sacrificed creature's (SACRIFICED_POWER).
+  Role tokens ("create a Sorcerer Role token attached to ...") aren't modelled yet.
+- Batch 65: soulbond statics (CR 702.95) "As long as ~ is paired with another creature, both creatures have K / each of those
+  creatures gets +N/+N / has "<ability>"" - a static with scope `PAIRED` (`LayerManager.static_applies`: it and its partner while
+  both are on the battlefield and paired with each other); conditions "~ is monstrous" (`self_mark`, KeywordActions marks it) and
+  "~ is paired with another creature" (`self_paired`).
+- Batch 66: "As long as <condition>, ~ can attack as though it didn't have defender" (static `attack_despite_defender_self`,
+  `RulesEngine._defender_ignored`); conditions "~ has a counter on it" (`self_any_counter`) and "~ is enchanted or equipped".
+- Batch 67: linked exile (CR 607.2a, 610.3). Every effect that exiles a card another line of the same card is about calls
+  `AbilityExecutor._remember_exiled` (marks.exiled_with + `imprinted`). RETURN_EXILED ("When ~ leaves the battlefield, return the
+  exiled card ...") looks the cards up by the id the permanent had on the battlefield: by the time it resolves the source is a new
+  object (CR 400.7). "Exile that card until ~ leaves the battlefield" from a hand: DISCARD_CHOSEN `until_leaves` (back to the hand).
+- **Unknown words.** `OracleIr._general_query` reads a group or target phrase word by word, and a word it doesn't know makes the
+  phrase unreadable (`{}`). It must never fall back to "some subtype": "historic", "nonbasic" or "Artifact," as a subtype matches
+  nothing, and the line would count as read while doing nothing. A subtype has to be in `SubtypeDb` (`canonical()` also knows the
+  plurals), and `OracleIr.words_known` turns down any line whose IR still carries another one. Builders of new queries should go
+  through `_general_query` / `_event_subject` rather than `_cap(word)`. What it reads now: comma lists ("artifact, creature, or
+  land"), "historic", "basic" / "nonbasic", "outlaw", "commander", "without <keyword>", "white or blue", "creature or Vehicle"
+  (`any`), "non-Vampire, non-Zombie" (`not_subtypes`, `not_colors`); in "artifact, enchantment, or creature with flying" only the
+  creature needs the keyword.
+- Qualifiers about the game around a permanent - `attacking`, `blocking`, `nonattacking`, `nonblocking`, `enchanted`, `equipped`,
+  `modified` (CR 700.9) - are answered by `Query._matches` itself (`Query.situation`, through `GameObject.game`), so statics and
+  triggers respect them too; a permanent that died answers from last known information.
+- Also: "Whenever you cast a spell from your graveyard / from exile" (`from_zone`), "... a spell of the chosen color / type",
+  "Return target spell to its owner's hand", "the number of colors among ..." (COLORS_AMONG), "differently named ..."
+  (DISTINCT_NAMES), "can't be blocked by more than one creature" from an Aura or Equipment.
 - Flavor words (CR 207.2d, "Teleport — {3}{W}: ~ phases out.") and ability words not in `OracleIr.ABILITY_WORDS` are stripped by
   `OracleIr.strip_ability_word`; dash labels with a meaning (boast, exhaust, max speed, channel, forecast, Case lines, Saga
   chapters, anything in `KeywordDb.KEYWORDS`) are kept for the code that reads them.

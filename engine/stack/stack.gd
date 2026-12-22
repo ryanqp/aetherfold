@@ -70,7 +70,20 @@ func resolve_top(engine: RulesEngine) -> bool:
 			engine.kw.after_permanent_landed(landed_perm)
 	else:
 		var dest: int = EngineEnums.ZoneId.EXILE if bool(entry.ctx.get("exile_self", false)) else engine.kw.resolved_destination(obj)
+		## "Shuffle Black Sun's Zenith into its owner's library." (the spell's last instruction, CR 608.2n)
+		if bool(entry.ctx.get("shuffle_self", false)):
+			dest = EngineEnums.ZoneId.LIBRARY
+		## "Return ~ to its owner's hand." as the spell's own instruction (Research the Deep)
+		if bool(entry.ctx.get("hand_self", false)):
+			dest = EngineEnums.ZoneId.HAND
 		var landed: GameObject = engine.state.zones.move(obj.object_id, dest, obj.owner_id)
+		if dest == EngineEnums.ZoneId.LIBRARY:
+			engine.shuffle_library(obj.owner_id)
+		## "Exile ~ with three time counters on it." (Inspiring Refrain): a card with suspend is suspended again (CR 702.62a).
+		if landed != null and dest == EngineEnums.ZoneId.EXILE and int(entry.ctx.get("exile_time", 0)) > 0:
+			landed.counters["time"] = int(entry.ctx["exile_time"])
+			if landed.definition is CardDefinition and (landed.definition as CardDefinition).kw().has("suspend"):
+				landed.cast_mode = "suspend"
 		engine.kw.after_spell_resolved(obj, landed)
 	return true
 

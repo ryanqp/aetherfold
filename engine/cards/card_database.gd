@@ -106,6 +106,45 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	var low_line := line.to_lower()
 	if d.enters_tapped() and low_line.begins_with("~ enters"):
 		return true
+	## "If you control two or more other lands, ~ enters tapped." (read by EtbRules)
+	if not etb.is_empty() and low_line.begins_with("if you control") and low_line.contains("~ enters tapped"):
+		return true
+	## "Prevent all damage that would be dealt to ~." (RulesEngine.apply_prevention) / "~ can't block creatures with power 2 or
+	## greater." (RulesEngine._can_block)
+	if low_line == "prevent all damage that would be dealt to ~." or RegEx.create_from_string("^~ can't block creatures with power \\d+ or greater\\.$").search(low_line) != null:
+		return true
+	## "~ can't attack if defending player controls an untapped creature with power 3 or greater." (RulesEngine._attack_allowed_vs_defenders)
+	if RegEx.create_from_string("^~ can't attack if defending player controls an untapped creature with power \\d+ or greater\\.$").search(low_line) != null:
+		return true
+	## True-Name Nemesis: "~ has protection from the chosen player." (RulesEngine.protected_from)
+	if low_line == "~ has protection from the chosen player.":
+		return true
+	## "Enchanted creature can't be blocked by black creatures." (RulesEngine._block_text_allows)
+	var ecb := RegEx.create_from_string("^(?:enchanted|equipped) creature can't be blocked (?:except )?by ([a-z ]+)\\.$").search(low_line)
+	if ecb != null and not OracleIr.new()._event_subject(ecb.get_string(1), false).is_empty():
+		return true
+	## "~ escapes with a +1/+1 counter on it." (ZoneManager._on_enter, for a permanent cast with escape)
+	if RegEx.create_from_string("^~ escapes with (a|an|one|two|three|four|five|\\d+) (\\+1/\\+1|[a-z]+) counters? on it\\.$").search(low_line) != null:
+		return true
+	## "~ doesn't untap during your untap step if it has a depletion counter on it." (TurnManager._held_tapped)
+	if RegEx.create_from_string("^~ doesn't untap during your untap step if it has an? [a-z]+ counter on it\\.$").search(low_line) != null:
+		return true
+	## The Phantoms' prevention (RulesEngine.apply_prevention)
+	if low_line == "if damage would be dealt to ~, prevent that damage. remove a +1/+1 counter from ~.":
+		return true
+	## "If ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead." (ZoneManager.move)
+	if low_line == "if ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead.":
+		return true
+	## "You may have ~ assign its combat damage as though it weren't blocked." (RulesEngine._assigns_as_unblocked)
+	if low_line == "you may have ~ assign its combat damage as though it weren't blocked." \
+			or low_line == "enchanted creature's controller may have it assign its combat damage as though it weren't blocked.":
+		return true
+	## "Untap ~ during each other player's untap step." (TurnManager._untap)
+	if low_line == "untap ~ during each other player's untap step.":
+		return true
+	## "Creatures don't untap during their controllers' untap steps." (TurnManager._held_tapped)
+	if low_line in ["creatures don't untap during their controllers' untap steps.", "artifacts don't untap during their controllers' untap steps.", "lands don't untap during their controllers' untap steps."]:
+		return true
 	## "~ can't block." / "~ can't attack." / "~ can't attack or block.": enforced from the card's own text (Engine._printed_cant).
 	## "~ attacks each combat if able." is enforced when attackers are declared (Engine._must_attack).
 	if low_line == "~ attacks each combat if able.":
@@ -215,7 +254,7 @@ func line_status(d: CardDefinition) -> Array:
 		if RegEx.create_from_string("^(LEVEL|STATION) \\d+(-\\d+|\\+)$").search(line) != null or RegEx.create_from_string("^\\d+/\\d+$").search(line) != null:
 			out.append({"line": line, "read": true})
 			continue
-		if covered.has(line) and not is_spell:
+		if covered.has(line) and not is_spell and not noted.has(line):
 			out.append({"line": line, "read": true})
 			continue
 		var ok := false
@@ -242,6 +281,13 @@ func line_status(d: CardDefinition) -> Array:
 			## Rules about casting it (target / self discounts, "cast ~ only during combat") are read by OracleIr.spell_rule.
 			ok = not OracleIr.spell_rule(clean).is_empty() or rd._read_effects(line)
 			OracleIr.die_table = []
+			## A line that changes the line above ("~ deals 3 damage to any target." / "Morbid — ~ deals 5 damage instead if a
+			## creature died this turn."): OracleIr._read reads a spell's lines into one effect list, so it's read after that line.
+			if not ok and i > 0 and str(lines[i - 1]) != "" and not str(lines[i - 1]).begins_with("•"):
+				var rd2 := OracleIr.new()
+				var prev_line := OracleIr.strip_ability_word(str(lines[i - 1]))
+				if not _keyword_line(prev_line) and rd2._read_effects(prev_line):
+					ok = rd2._read_effects(line)
 		elif noted.has(line):
 			ok = false
 		else:

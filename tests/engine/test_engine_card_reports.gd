@@ -142,8 +142,14 @@ func test_you_may_if_you_do_becomes_a_question_and_a_gated_payoff() -> void:
 	var kinds: Array = []
 	for fx in r._effects:
 		kinds.append(str((fx as Dictionary).kind))
-	assert_eq(kinds, ["MAY", "DISCARD", "DRAW"])
-	assert_true(((r._effects[2] as Dictionary).params as Dictionary).has("if_link"), "the draw waits for the answer")
+	## The discard is a payment that asks (and can be declined), so the draw also waits for it to have been paid: with no card to
+	## discard there is no draw.
+	assert_eq(kinds, ["PAY_OPTIONAL", "DRAW"])
+	if kinds.size() != 2:
+		return
+	var pay: Dictionary = (r._effects[0] as Dictionary).params
+	assert_eq(str((pay.opt_cost as Dictionary).kind), "discard", "the discard is the payment")
+	assert_eq(str(((r._effects[1] as Dictionary).params as Dictionary).get("if_link", "")), str(pay.link), "the draw waits for the answer")
 
 
 func _db3() -> CardDatabase:

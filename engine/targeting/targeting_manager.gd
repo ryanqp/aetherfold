@@ -293,7 +293,7 @@ func _protection_matches(keyword: String, source: GameObject) -> bool:
 			letter = "G"
 		_:
 			return false
-	return (source.definition as CardDefinition).colors.has(letter)
+	return source.colors_now().has(letter)
 
 
 func _player_hexproof(engine: RulesEngine, pid: int) -> bool:

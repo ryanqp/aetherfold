@@ -305,7 +305,25 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				return
 			ids.append(int(tans.value) if tans.s == "picked" else best)
 		chosen_targets.append(ids)
-	## Everything is decided: run the modes.
+	## A mode's "you may ..." is asked now, before any mode runs (a question asked halfway would run the earlier effects twice when
+	## resolution picks up again).
+	for k1 in picks.size():
+		for raw1 in (modes[int(picks[k1])] as Dictionary).get("effects", []):
+			var d1: Dictionary = raw1
+			if str(d1.get("kind", "")) != "MAY":
+				continue
+			var mp: Dictionary = d1.get("params", {})
+			var mlink := str(mp.get("link", ""))
+			if mlink == "" or entry.choices.has(mlink):
+				continue
+			if bool(mp.get("people_only", false)) and not engine.interactive_seats.has(pid):
+				entry.choices[mlink] = true
+				continue
+			var mans := ex._ask_yes_no(engine, entry, pid, mlink, str(mp.get("prompt", "You may.")))
+			if mans.s == "paused":
+				return
+			entry.choices[mlink] = true if mans.s == "auto" else bool(mans.value)
+	## Everything is decided: run the modes, each effect behind its gates ("if you do", "if it's blue", kicker ...).
 	var saved: Array = entry.targets.duplicate()
 	for k2 in picks.size():
 		var mode2: Dictionary = modes[int(picks[k2])]
@@ -315,6 +333,8 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			var f := AbilityEffect.new()
 			f.kind = StringName(str(d.get("kind", "")))
 			f.params = (d.get("params", {}) as Dictionary).duplicate(true)
+			if str(f.kind) == "MAY" or not ex.gate_passes(engine, entry, source, f):
+				continue
 			ex._apply(engine, entry, source, f)
 	entry.targets = saved
 
@@ -447,6 +467,10 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 			return
 		pid = int(payers[0])
 		var tax := ManaCost.parse(str(fx.params.get("cost", "")))
+		## "... unless that player pays {X}, where X is ~'s power." (Esper Sentinel): X worked out now.
+		if fx.params.has("x"):
+			tax = ManaCost.new()
+			tax.generic = maxi(0, ex._value(engine, entry, engine.state.objects.get(entry.source_id), fx.params["x"]))
 		if not engine.can_afford(pid, tax):
 			entry.choices[link] = false
 			return
@@ -481,7 +505,139 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 				ex._apply(engine, entry, psrc, lf)
 		entry.choices[link] = pyes
 		return
+	## "You may tap another untapped Citizen you control. If you do, ..." (Civil Servant): the payment is tapping one of your
+	## untapped permanents that matches (not the source); "if you do" only when one was tapped.
+	## "You may sacrifice another creature / discard a land card / exile a creature card from your graveyard. If you do, ...": the
+	## payer picks what (or declines); the link holds only when it was all paid (the bot pays with the least valuable cards).
+	if fx.params.get("opt_cost") is Dictionary:
+		var oc: Dictionary = fx.params["opt_cost"]
+		var osrc: GameObject = engine.state.objects.get(entry.source_id)
+		var okind := str(oc.get("kind", ""))
+		var oneed := maxi(1, int(oc.get("n", 1)))
+		var oq: Dictionary = (oc.get("query", {}) as Dictionary).duplicate()
+		var ocands: Array = []
+		var ozone := EngineEnums.ZoneId.BATTLEFIELD
+		if okind == "discard":
+			ozone = EngineEnums.ZoneId.HAND
+		elif okind == "exile_gy":
+			ozone = EngineEnums.ZoneId.GRAVEYARD
+		var oz: Zone = engine.state.zones.get_zone(ozone, -1 if ozone == EngineEnums.ZoneId.BATTLEFIELD else pid)
+		for ooid in (oz.object_ids if oz != null else []):
+			var oo: GameObject = engine.state.objects.get(ooid)
+			if oo == null or not (oo.definition is CardDefinition):
+				continue
+			if ozone == EngineEnums.ZoneId.BATTLEFIELD and oo.controller_id != pid:
+				continue
+			if bool(oc.get("other", false)) and osrc != null and oo.object_id == osrc.object_id:
+				continue
+			if not oq.is_empty() and not Query._matches(oo, osrc if osrc != null else oo, oq):
+				continue
+			ocands.append(oo.object_id)
+		if ocands.size() < oneed:
+			entry.choices[link] = false
+			return
+		var opicked: Array = (entry.ctx.get(link + "_opt_picked", []) as Array).duplicate()
+		while opicked.size() < oneed:
+			var oleft: Array = ocands.filter(func(c): return not opicked.has(int(c)))
+			oleft.sort_custom(func(a, b) -> bool: return engine.kw._value_of(int(a)) < engine.kw._value_of(int(b)))
+			var oopts: Array = []
+			for oc_id in oleft:
+				oopts.append(ex._card_option(engine, int(oc_id)))
+			var overb := str({"sacrifice": "Sacrifice", "discard": "Discard", "exile_gy": "Exile from your graveyard"}.get(okind, "Pay with"))
+			var oans := ex._ask(engine, entry, pid, "%s_opt_%d" % [link, opicked.size()], "%s one for %s? (or decline)" % [overb, ex._name_of(engine, entry.source_id)], oopts, true)
+			if oans.s == "paused":
+				entry.ctx[link + "_opt_picked"] = opicked
+				return
+			if oans.s == "declined":
+				entry.choices[link] = false
+				return
+			opicked.append(int(oans.value) if oans.s == "picked" else int(oleft[0]))
+		entry.ctx.erase(link + "_opt_picked")
+		for opid in opicked:
+			var po: GameObject = engine.state.objects.get(int(opid))
+			if po == null or po.zone != ozone:
+				entry.choices[link] = false
+				return
+		for opid2 in opicked:
+			var po2: GameObject = engine.state.objects.get(int(opid2))
+			match okind:
+				"sacrifice":
+					## ("When you do, ~ deals damage equal to that creature's power": the sacrificed creature's last power)
+					entry.ctx["sacrificed_power"] = engine.power_of(po2)
+					po2.marks["sacrificed"] = true
+					engine.state.zones.move(po2.object_id, EngineEnums.ZoneId.GRAVEYARD, po2.owner_id)
+				"discard":
+					engine.discard_card(pid, po2.object_id)
+				"exile_gy":
+					engine.state.zones.move(po2.object_id, EngineEnums.ZoneId.EXILE, po2.owner_id)
+		if engine.sba != null:
+			engine.sba.check(engine)
+		entry.choices[link] = true
+		return
+	if fx.params.get("tap_own") is Dictionary:
+		var tsrc: GameObject = engine.state.objects.get(entry.source_id)
+		var tq: Dictionary = (fx.params["tap_own"] as Dictionary).duplicate()
+		tq["controller"] = "SOURCE_CONTROLLER"
+		var cands: Array = []
+		for o in ex._each(engine, entry, tsrc, tq):
+			var go := o as GameObject
+			if not go.tapped and (tsrc == null or go.object_id != tsrc.object_id):
+				cands.append(go.object_id)
+		if cands.is_empty():
+			entry.choices[link] = false
+			return
+		var topts: Array = []
+		for cid in cands:
+			topts.append(ex._card_option(engine, int(cid)))
+		var tans := ex._ask(engine, entry, pid, link + "_tap", "Tap one to pay for %s? (or decline)" % ex._name_of(engine, entry.source_id), topts, true)
+		if tans.s == "paused":
+			return
+		if tans.s == "declined":
+			entry.choices[link] = false
+			return
+		var tpick := int(tans.value) if tans.s == "picked" else int(cands[0])
+		var tobj: GameObject = engine.state.objects.get(tpick)
+		if tobj == null or tobj.tapped:
+			entry.choices[link] = false
+			return
+		tobj.tapped = true
+		entry.choices[link] = true
+		return
 	var cost := ManaCost.parse(str(fx.params.get("cost", "")))
+	## "You may pay {X}. When you do, ~ deals X damage to any target." / "... pay {X}{R}. If you do, ..." (Flameblast Dragon): the
+	## payer picks X (0 means not paying; the bot pays the most it can) and what follows uses that X (CR 107.3).
+	## (an X the card sets - "where X is the number of +1/+1 counters on it" - is worked out, not chosen)
+	if cost.x > 0 and fx.params.has("x"):
+		var fixed_x := maxi(0, ex._value(engine, entry, engine.state.objects.get(entry.source_id), fx.params["x"]))
+		var per_f := cost.x
+		cost = cost.duplicate_cost()
+		cost.x = 0
+		cost.generic += fixed_x * per_f
+	if cost.x > 0:
+		var per := cost.x
+		var base := cost.duplicate_cost()
+		base.x = 0
+		var most := mini(engine.max_x_for(pid, base, per), 20)
+		if most <= 0:
+			entry.choices[link] = false
+			return
+		var xopts: Array = []
+		for xv in range(1, most + 1):
+			xopts.append({"value": xv, "label": "X = %d" % xv, "detail": ""})
+		var xans := ex._ask(engine, entry, pid, link + "_x", "Pay %s: choose X (or decline)." % cost.to_text(), xopts, true)
+		if xans.s == "paused":
+			return
+		if xans.s == "declined":
+			entry.choices[link] = false
+			return
+		var xpick := most if xans.s == "auto" else int(xans.value)
+		var full := base.duplicate_cost()
+		full.generic += xpick * per
+		var xpaid := engine.pay_now(pid, full)
+		if xpaid:
+			entry.ctx["x"] = xpick
+		entry.choices[link] = xpaid
+		return
 	if not engine.can_afford(pid, cost):
 		entry.choices[link] = false
 		return
@@ -550,6 +706,9 @@ static func _become_copy(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 	## "... until end of turn": the printed card comes back at cleanup (LayerManager.clear_until_eot).
 	if str(fx.params.get("duration", "")) == "END_OF_TURN" and not source.marks.has("copy_revert"):
 		source.marks["copy_revert"] = own
+	## (it's its own card again once it leaves the battlefield, CR 400.7)
+	if source.printed_def == null:
+		source.printed_def = own
 	source.definition = copy
 	if engine.sba != null:
 		engine.sba.check(engine)

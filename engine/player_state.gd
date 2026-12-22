@@ -21,6 +21,8 @@ var damaged_this_turn: bool = false
 ## Types and subtypes of creatures this player controls that dealt combat damage to a player this turn (prowl).
 var combat_damagers_types: Array = []
 var draws_this_turn: int = 0
+## Turns this player will skip ("You skip your next turn.", CR 500.7): the next ones they would take are passed over.
+var turns_to_skip: int = 0
 ## Nonland permanents that entered the battlefield under this player's control this turn (celebration).
 var nonland_entered_this_turn: int = 0
 ## Spells this player cast this turn: one Array of lower-case types per spell ("first noncreature spell each turn").
@@ -51,5 +53,7 @@ var commander_hit_this_turn: bool = false
 ## This player attacked with a creature this turn (raid), and how many permanents left the battlefield under their control (revolt).
 var attacked_this_turn: bool = false
 var permanents_left_this_turn: int = 0
+## Descend (CR 701.58): a permanent card was put into this player's graveyard this turn ("if you descended this turn").
+var descended_this_turn: bool = false
 ## Total mana spent to cast spells this turn ("Whenever you expend 4": your fourth total mana this turn).
 var mana_spent_spells_turn: int = 0

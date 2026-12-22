@@ -132,6 +132,9 @@ func enters_tapped() -> bool:
 			continue
 		if l.find("unless") >= 0 or l.find("if you don't") >= 0:
 			continue
+		## "If you control two or more other lands, this land enters tapped." (conditional: EtbRules)
+		if l.begins_with("if you control"):
+			continue
 		return true
 	return false
 

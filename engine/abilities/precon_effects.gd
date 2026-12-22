@@ -10,7 +10,7 @@ extends RefCounted
 const KINDS := ["AURA_ATTACH", "LIVING_WEAPON", "BEHOLD", "CLASH", "EMPOWER", "DOUBLE_PT", "HAND_TO_LIBRARY",
 	"REVEAL_UNTIL_PUT", "FLICKER", "DESTROY_ALL_POWER", "EMBLEM", "RETURN_CARD_CHOICE", "SACRIFICE_GREATEST",
 	"PUT_FROM_HAND_ATTACKING", "RETURN_SELF_HAND", "EXILE_ALL", "DEMONSTRATE", "READ_AHEAD", "GIFT",
-	"SELF_EXILE_ON_RESOLVE", "DISCARD_ANY_DRAW", "TAP_ATTACHED", "TUCK", "BOUNCE_ANY"]
+	"SELF_EXILE_ON_RESOLVE", "SELF_SHUFFLE_ON_RESOLVE", "DISCARD_ANY_DRAW", "TAP_ATTACHED", "TUCK", "BOUNCE_ANY"]
 
 
 static func handles(kind: String) -> bool:
@@ -26,6 +26,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"BEHOLD":
 			_behold(ex, engine, entry, fx)
 		"CLASH":
+			entry.ctx["_clash_link"] = str(fx.params.get("link", ""))
 			_clash(ex, engine, entry, source)
 		"EMPOWER":
 			empower(engine, entry.controller_id, str(fx.params.get("name", "Jace")), int(fx.params.get("n", 1)))
@@ -48,7 +49,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"PUT_FROM_HAND_ATTACKING":
 			_put_from_hand_attacking(ex, engine, entry, source, fx)
 		"RETURN_SELF_HAND":
-			_return_self_hand(engine, source)
+			_return_self_hand(engine, entry, source)
 		"EXILE_ALL":
 			_exile_all(ex, engine, entry, source, fx)
 		"DEMONSTRATE":
@@ -57,6 +58,13 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			_read_ahead(ex, engine, entry, source, fx)
 		"GIFT":
 			_gift(engine, entry, fx)
+		"SELF_SHUFFLE_ON_RESOLVE":
+			## A spell: "Shuffle ~ into its owner's library." as it finishes resolving (MagicStack); a permanent's own ability: now.
+			if source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD and entry.kind != StackEntry.Kind.SPELL:
+				engine.state.zones.move(source.object_id, EngineEnums.ZoneId.LIBRARY, source.owner_id)
+				engine.shuffle_library(source.owner_id)
+			else:
+				entry.ctx["shuffle_self"] = true
 		"SELF_EXILE_ON_RESOLVE":
 			## A spell is exiled as it finishes resolving (MagicStack); a permanent's own ability ("{1}{W}{U}: Exile ~.") exiles it
 			## now, and "Return it to the battlefield ... at the beginning of the next end step" finds it as ctx.last_moved.
@@ -66,6 +74,9 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 					entry.ctx["last_moved"] = gone.object_id
 			else:
 				entry.ctx["exile_self"] = true
+				## "Exile ~ with three time counters on it." (MagicStack puts them on as it lands in exile)
+				if int(fx.params.get("time", 0)) > 0:
+					entry.ctx["exile_time"] = int(fx.params["time"])
 		"DISCARD_ANY_DRAW":
 			_discard_any_draw(ex, engine, entry, int(fx.params.get("most", 99)))
 		"TAP_ATTACHED":
@@ -99,6 +110,14 @@ static func _log_enter(engine: RulesEngine, pid: int, obj: GameObject) -> void:
 static func _aura_attach(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var idx := int(fx.params.get("target", 0))
 	var host: GameObject = null
+	## "Enchant player" (a Curse, CR 303.4): it enters attached to that player (an encoded player id in attached_to).
+	if bool(fx.params.get("player", false)):
+		var tp := TargetingManager.decode_player(int(entry.targets[idx])) if idx >= 0 and idx < entry.targets.size() else -1
+		if tp < 0 or tp >= engine.state.players.size() or engine.state.players[tp].lost:
+			entry.ctx["aura_fizzle"] = true
+			return
+		entry.ctx["aura_target"] = TargetingManager.encode_player(tp)
+		return
 	if idx >= 0 and idx < entry.targets.size():
 		host = engine.state.objects.get(int(entry.targets[idx]))
 	if host == null or host.zone != EngineEnums.ZoneId.BATTLEFIELD or (source != null and engine.protected_from(host, source)):
@@ -198,6 +217,10 @@ static func _clash(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 		if t3 >= 0 and bool(entry.choices.get("clash_bottom_%d" % pid3, false)):
 			engine.put_library_bottom(t3, pid3)
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, me, {clash = true, object_id = source.object_id if source != null else 0})
+	## ("If you win, ..." right after the clash: CLASH link)
+	var clink := str(entry.ctx.get("_clash_link", ""))
+	if clink != "":
+		entry.choices[clink] = int(mv[me]) > int(mv[opp])
 	if int(mv[me]) > int(mv[opp]) and engine.triggers != null:
 		engine.triggers.fire_player_event(engine, "CLASH_WON", me)
 	if int(mv[opp]) > int(mv[me]) and engine.triggers != null:
@@ -484,9 +507,16 @@ static func _put_from_hand_attacking(ex: AbilityExecutor, engine: RulesEngine, e
 		cs.defenders[landed.object_id] = defender
 
 
-## Angelic Destiny: back from the graveyard to its owner's hand.
-static func _return_self_hand(engine: RulesEngine, source: GameObject) -> void:
-	if source == null or source.zone != EngineEnums.ZoneId.GRAVEYARD:
+## "Return ~ to its owner's hand": Angelic Destiny from the graveyard; a resolving spell (Research the Deep: "If you win, return ~
+## to its owner's hand") goes to the hand instead of the graveyard as it finishes (MagicStack, CR 608.2n); a permanent's own ability
+## from the battlefield.
+static func _return_self_hand(engine: RulesEngine, entry: StackEntry, source: GameObject) -> void:
+	if source == null:
+		return
+	if entry.kind == StackEntry.Kind.SPELL and source.zone == EngineEnums.ZoneId.STACK:
+		entry.ctx["hand_self"] = true
+		return
+	if source.zone != EngineEnums.ZoneId.GRAVEYARD and source.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return
 	engine.state.zones.move(source.object_id, EngineEnums.ZoneId.HAND, source.owner_id)
 
@@ -495,8 +525,13 @@ static func _exile_all(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 	var n := 0
 	for o in ex._each(engine, entry, source, fx.params.get("query", {})):
 		var obj: GameObject = o
-		if engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id) != null or obj.is_token:
+		var token := obj.is_token
+		var gone: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
+		if gone != null or token:
 			n += 1
+		## (Worldgorger Dragon: "return the exiled cards"; a token stays gone, CR 111.7)
+		if not token:
+			ex._remember_exiled(engine, entry, gone)
 	entry.ctx["exiled_count"] = n
 
 
@@ -661,8 +696,9 @@ static func _bounce_any(engine: RulesEngine, entry: StackEntry, fx: AbilityEffec
 	if idx < 0 or idx >= entry.targets.size():
 		return
 	var tid := int(entry.targets[idx])
-	if tid >= TargetingManager.STACK_ID_BASE:
-		var sid := tid - TargetingManager.STACK_ID_BASE
+	var on_stack := bool(fx.params.get("stack", false))
+	if on_stack or tid >= TargetingManager.STACK_ID_BASE:
+		var sid := tid if on_stack else tid - TargetingManager.STACK_ID_BASE
 		for e in (engine.state.stack as MagicStack).entries:
 			var se := e as StackEntry
 			if se.stack_id == sid and se.object_id != 0:

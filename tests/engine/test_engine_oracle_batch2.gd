@@ -124,6 +124,7 @@ func test_aura_gives_a_keyword_as_it_enters() -> void:
 func test_dying_creature_passes_its_counters_on() -> void:
 	var engine := _engine()
 	var pupil := _put(engine, 0, EngineEnums.ZoneId.BATTLEFIELD, "Star Pupil")
+	engine.process_zone_events()  ## (it enters with its +1/+1 counter, CR 614.1c; then it has three)
 	pupil.counters["+1/+1"] = 3
 	var bears := _put(engine, 0, EngineEnums.ZoneId.BATTLEFIELD, "Grizzly Bears")
 	Play.lands(engine, db, 1, "Mountain", 1)
