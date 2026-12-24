@@ -9,6 +9,8 @@ var you: Dictionary = {}
 var rival: Dictionary = {}
 ## The rival seat before face-down cards are masked (host side only, for the rival's own client).
 var rival_full: Dictionary = {}
+## Your exile pile before the cards only the other player may look at are masked (host side only).
+var you_exile: Array = []
 var turn: int = 1
 var active_is_you: bool = true
 var phase_name_str: String = "Main"
@@ -153,12 +155,14 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 	## The other player's face-down permanents show as nameless 2/2s here; the unmasked seat is kept for the network, so that
 	## player's own client can still look at their cards.
 	v.rival_full = _player_dict(engine, other, cat)
-	v.rival = _masked_board(v.rival_full)
+	v.rival = _masked_board(v.rival_full, seat)
+	v.you_exile = v.you.get("exile_cards", [])
+	v.you["exile_cards"] = _seen_exile(v.you_exile, seat)
 	GameSession._perf_add("view.player_dicts", tp)
 	var can_act := session != null and session.match_start == GameSession.MatchStart.MAIN_GAME \
 		and not session.draw_waiting() and not session.awaiting_blocks and not session.choosing_attackers
 	tp = Time.get_ticks_usec()
-	_mark_playable(engine, seat, v.you, can_act)
+	_mark_playable(engine, seat, v.you, can_act, v.rival)
 	GameSession._perf_add("view.mark_playable", tp)
 	v.stack = _stack_cards(engine, cat)
 	_caching = false
@@ -218,7 +222,12 @@ func to_plain_for_remote() -> Dictionary:
 	d.you = _redacted_player(you)
 	## The guest's own face-down permanents are theirs to look at (CR 708.3): send the unmasked seat, not the host's masked view.
 	if not rival_full.is_empty():
-		d.rival = rival_full
+		d.rival = rival_full.duplicate(false)
+		var guest := int(rival_full.get("seat", -1))
+		d.rival["exile_cards"] = _seen_exile(rival_full.get("exile_cards", []), guest)
+		## (and the cards of the host's that only the guest may look at)
+		if not you_exile.is_empty():
+			d.you["exile_cards"] = _seen_exile(you_exile, guest)
 	d.you_prompt = {}  ## the host's own question (it may show hidden cards) never goes to the guest
 	return d
 
@@ -248,15 +257,24 @@ static func masked_face_down(card: Dictionary) -> Dictionary:
 	return out
 
 
-## A player's board as the OTHER player sees it: face-down permanents and face-down exiled cards are masked.
-static func _masked_board(p: Dictionary) -> Dictionary:
+## A player's board as the OTHER player (`viewer`) sees it: face-down permanents and face-down exiled cards are masked.
+static func _masked_board(p: Dictionary, viewer: int = -2) -> Dictionary:
 	var out := p.duplicate(false)
-	for key in ["creatures", "noncreatures", "lands", "exile_cards"]:
+	for key in ["creatures", "noncreatures", "lands"]:
 		var pile: Array = []
 		for c in p.get(key, []):
 			pile.append(masked_face_down(c))
 		out[key] = pile
+	out["exile_cards"] = _seen_exile(p.get("exile_cards", []), viewer)
 	return out
+
+
+## The cards in an exile pile as `viewer` sees them: a card exiled face down shows only to the player who may look at it (CR 406.3), who isn't
+## always its owner ("look at the top card of that player's library, then exile it face down"). Everyone else gets a card back.
+static func _seen_exile(cards: Array, viewer: int) -> Array:
+	return cards.map(func(c: Dictionary) -> Dictionary:
+		return c if not c.has("looker") or int(c["looker"]) == viewer or bool(c.get("hidden", false)) \
+			else {hidden = true, id = str(c.get("id", "")), looker = int(c["looker"])})
 
 
 static func _redacted_player(p: Dictionary) -> Dictionary:
@@ -335,7 +353,7 @@ static func waiting() -> TableView:
 
 static func _blank_player(player_name: String) -> Dictionary:
 	return {
-		name = player_name, subtitle = "", life = 40, library = 0, library_top = {}, library_top_public = false,
+		name = player_name, seat = -1, subtitle = "", life = 40, library = 0, library_top = {}, library_top_public = false,
 		graveyard = 0, exile = 0, command = [], creatures = [], noncreatures = [], lands = [], hand = [],
 		untapped_lands = 0, mana = 0, status = "", identity = [], mulligans = 0, graveyard_cards = [], exile_cards = [],
 		cmdr_damage = [], cmdr_need = 21, lost = false, lose_reason = "",
@@ -363,6 +381,7 @@ static func _player_dict(engine: RulesEngine, player_id: int, cat: Object) -> Di
 				noncreatures.append(d)
 	return {
 		name = p.name,
+		seat = player_id,
 		subtitle = "",
 		life = p.life,
 		library = engine.library_size(player_id),
@@ -424,6 +443,8 @@ static func _status(engine: RulesEngine, player_id: int) -> String:
 	var parts: PackedStringArray = []
 	if p.poison > 0:
 		parts.append("☠%d" % p.poison)
+	if p.rad > 0:
+		parts.append("☢%d" % p.rad)
 	if p.energy > 0:
 		parts.append("⚡%d" % p.energy)
 	if p.experience > 0:
@@ -471,8 +492,9 @@ static func _track_of(phase: int) -> String:
 ## Marks the hand and command-zone cards you could play right now (gold border on the table).
 ## Playable = the rules allow it at this moment (timing, land drop, priority) AND your untapped mana
 ## sources and floating mana can pay its cost, colors included (commander tax is added as generic).
-static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_act: bool) -> void:
+static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_act: bool, rival_side: Dictionary = {}) -> void:
 	var castable := {}
+	var land_plays := {}
 	if can_act:
 		for act in engine.legal_actions(seat):
 			var ga := act as GameAction
@@ -480,6 +502,8 @@ static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_
 				continue
 			if ga.kind == GameAction.Kind.CAST_SPELL or ga.kind == GameAction.Kind.PLAY_LAND:
 				castable[ga.object_id] = true
+			if ga.kind == GameAction.Kind.PLAY_LAND:
+				land_plays[ga.object_id] = true
 	for key in ["hand", "command"]:
 		for card in you.get(key, []):
 			var ok: bool = castable.has(int(str(card.get("id", "0"))))
@@ -488,10 +512,17 @@ static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_
 				## commander tax and cost reductions are all inside kw.plan / kw.afford.
 				var card_obj: GameObject = engine.state.objects.get(int(str(card.get("id", "0"))))
 				var opts: Array = engine.kw.affordable_options(seat, card_obj) if card_obj != null else []
-				ok = not opts.is_empty()
+				ok = not opts.is_empty() or land_plays.has(int(str(card.get("id", "0"))))
 				card["cast_option_count"] = opts.size()
 				card["cost_note"] = "Cost: %s  ·  Your mana: %s" % [str(card.get("mana_cost", "")), engine.mana_summary(seat)]
 			card["playable"] = ok
+	## Cards you can play from a graveyard or exile, yours or the other player's ("you may play that card this turn"): the table points at the pile.
+	for side in [you, rival_side]:
+		for key2 in ["graveyard_cards", "exile_cards"]:
+			for card2 in (side as Dictionary).get(key2, []):
+				var pid2 := int(str((card2 as Dictionary).get("id", "0")))
+				if castable.has(pid2):
+					card2["playable"] = land_plays.has(pid2) or not engine.kw.affordable_options(seat, engine.state.objects.get(pid2)).is_empty()
 
 
 static func _zone_cards(engine: RulesEngine, zone_id: int, player_id: int, cat: Object) -> Array:
@@ -530,6 +561,8 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 		mana_cost = def.mana_cost if def else "",
 		color = _color(def),
 		kind = "land" if is_land else "spell",
+		## (a modal double-faced card in hand: either face can be played, so a click asks which)
+		two_faces = def != null and def.modal_dfc and not on_bf,
 		cmc = def.cmc if def else 0,
 		tapped = obj.tapped,
 		sick = obj.summoned_this_turn,
@@ -798,7 +831,11 @@ static func _exile_cards(engine: RulesEngine, player_id: int, cat: Object) -> Ar
 			hidden[o.hideaway_card] = true
 	var out := _zone_cards(engine, EngineEnums.ZoneId.EXILE, player_id, cat)
 	for c in out:
-		(c as Dictionary)["hideaway"] = hidden.has(int(str((c as Dictionary).get("id", "0"))))
+		var cid := int(str((c as Dictionary).get("id", "0")))
+		(c as Dictionary)["hideaway"] = hidden.has(cid)
+		var co: GameObject = engine.state.objects.get(cid)
+		if co != null and co.face_down:
+			(c as Dictionary)["looker"] = int(co.marks.get("looker", player_id))
 	return out
 
 

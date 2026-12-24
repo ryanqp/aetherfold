@@ -179,6 +179,14 @@ const TEXT_TOKENS := {
 	"mutagen": ["Mutagen", "Token Artifact — Mutagen", "{1}, {T}, Sacrifice this token: Put a +1/+1 counter on target creature. Activate only as a sorcery."],
 	"gold": ["Gold", "Token Artifact — Gold", "Sacrifice this artifact: Add one mana of any color."],
 	"shard": ["Shard", "Token Enchantment — Shard", "{2}, Sacrifice this enchantment: Scry 1, then draw a card."],
+	## Role tokens (CR 111.10, 303.7): Auras; a player keeps only the newest one they control on a permanent (SbaManager._check_roles).
+	"cursed_role": ["Cursed Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature has base power and toughness 1/1."],
+	"monster_role": ["Monster Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1 and has trample."],
+	"royal_role": ["Royal Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1 and has ward {1}."],
+	"sorcerer_role": ["Sorcerer Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1 and has \"Whenever this creature attacks, scry 1.\""],
+	"virtuous_role": ["Virtuous Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1 for each enchantment you control."],
+	"wicked_role": ["Wicked Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1.\nWhen this Aura is put into a graveyard from the battlefield, each opponent loses 1 life."],
+	"young_hero_role": ["Young Hero Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature has \"Whenever this creature attacks, if its toughness is 3 or less, put a +1/+1 counter on it.\""],
 }
 
 
@@ -190,6 +198,11 @@ func from_spec(spec: Dictionary) -> CardDefinition:
 	d.name = str(spec.get("name", " ".join(PackedStringArray(subtypes))))
 	var types := "Token Artifact Creature" if bool(spec.get("artifact", false)) else "Token Creature"
 	d.type_line = "%s — %s" % [types, " ".join(PackedStringArray(subtypes))] if not subtypes.is_empty() else types
+	## (a type line of its own: "Token Artifact — Equipment", "Token Land — Planet", "Token Legendary Creature — Dragon")
+	if str(spec.get("type_line", "")) != "":
+		d.type_line = str(spec["type_line"])
+		if d.name == "":
+			d.name = "Token"
 	d.power = str(spec.get("p", "0"))
 	d.toughness = str(spec.get("t", "0"))
 	for c in spec.get("colors", []):
@@ -207,11 +220,14 @@ func from_spec(spec: Dictionary) -> CardDefinition:
 	## Quoted rules ("... token with "When this creature dies, ..."): read like any permanent's text.
 	var rules: Array = spec.get("rules", [])
 	if not rules.is_empty():
-		d.oracle_text = (d.oracle_text + "\n" + "\n".join(PackedStringArray(rules))).strip_edges()
+		d.oracle_text = (d.oracle_text + "\n" + "\n".join(PackedStringArray(rules)).replace("~", "this token")).strip_edges()
 	## Quoted rules, and keywords that are abilities of their own (decayed: "when it attacks, sacrifice it at end of combat").
 	## (prowess too: "a 1/1 blue and red Otter creature token with prowess", CR 702.108)
 	if not rules.is_empty() or d.keywords.has("Decayed") or d.keywords.has("Prowess"):
 		d.abilities = OracleIr.translate_permanent(d)
+	## A land token with a basic land type taps for that color (CR 305.6: Autumn Willow's Forest Dryad).
+	if d.is_land():
+		d.abilities.append_array(CardDatabase.new()._infer_basic_mana(d))
 	return d
 
 

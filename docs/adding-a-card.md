@@ -113,9 +113,7 @@ Allowed keys: `kind`, `params`
 | `GAIN_LIFE` | `n`, `target` | Omit `target` and the effect's controller gains `n` life. With `target`, that player (or that object's controller) does |
 | `DESTROY` | `target` | CR 701.7. Goes to the owner's graveyard unless indestructible. Not a regenerate or "can't be destroyed" check beyond that |
 | `PUMP` | `target`, `power`, `toughness`, `keywords`, `duration` | Temporary +X/+Y and keywords on one creature. `duration` defaults to `END_OF_TURN` |
-| `CREATE_CONTINUOUS_EFFECT` | `layer`, `mod`, `duration`, `query` | |
 | `SCRY` | `n` | Loader accepts it; Opt still marks Scry `unparsed` |
-| `LOOK` | `n` | |
 | `SHUFFLE` | `n` | |
 
 ### Tokens
@@ -686,7 +684,6 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
   you do / When you do, ..." (`OracleIr._may_cost`, read first inside "you may"): PAY_OPTIONAL `opt_cost {kind: sacrifice |
   discard | exile_gy, query, n, other}` - the player picks what to pay with or declines (the bot pays with the least valuable),
   and what follows needs it paid; after a sacrifice "that creature's power" is the sacrificed creature's (SACRIFICED_POWER).
-  Role tokens ("create a Sorcerer Role token attached to ...") aren't modelled yet.
 - Batch 65: soulbond statics (CR 702.95) "As long as ~ is paired with another creature, both creatures have K / each of those
   creatures gets +N/+N / has "<ability>"" - a static with scope `PAIRED` (`LayerManager.static_applies`: it and its partner while
   both are on the battlefield and paired with each other); conditions "~ is monstrous" (`self_mark`, KeywordActions marks it) and
@@ -711,6 +708,20 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
 - Also: "Whenever you cast a spell from your graveyard / from exile" (`from_zone`), "... a spell of the chosen color / type",
   "Return target spell to its owner's hand", "the number of colors among ..." (COLORS_AMONG), "differently named ..."
   (DISTINCT_NAMES), "can't be blocked by more than one creature" from an Aura or Equipment.
+- **Targets.** A target slot with `optional: true` ("up to N target ...") can be left empty: the list holds `TargetingManager.NO_TARGET`
+  (-1) in its place, so later slots keep their index. Stopping leaves the rest of the same group empty, and a slot nothing can fill is
+  skipped (`RulesEngine._fill_empty_slots`). `any_number: true` ("any number of target creatures ...", read by
+  `OracleIr._any_number_of_targets`) opens another slot after each choice; its effects carry `each_target: <first slot>` and are done
+  once per target (`AbilityExecutor._repeat_for_targets`). `StackEntry.target_slots` keeps what each target had to be:
+  `AbilityExecutor._check_targets` looks again as the entry resolves, drops the illegal ones, and with all of them illegal it doesn't
+  resolve (CR 608.2b, a note in History). Strive ("costs {2}{U} more to cast for each target beyond the first") is a keyword line
+  (`kw.strive`), and no further target is offered than can be paid for.
+- Batch 68: Role tokens (CR 111.10, 303.7): `CREATE_TOKEN attach_to` with who the token goes on ({target}, {self}, {created}, {moved},
+  {each}); the Roles are in `TokenCatalog.TEXT_TOKENS`, and `SbaManager._check_roles` keeps a player's newest one per permanent.
+- "It" in an effect goes through `OracleIr._it_ref`: the token just made, the card just returned or manifested, the last permanent
+  targeted, else the permanent whose ability this is. In an instant or sorcery it is never the spell (`_is_spell`).
+- Granted ward ("Dragons you control have ward {1}"): a keyword "Ward {1}" in the snapshot; `KeywordRules.wards_of` lists every ward a
+  permanent has and each one triggers. Condition `self_pt` ("if its toughness is 3 or less").
 - Flavor words (CR 207.2d, "Teleport — {3}{W}: ~ phases out.") and ability words not in `OracleIr.ABILITY_WORDS` are stripped by
   `OracleIr.strip_ability_word`; dash labels with a meaning (boast, exhaust, max speed, channel, forecast, Case lines, Saga
   chapters, anything in `KeywordDb.KEYWORDS`) are kept for the code that reads them.
@@ -721,6 +732,76 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
 - Also: `CANT_BLOCK_SOURCE` ("Target creature can't block ~ this turn"), `RETURN_ALL_GY {query, tapped}` ("Return all land cards
   from your graveyard to the battlefield tapped"), `DRAW` for target player X cards, `PUMP` "+X/+0", `REGENERATE` /
   `TAP` on the trigger object or ~, "its controller draws a card" (the player the trigger is about).
+- Batch 69, prepared creatures (CR 722): the second face of a `prepare` card is `CardDefinition.prepare_spell`. `PREPARE` /
+  static `enters_prepared` put a copy of that spell in exile (`ZoneManager.prepare`, `GameObject.spell_copy`); only the creature's
+  controller may cast it (`can_play_from_exile`), casting it unprepares the creature, and `check_spell_copies` removes it when the
+  creature goes. The creature's menu lists it. Condition `self_mark: prepared`; "a prepared spell" is `{prepared_spell: true}`.
+- `Query._matches` looks at what a permanent **is now** (`Query._now`, from `LayerManager.snapshot`): an animated land is a creature,
+  counters count for "power 4 or greater", lost keywords are lost, a face-down permanent is a blank 2/2.
+- "You may <effect>" always asks: `OracleIr._wrap_may` puts a `MAY` in front of everything except the kinds in `ASKS_ITSELF`. A new
+  effect that asks its own yes/no question belongs in that list.
+- `BECOME_CREATURE` (`OracleIr._becomes_creature`): colors, creature types, "all creature types", keywords, X, a quoted ability;
+  `only_creature` when no "It's still a land." follows. A sentence with a word it doesn't know stays unread.
+- A copied spell keeps its targets (`same_targets`) unless "You may choose new targets for the copy" follows: then a person is asked
+  as it resolves (`_pick_copy_targets`).
+- Text is cut into sentences by `OracleIr.split_sentences`, which leaves quoted abilities whole. A quoted **static** ability stays
+  unread: granted statics aren't applied yet.
+- Costs "Exile two creature cards from your graveyard:" (`EXILE_FROM_GRAVEYARD`, `another|n|what`). "Activate only as a sorcery and
+  only once each turn", "When ~ enters and whenever ..." (two triggers), "choose up to one —", "Then if ...". Conditions
+  `creatures_died_min`, `player_hand`, `opp_more_hand`, `more_life_than_opp`, `opp_noncombat_damaged`; `if_target_matches` for "If that
+  creature has power 4 or greater".
+- `CardDatabase.line_status` and `unread_lines` cover **every face** (`CardDefinition.all_faces`), so a card counts as read only when
+  its back, other half, adventure or prepare spell is read too.
+- Batch 70, amounts worked out live. A query may carry `limits`: `{mv_max|mv_min|mv|power_max|power_min|power|toughness_*: <amount>}`,
+  where the amount is any `{"expr": ...}` ("mana value X or less", "power less than ~'s power"). `Query._with_limits` asks
+  `RulesEngine.amount_now(source, amount)` each time something is matched, so targets are checked again with the same numbers as the
+  spell resolves. The entry being announced or resolved is `RulesEngine.amount_entry`.
+- The reader does this with stand-in numbers: `OracleIr._mark_limits` puts a number from `LIMIT_BASE` where the text says X, the
+  sentence is read as usual, and `_settle_limits` swaps the numbers for what they stand for. A stand-in that ends up anywhere it
+  can't be swapped leaves the sentence unread. An effect's own number becomes `{"expr": ..., "now": true}` and is worked out as the
+  effect begins (`AbilityExecutor._numbers_now`), so every effect kind takes a counted `n`, `count`, `power`, `toughness` or `times`.
+- Casting a spell with {X}: the card's menu lists "Cast with X = n" for what can be paid (`KeywordRules.x_choices`). Plain "Cast"
+  and the bot take the largest.
+- Cost statics `cost_change` (on a permanent) and `cost_change_self` (on the spell): `{less|more, amount, who, filter, zones, not_hand,
+  condition, not_casters_turn, nth_words, targets, per_target}`, read by `OracleIr._cost_change` and applied in
+  `RulesEngine.cost_reduction`.
+- More conditions: `attacked_me`, `day_night`, `opp_poison_min`, `draws_min`, `opp_graveyard_min`, `opp_spells_min`, `crime`,
+  `graveyard_left`, `sacrificed`. "If you control a creature with power 4 or greater" looks at current power.
+- "If ~ would be put into a graveyard from anywhere, exile it instead." (`ZoneManager.move`), and "All creatures able to block ~ do so"
+  from an Aura, an Equipment or for a turn (`RulesEngine.lures_blockers`, mark `lure turn`).
+- "Create an X/X token": the token's printed power and toughness are X (CR 111.3), not a 0/0 with counters.
+- Every sacrifice goes through `ZoneManager.sacrifice(id)` (CR 701.21), never `move(..., GRAVEYARD)`: that is what "whenever you
+  sacrifice" and `sacrificed` conditions see. An ability that sacrifices its own source remembers its counters, power and toughness
+  in `entry.ctx` (`counters`, `self_power`, `self_toughness`, CR 608.2h).
+- Paying: `KeywordRules.affordable_options` and `RulesEngine._auto_finish_payment` keep sources that only make a color the cost needs for
+  last, and `TapMana` (`engine/mana/tap_mana.gd`) works out what a tapped land adds with "whenever you tap a land for mana" effects.
+  A trigger that only watches one kind of land has `trigger.filter` on `TAPPED_FOR_MANA`.
+- Lasting triggers: `WATCH` ("until end of turn, whenever ...", "whenever ... this turn") keeps a triggered ability for a while.
+- Damage: `static.damage_mod` (doubling, "plus 2", "prevent 1 of it") lives in `engine/replacement/damage_mods.gd`. `SOURCE_DAMAGE` is the
+  trigger for "a source you control deals damage to ...", with `to` for who or what was hit.
+- `AS_PLAYERS` (`engine/abilities/seat_effects.gd`): "each opponent may sacrifice a creature. If they don't, ..." runs `do`, `then` and
+  `else` once for each player with that player as "you" (`as_seat`). `who` can be `EXILED_OWNER` ("the exiled card's owner").
+- `SEARCH` (`engine/abilities/search_effects.gd`): searches with several picks, other zones ("graveyard, hand, and library") and other
+  players' libraries. `NAME_CARD` / `any_name` (`engine/abilities/name_effects.gd`): "choose a card name"; a person types the name.
+- `JUST_MOVED`, `LIFE_LOST`, `COUNTERS_REMOVED`, `DAMAGE_DEALT`: "that many" / "that much" after an effect in the same ability.
+  `AbilityExecutor.ONE_NUMBER` lists the kinds whose counted number is worked out once, as the effect begins.
+- Playing exiled cards (`engine/abilities/play_effects.gd`, the header lists every kind and word):
+  - `EXILE_TOP {link}`, `EXILE_UNTIL`, `EXILE_FROM` (hand or graveyard) and `GRAVE_CARD_MOVE {to: EXILE}` exile cards. What follows
+    names them with `cards`: `IT` (just exiled), `ALL` (exiled by this ability), `WITH` (all "exiled with ~"), `TARGET_n`,
+    `YARD:<who>`, `HANDS:<who>`, `MILLED`, `LOOKED` (after `LOOK_AT`).
+  - `PERMIT` lets a player play them later (`until`: `TURN`, `NEXT_TURN`, `NEXT_END`, `EXILED`, `ANOTHER`; `n`, `filter`, `free`, `any`),
+    `CAST_EXILED` offers them now, `COPY_CARD` makes copies to cast (CR 707.12), `EXILED_REST` puts the others somewhere.
+  - The static `play_exiled_with` is "you may play cards exiled with ~". `RulesEngine.legal_actions` offers all of these from either
+    player's exile pile and graveyard, and the table marks the pile with a gold star and a number.
+  - A face-down exiled card is shown only to its `looker` (CR 406.3).
+- What was exiled: gates `if_exiled` / `if_not_exiled: {filter}` ("If it was a creature card, ... Otherwise, ...") and the amount
+  `{"expr": "EXILED", "stat": count|mv|power|toughness, "cards", "query", "max"}`.
+- What something was before it left (CR 608.2h): `note_target` on the effect that removes it plus `if_target_matches {was}` after it ("If it
+  was a Soldier, ..."), and `if_trigger_was: {query}` for the creature a dies trigger is about.
+- Query key `put_there`: `BATTLEFIELD`, `LIBRARY`, `NOT_BATTLEFIELD` or `ANY` for "cards in your graveyard that were put there from the
+  battlefield this turn". `exiled_with_self` is "target card exiled with ~".
+- "You may X. If you do, Y": when X can turn out to do nothing (`OracleIr.CAN_FAIL`), Y waits for `did_link` (it really happened), not for the
+  yes. `PAY_OPTIONAL.opt_cost` takes `or` for "sacrifice an artifact or discard a card".
 
 ## 6c. Effects in `engine/abilities/card_effects.gd`
 

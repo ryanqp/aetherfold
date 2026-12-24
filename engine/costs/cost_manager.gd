@@ -7,7 +7,23 @@ var _state_ref: WeakRef = null
 ## isn't a legal candidate, or the wrong number of them, is ignored and the automatic choice is used instead.
 var picks: Dictionary = {}
 
-const CHOOSING_COSTS := [&"SACRIFICE", &"RETURN_OWN", &"TAP_PERMANENTS", &"UNTAP_PERMANENTS", &"DISCARD"]
+const CHOOSING_COSTS := [&"SACRIFICE", &"RETURN_OWN", &"TAP_PERMANENTS", &"UNTAP_PERMANENTS", &"DISCARD", &"EXILE_FROM_GRAVEYARD"]
+const AbilityCosts = preload("res://engine/costs/ability_costs.gd")
+## The number named for a cost that counts ("Sacrifice X lands"), set by the engine just before pay(); -1 for the least that works.
+var named: int = -1
+## Who pays when it isn't the permanent's controller ("Any player may activate this ability"); -1 otherwise.
+var payer: int = -1
+## What pay() used last (AbilityCosts.pay): {n, power, toughness, mv, types, exiled, cards}.
+var paid: Dictionary = {}
+
+
+func _pid(obj: GameObject) -> int:
+	return payer if payer >= 0 else (obj.controller_id if obj.controller_id >= 0 else obj.owner_id)
+
+
+func _engine() -> RulesEngine:
+	var st := _state()
+	return st.engine.get_ref() as RulesEngine if st != null and st.engine != null else null
 
 
 func bind(state: GameState) -> void:
@@ -36,13 +52,15 @@ func can_pay(obj: GameObject, ability: Ability) -> bool:
 		var cost := c as AbilityCost
 		if cost.kind == &"TAP" and obj.tapped:
 			return false
-		if cost.kind == &"UNTAP" and not obj.tapped:
+		if cost.kind == &"UNTAP" and not (obj.tapped and _may(&"untap_fn", obj)):
 			return false
-		if cost.kind in [&"SACRIFICE", &"RETURN_OWN"] and sacrifice_candidates(obj, str(cost.mana)).size() < _spec_count(str(cost.mana)):
+		if cost.kind in [&"SACRIFICE", &"RETURN_OWN"] and sacrifice_candidates(obj, str(cost.mana), cost.kind == &"SACRIFICE").size() < _spec_count(str(cost.mana)):
 			return false
 		if cost.kind == &"TAP_PERMANENTS" and _untapped_candidates(obj, str(cost.mana)).size() < _spec_count(str(cost.mana)):
 			return false
 		if cost.kind == &"UNTAP_PERMANENTS" and _tapped_candidates(obj, str(cost.mana)).size() < _spec_count(str(cost.mana)):
+			return false
+		if cost.kind == &"EXILE_FROM_GRAVEYARD" and _graveyard_candidates(obj, str(cost.mana)).size() < _spec_count(str(cost.mana)):
 			return false
 		if cost.kind == &"DISCARD" and _discard_pick(obj, str(cost.mana)) == null:
 			return false
@@ -59,17 +77,30 @@ func can_pay(obj: GameObject, ability: Ability) -> bool:
 		## CR 119.4: a player can pay life only if their life total is at least that much.
 		if cost.kind == &"PAY_LIFE":
 			var st := _state()
-			if st == null or obj.controller_id < 0 or obj.controller_id >= st.players.size() or st.players[obj.controller_id].life < _life_amount(obj, str(cost.mana)):
+			if st == null or obj.controller_id < 0 or obj.controller_id >= st.players.size() or st.players[_pid(obj)].life < _life_amount(obj, str(cost.mana)):
 				return false
-	return true
+	if AbilityCosts.parts_of(ability).is_empty():
+		return true
+	var eng := _engine()
+	if eng == null:
+		return false
+	var x := named
+	if x < 0 and AbilityCosts.counts(ability):
+		var open := AbilityCosts.numbers(eng, obj, ability)
+		if open.is_empty():
+			return false
+		x = int(open[open.size() - 1])
+	return bool(AbilityCosts.plan(eng, obj, ability, x).ok)
 
 
 ## The costs of `ability` where the player has a real choice to make (more candidates than the cost needs):
 ## [{index, kind, need, candidates: [object ids], verb}], in the order the costs are paid. Empty when nothing is to choose.
-func choices(obj: GameObject, ability: Ability) -> Array:
+func choices(obj: GameObject, ability: Ability, x: int = 0) -> Array:
 	var out: Array = []
 	if obj == null or ability == null:
 		return out
+	if not AbilityCosts.parts_of(ability).is_empty() and _engine() != null:
+		out = AbilityCosts.choices(_engine(), obj, ability, x)
 	for i in ability.costs.size():
 		var cost := ability.costs[i] as AbilityCost
 		if cost == null or not (cost.kind in CHOOSING_COSTS):
@@ -82,7 +113,7 @@ func choices(obj: GameObject, ability: Ability) -> Array:
 		for c in cands:
 			ids.append((c as GameObject).object_id)
 		var verb: String = str({&"SACRIFICE": "sacrifice", &"RETURN_OWN": "return to your hand", &"TAP_PERMANENTS": "tap",
-			&"UNTAP_PERMANENTS": "untap", &"DISCARD": "discard"}.get(cost.kind, "use"))
+			&"UNTAP_PERMANENTS": "untap", &"DISCARD": "discard", &"EXILE_FROM_GRAVEYARD": "exile"}.get(cost.kind, "use"))
 		out.append({"index": i, "kind": str(cost.kind), "need": need, "candidates": ids, "verb": verb})
 	return out
 
@@ -90,11 +121,13 @@ func choices(obj: GameObject, ability: Ability) -> Array:
 func _candidates_for(obj: GameObject, cost: AbilityCost) -> Array:
 	match cost.kind:
 		&"SACRIFICE", &"RETURN_OWN":
-			return sacrifice_candidates(obj, str(cost.mana))
+			return sacrifice_candidates(obj, str(cost.mana), cost.kind == &"SACRIFICE")
 		&"TAP_PERMANENTS":
 			return _untapped_candidates(obj, str(cost.mana))
 		&"UNTAP_PERMANENTS":
 			return _tapped_candidates(obj, str(cost.mana))
+		&"EXILE_FROM_GRAVEYARD":
+			return _graveyard_candidates(obj, str(cost.mana))
 		&"DISCARD":
 			var out: Array = []
 			var st := _state()
@@ -129,9 +162,27 @@ func _chosen(index: int, candidates: Array, need: int) -> Array:
 	return candidates.slice(0, mini(need, candidates.size()))
 
 
+func _tell_counters(obj: GameObject, name: String, n: int) -> void:
+	var st := _state()
+	var eng: RulesEngine = st.engine.get_ref() as RulesEngine if st != null and st.engine != null else null
+	if eng != null:
+		RulesEngine.Events.counters_put(eng, obj, name, n, _pid(obj))
+
+
 func pay(obj: GameObject, ability: Ability) -> bool:
+	paid = {}
 	if not can_pay(obj, ability):
 		return false
+	var parts := {}
+	if not AbilityCosts.parts_of(ability).is_empty():
+		var x := named
+		if x < 0 and AbilityCosts.counts(ability):
+			x = int(AbilityCosts.numbers(_engine(), obj, ability)[0])
+		parts = AbilityCosts.plan(_engine(), obj, ability, x, picks)
+		if not bool(parts.ok):
+			return false
+		named = x
+	var info := {"n": 0, "power": 0, "toughness": 0, "mv": 0, "types": [], "exiled": [], "cards": []}
 	for ci in ability.costs.size():
 		var cost := ability.costs[ci] as AbilityCost
 		if cost.kind == &"TAP":
@@ -140,21 +191,26 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 			obj.tapped = false
 		elif cost.kind == &"LOYALTY":
 			obj.counters["loyalty"] = int(obj.counters.get("loyalty", 0)) + int(cost.mana)
+			_tell_counters(obj, "loyalty", int(cost.mana))
 		elif cost.kind == &"PAY_LIFE":
 			var st := _state()
 			if st != null:
 				var pay_n := _life_amount(obj, str(cost.mana))
-				st.players[obj.controller_id].life -= pay_n
-				st.log.append(EngineEnums.EventType.LIFE_CHANGE, obj.controller_id, {to_player = obj.controller_id, amount = pay_n})
+				st.players[_pid(obj)].life -= pay_n
+				st.log.append(EngineEnums.EventType.LIFE_CHANGE, _pid(obj), {to_player = _pid(obj), amount = pay_n})
+				var eng: RulesEngine = st.engine.get_ref() as RulesEngine if st.engine != null else null
+				if eng != null and pay_n > 0:
+					RulesEngine.Events.tell(eng, "EV_PAID_LIFE", {"player": _pid(obj), "n": pay_n})
 		elif cost.kind == &"ADD_COUNTER":
 			obj.counters[cost.mana] = int(obj.counters.get(cost.mana, 0)) + 1
+			_tell_counters(obj, str(cost.mana), 1)
 		elif cost.kind == &"REMOVE_COUNTER":
 			var rspec := _counter_spec(str(cost.mana))
 			obj.counters[rspec[0]] = maxi(0, int(obj.counters.get(rspec[0], 0)) - int(rspec[1]))
 		elif cost.kind == &"PAY_ENERGY":
 			var est2 := _state()
 			if est2 != null:
-				est2.players[obj.controller_id].energy -= int(cost.mana)
+				est2.players[obj.controller_id].spend_energy(int(cost.mana))
 		elif cost.kind == &"DISCARD":
 			var dc := _discard_pick(obj, str(cost.mana))
 			if picks.has(str(ci)):
@@ -162,11 +218,19 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 				if not dpick.is_empty():
 					dc = dpick[0]
 			var st3 := _state()
-			if dc != null and st3 != null:
+			## (the ordinary discard: madness and "whenever you discard a card" see it, CR 702.35a)
+			var deng: RulesEngine = st3.engine.get_ref() as RulesEngine if st3 != null and st3.engine != null else null
+			if dc != null and deng != null:
+				info.n = 1
+				AbilityCosts._note(deng, info, dc.object_id)
+				var thrown := deng.discard_card(dc.owner_id, dc.object_id)
+				if thrown != null:
+					(info.cards as Array).append(thrown.object_id)
+			elif dc != null and st3 != null:
 				dc.discarded_turn = st3.turn_number
 				st3.zones.move(dc.object_id, EngineEnums.ZoneId.GRAVEYARD, dc.owner_id)
 		elif cost.kind in [&"SACRIFICE", &"RETURN_OWN"]:
-			var pick := _chosen(ci, sacrifice_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana)))
+			var pick := _chosen(ci, sacrifice_candidates(obj, str(cost.mana), cost.kind == &"SACRIFICE"), _spec_count(str(cost.mana)))
 			var st2 := _state()
 			for k in pick.size():
 				if st2 == null:
@@ -174,18 +238,30 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 				var victim: GameObject = pick[k]
 				## "X is the sacrificed creature's power" (Ghoulcaller Gisa): remembered for the ability that is being paid for.
 				if victim.definition is CardDefinition:
-					obj.marks["sac_power"] = int(obj.marks.get("sac_power", 0)) + (victim.definition as CardDefinition).power.to_int() + victim.counters.get("+1/+1", 0)
-					obj.marks["sac_toughness"] = int(obj.marks.get("sac_toughness", 0)) + (victim.definition as CardDefinition).toughness.to_int() + victim.counters.get("+1/+1", 0)
+					var seng: RulesEngine = st2.engine.get_ref() as RulesEngine if st2.engine != null else null
+					obj.marks["sac_power"] = int(obj.marks.get("sac_power", 0)) + (seng.power_of(victim) if seng != null else 0)
+					obj.marks["sac_toughness"] = int(obj.marks.get("sac_toughness", 0)) + (seng.toughness_of(victim) if seng != null else 0)
 					obj.marks["sac_mv"] = int(obj.marks.get("sac_mv", 0)) + (victim.definition as CardDefinition).cmc
 				if cost.kind == &"SACRIFICE":
+					obj.marks["sac_id"] = victim.object_id
 					victim.marks["sacrificed"] = true  ## read by "Whenever you sacrifice a ..." (see TriggerManager)
 				st2.zones.move(victim.object_id, EngineEnums.ZoneId.HAND if cost.kind == &"RETURN_OWN" else EngineEnums.ZoneId.GRAVEYARD, victim.owner_id)
+		elif cost.kind == &"EXILE_FROM_GRAVEYARD":
+			var st4 := _state()
+			for xc in _chosen(ci, _graveyard_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
+				if st4 != null:
+					var gone: GameObject = st4.zones.move((xc as GameObject).object_id, EngineEnums.ZoneId.EXILE, (xc as GameObject).owner_id)
+					if gone != null:
+						(obj.marks.get_or_add("paid_exiles", []) as Array).append(gone.object_id)
 		elif cost.kind == &"UNTAP_PERMANENTS":
 			for u in _chosen(ci, _tapped_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
 				(u as GameObject).tapped = false
 		elif cost.kind == &"TAP_PERMANENTS":
 			for t in _chosen(ci, _untapped_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
 				(t as GameObject).tapped = true
+	if not parts.is_empty():
+		info = AbilityCosts.pay(_engine(), obj, ability, named, parts.uses)
+	paid = info if not parts.is_empty() or int(info.n) > 0 else {}
 	return true
 
 
@@ -202,8 +278,9 @@ func waterbend_amount(ability: Ability) -> int:
 
 ## "Sacrifice a creature" / "Sacrifice another artifact or creature" / "Sacrifice a Frog" as an ability cost. `spec` is
 ## "<a|another>|<type words joined with ' or '>". Candidates are the controller's matching permanents, cheapest first
-## (tokens, then low mana value, then low power), which is what is sacrificed.
-func sacrifice_candidates(obj: GameObject, spec: String) -> Array:
+## (tokens, then low mana value, then low power), which is what is sacrificed. `sacrificing` false: for a cost that only returns, taps or
+## untaps them.
+func sacrifice_candidates(obj: GameObject, spec: String, sacrificing: bool = true) -> Array:
 	var st := _state()
 	var out: Array = []
 	if st == null or obj == null or st.zones == null:
@@ -221,6 +298,8 @@ func sacrifice_candidates(obj: GameObject, spec: String) -> Array:
 		if o == null or o.controller_id != obj.controller_id or not (o.definition is CardDefinition):
 			continue
 		if other and o.object_id == obj.object_id:
+			continue
+		if sacrificing and not _may(&"sacrifice_fn", o):
 			continue
 		var tl := (o.definition as CardDefinition).type_line
 		var hit := false
@@ -308,13 +387,44 @@ func _untapped_candidates(obj: GameObject, spec: String) -> Array:
 	return out
 
 
+## "Exile two creature cards from your graveyard": matching cards there, cheapest first ("another" / "other": not the card itself).
+func _graveyard_candidates(obj: GameObject, spec: String) -> Array:
+	var out: Array = []
+	var st := _state()
+	if st == null or st.zones == null or obj == null:
+		return out
+	var parts := spec.split("|")
+	var what := parts[2] if parts.size() == 3 else ""
+	var q := OracleIr.new()._general_query("target " + what) if what != "" else {}
+	var gy: Zone = st.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, obj.controller_id)
+	if gy == null or (what != "" and q.is_empty()):
+		return out
+	for oid in gy.object_ids:
+		var c: GameObject = st.objects.get(oid)
+		if c == null or not (c.definition is CardDefinition) or (parts[0] == "another" and c.object_id == obj.object_id):
+			continue
+		if q.is_empty() or Query._matches(c, obj, q):
+			out.append(c)
+	out.sort_custom(func(a: GameObject, b: GameObject) -> bool: return (a.definition as CardDefinition).cmc < (b.definition as CardDefinition).cmc)
+	return out
+
+
 ## "Untap a tapped creature you control": matching tapped permanents.
 func _tapped_candidates(obj: GameObject, spec: String) -> Array:
 	var out: Array = []
-	for c in sacrifice_candidates(obj, spec):
-		if (c as GameObject).tapped:
+	for c in sacrifice_candidates(obj, spec, false):
+		if (c as GameObject).tapped and _may(&"untap_fn", c):
 			out.append(c)
 	return out
+
+
+## What the engine says of a permanent (ZoneManager.sacrifice_fn, untap_fn); yes when nobody is asked.
+func _may(asked: StringName, obj: GameObject) -> bool:
+	var st := _state()
+	if st == null or st.zones == null:
+		return true
+	var fn: Callable = st.zones.get(asked)
+	return not fn.is_valid() or bool(fn.call(obj))
 
 
 ## A REMOVE_COUNTER cost's text: "spore" (one counter) or "spore|3" (three): [name, count].

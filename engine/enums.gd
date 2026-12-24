@@ -68,4 +68,8 @@ enum EventType {
 	BLOCK,
 	## A plain message for the History panel: payload.text (why something did nothing, for example).
 	NOTE,
+	## An Aura, Equipment or Fortification was attached to something, or came off it: payload object_id and host (an object or an encoded
+	## player); now_id is the card it has become if it left the battlefield.
+	ATTACHED,
+	UNATTACHED,
 }

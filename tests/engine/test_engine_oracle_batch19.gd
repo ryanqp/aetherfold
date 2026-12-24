@@ -62,7 +62,7 @@ func test_ghitu_fire_at_instant_speed_costs_two_more() -> void:
 
 func test_pay_x_life_lines_are_read() -> void:
 	## (the cost line is a keyword line: read by KeywordLines, so it isn't listed among the card's lines)
-	assert_true(bool(db.definition_for("Toxic Deluge").kw().get("additional_life_x", false)), "Toxic Deluge cost")
+	assert_true(db.definition_for("Toxic Deluge").kw().has("add_cost"), "Toxic Deluge cost")
 	assert_true(_line_read("Toxic Deluge", "-X/-X"), "Toxic Deluge effect")
 	assert_true(_line_read("Bond of Agony", "loses X life"), "Bond of Agony")
 
@@ -76,7 +76,7 @@ func test_toxic_deluge_pays_x_life() -> void:
 	var labels: Array = []
 	for o in engine.kw.cast_options(0, td):
 		labels.append(str((o as Dictionary).label))
-	assert_true(labels.has("Cast with X = 2 (pay 2 life)"), "an option for each X: %s" % str(labels.slice(0, 4)))
+	assert_true(labels.has("Cast with X = 2"), "an option for each X: %s" % str(labels.slice(0, 4)))
 	var life := Play.life(engine, 0)
 	assert_true(Play.cast(engine, 0, td, [], {"x": 2}).ok, "cast with X = 2")
 	Play.resolve(engine)

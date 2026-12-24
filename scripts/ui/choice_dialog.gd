@@ -25,6 +25,12 @@ var docked := false
 
 var _options: Array = []
 var _cancel_text := ""
+## Set before show_choices() to put a text box above the list ("Choose a card name"): called with what was typed, it returns the options that
+## fit. With nothing typed the list shows the ready-made options.
+var finder: Callable = Callable()
+const FIND_AT_LEAST := 2
+## A list longer than this can be searched by typing.
+const LONG_LIST := 20
 
 
 ## Keyboard: the number keys pick the n-th option that can be picked (0-based here; the table maps 1-9). False when there is none.
@@ -105,14 +111,70 @@ func show_choices(title: String, sub: String, options: Array, cancel_text: Strin
 		for f in faces:
 			row.add_child(f as Control)
 		col.add_child(row)
+	var typed: LineEdit = null
+	## (a long list - every creature type - gets the box too, and narrows as you type)
+	if finder.is_valid() or options.size() > LONG_LIST:
+		typed = LineEdit.new()
+		typed.placeholder_text = "Type a card's name…" if finder.is_valid() else "Type to find it in the list…"
+		typed.clear_button_enabled = true
+		typed.custom_minimum_size = Vector2(0, 40)
+		col.add_child(typed)
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(0, mini(60 + options.size() * 58, 420))
+	scroll.custom_minimum_size = Vector2(0, 420 if finder.is_valid() else mini(60 + options.size() * 58, 420))
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	col.add_child(scroll)
 	var list := VBoxContainer.new()
 	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	list.add_theme_constant_override("separation", 6)
 	scroll.add_child(list)
+	_fill(list, options)
+	if typed != null:
+		typed.text_changed.connect(func(text: String) -> void: _fill(list, _found(text, options)))
+		## Enter takes the first card in the list.
+		typed.text_submitted.connect(func(text: String) -> void:
+			var hits := _found(text, options)
+			if not hits.is_empty() and text.strip_edges() != "":
+				picked.emit((hits[0] as Dictionary).get("value")))
+		typed.call_deferred("grab_focus")
+	if cancel_text != "":
+		var c := Button.new()
+		c.text = cancel_text
+		c.custom_minimum_size = Vector2(0, 38)
+		c.pressed.connect(func() -> void: cancelled.emit())
+		col.add_child(c)
+
+
+func _found(text: String, options: Array) -> Array:
+	var want := text.strip_edges().to_lower()
+	if not finder.is_valid():
+		return narrowed(want, options)
+	return options if want.length() < FIND_AT_LEAST else finder.call(text)
+
+
+## The options whose name has `want` in it, those that start with it first.
+static func narrowed(want: String, options: Array) -> Array:
+	if want == "":
+		return options
+	var first: Array = []
+	var then: Array = []
+	for o in options:
+		var label := str((o as Dictionary).get("label", "")).to_lower()
+		if label.begins_with(want):
+			first.append(o)
+		elif label.contains(want):
+			then.append(o)
+	return first + then
+
+
+func _fill(list: VBoxContainer, options: Array) -> void:
+	for old in list.get_children():
+		old.queue_free()
+	_options = options
+	if options.is_empty():
+		var none := Label.new()
+		none.text = "No card has that name." if finder.is_valid() else "Nothing in the list matches."
+		none.add_theme_color_override("font_color", MUTED)
+		list.add_child(none)
 	var shown := 0
 	for o in options:
 		var ob := _option_button(o)
@@ -121,12 +183,6 @@ func show_choices(title: String, sub: String, options: Array, cancel_text: Strin
 			shown += 1
 			ob.text = "%d  %s" % [shown, ob.text]
 		list.add_child(ob)
-	if cancel_text != "":
-		var c := Button.new()
-		c.text = cancel_text
-		c.custom_minimum_size = Vector2(0, 38)
-		c.pressed.connect(func() -> void: cancelled.emit())
-		col.add_child(c)
 
 
 func _option_button(o: Dictionary) -> Button:

@@ -1,9 +1,13 @@
 class_name TargetingManager
 extends RefCounted
 
+const TargetGroups := preload("res://engine/targeting/target_groups.gd")
+const StackEffects := preload("res://engine/abilities/stack_effects.gd")
 const PLAYER_ID_BASE := 1000000
 ## A spell on the stack chosen by a "spell or creature" target is STACK_ID_BASE + its stack id.
 const STACK_ID_BASE := 2000000
+## An "up to N" slot left empty (CR 115.6): it keeps its place in the list of targets, so the slots after it stay in line.
+const NO_TARGET := -1
 
 
 static func encode_player(player_id: int) -> int:
@@ -16,13 +20,76 @@ func auto_pick(engine: RulesEngine, slot: Dictionary, source_id: int, me: int, h
 	var best := -1
 	var best_score := -1000000
 	for tid in legal_ids(engine, slot, source_id):
-		if exclude.has(int(tid)):
+		if exclude.has(int(tid)) or not fits_with(engine, slot, exclude, int(tid)):
 			continue
 		var sc := auto_score(engine, int(tid), me, hostile)
 		if sc > best_score:
 			best_score = sc
 			best = int(tid)
+	## An optional target is only taken when it helps: "destroy up to one target creature" isn't pointed at your own.
+	if bool(slot.get("optional", false)) and best_score < 0:
+		return NO_TARGET
 	return best
+
+
+## A slot tied to the targets chosen before it: "up to two target cards from a single graveyard" all come from the same one.
+## `relation`: "two target creatures controlled by different players" (OTHER_CONTROLLER), "that share a card type" (SHARED_TYPE), "with equal
+## or lesser mana value" (MV_MAX) or "with power less than or equal to that creature's power" (POWER_MAX), against the targets before it.
+static func fits_with(engine: RulesEngine, slot: Dictionary, taken: Array, tid: int) -> bool:
+	var card: GameObject = engine.state.objects.get(tid)
+	var rel := str(slot.get("relation", ""))
+	if (rel != "" or slot.has("total")) and card != null:
+		var others: Array = []
+		if rel == "YARD_OF_TARGET":
+			for t8 in taken:
+				if decode_player(int(t8)) >= 0:
+					return card.owner_id == decode_player(int(t8))
+			return false
+		if rel == "OF_TARGET":
+			if taken.is_empty():
+				return false
+			var held := int(taken[taken.size() - 1])
+			var pw: GameObject = engine.state.objects.get(held) if held > 0 and decode_player(held) < 0 else null
+			return card.controller_id == (decode_player(held) if decode_player(held) >= 0 else (pw.controller_id if pw != null else -1))
+		for t9 in taken:
+			var o9: GameObject = engine.state.objects.get(int(t9)) if int(t9) > 0 else null
+			if o9 != null:
+				others.append(o9)
+		if not TargetGroups.fits(engine, slot, others, card):
+			return false
+	if rel != "" and card != null:
+		for t0 in taken:
+			var first: GameObject = engine.state.objects.get(int(t0)) if int(t0) > 0 else null
+			if first == null or first.zone != EngineEnums.ZoneId.BATTLEFIELD:
+				continue
+			match rel:
+				"OTHER_CONTROLLER":
+					if first.controller_id == card.controller_id:
+						return false
+				"SHARED_TYPE":
+					var both := false
+					for ty in ["artifact", "creature", "enchantment", "land", "planeswalker", "battle"]:
+						if Query._matches(first, null, {"type": ty}) and Query._matches(card, null, {"type": ty}):
+							both = true
+					if not both:
+						return false
+				"MV_MAX":
+					if _mana_value(card) > _mana_value(first):
+						return false
+				"POWER_MAX":
+					if engine.power_of(card) > engine.power_of(first):
+						return false
+	if not bool(slot.get("same_graveyard", false)):
+		return true
+	for t in taken:
+		var other: GameObject = engine.state.objects.get(int(t))
+		if card != null and other != null and other.zone == EngineEnums.ZoneId.GRAVEYARD and other.owner_id != card.owner_id:
+			return false
+	return true
+
+
+static func _mana_value(o: GameObject) -> int:
+	return (o.definition as CardDefinition).cmc if o.definition is CardDefinition and not o.face_down else 0
 
 
 static func auto_score(engine: RulesEngine, tid: int, me: int, hostile: bool) -> int:
@@ -95,9 +162,18 @@ static func decode_player(target_id: int) -> int:
 func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> Array:
 	var kind := str(query.get("kind", ""))
 	var out: Array = []
+	if query.has("chosen"):
+		return out
 	var src := source_id
 	if src <= 0 and engine != null:
 		src = engine._cast_source
+	## Counted limits ("mana value X or less") are worked out once for the whole search, not again for every object.
+	var lq: Variant = query.get("query")
+	if lq is Dictionary and (lq as Dictionary).has("limits") and engine != null:
+		var lsrc: GameObject = engine.state.objects.get(src) if src > 0 else null
+		if lsrc != null:
+			query = query.duplicate()
+			query["query"] = Query._with_limits(lsrc, lsrc, lq)
 	if kind == "PLAYER" or kind == "ANY_TARGET":
 		## "target opponent": the source's controller is not a legal choice.
 		var opponents_only := false
@@ -122,7 +198,8 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 		if engine.state.stack is MagicStack:
 			for e0 in (engine.state.stack as MagicStack).entries:
 				var se := e0 as StackEntry
-				if se != null and se.kind == StackEntry.Kind.SPELL and se.object_id != 0:
+				if se != null and se.kind == StackEntry.Kind.SPELL and se.object_id != 0 \
+						and StackEffects.fits(engine, se, engine.state.objects.get(src) if src > 0 else null, query.get("spells", {})):
 					out.append(STACK_ID_BASE + se.stack_id)
 		var bf0: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 		var src_o: GameObject = engine.state.objects.get(src) if src > 0 else null
@@ -130,7 +207,7 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 		if bf0 != null:
 			for oid0 in bf0.object_ids:
 				var o0: GameObject = engine.state.objects.get(oid0)
-				if o0 != null and engine.is_creature_now(o0) and (not (q0 is Dictionary) or Query._matches(o0, src_o, q0)) and not _cant_be_targeted(engine, o0, src):
+				if o0 != null and (engine.is_creature_now(o0) or not (q0 is Dictionary) or str((q0 as Dictionary).get("type", "")) != "creature") and (not (q0 is Dictionary) or Query._matches(o0, src_o, q0)) and not _cant_be_targeted(engine, o0, src):
 					out.append(o0.object_id)
 		return out
 	## "Counter target activated or triggered ability" (Stifle, CR 701.6b): an ability on the stack. query: activated / triggered
@@ -150,8 +227,14 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 				var ae := ea as StackEntry
 				if ae == null or ae.source_id == 0:
 					continue
-				if (ae.kind == StackEntry.Kind.ACTIVATED and want_act) or (ae.kind == StackEntry.Kind.TRIGGERED and want_trig):
+				## ("target spell or ability", "target activated ability, triggered ability, or legendary spell": `spells` says which)
+				var also: bool = ae.kind == StackEntry.Kind.SPELL and aq is Dictionary and (aq as Dictionary).has("spells")
+				if also or (ae.kind == StackEntry.Kind.ACTIVATED and want_act) or (ae.kind == StackEntry.Kind.TRIGGERED and want_trig):
 					if opp_only and src_ab != null and ae.controller_id == src_ab.controller_id:
+						continue
+					if aq is Dictionary and not StackEffects.fits(engine, ae, src_ab, aq):
+						continue
+					if also and not StackEffects.fits(engine, ae, src_ab, aq["spells"]):
 						continue
 					out.append(ae.stack_id)
 		return out
@@ -160,22 +243,14 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 		var qv: Variant = query.get("query", {})
 		if qv is Dictionary:
 			spec = (qv as Dictionary).duplicate()
-		## "target instant or sorcery spell you control" / "... an opponent controls": whose spell, by the stack entry's controller.
-		var whose := str(spec.get("stack_controller", ""))
-		spec.erase("stack_controller")
 		var src_sp: GameObject = engine.state.objects.get(src) if src > 0 else null
 		if engine.state.stack is MagicStack:
 			for e in (engine.state.stack as MagicStack).entries:
 				var entry := e as StackEntry
 				if entry == null or entry.kind != StackEntry.Kind.SPELL:
 					continue
-				if whose != "" and src_sp != null and ((whose == "YOU") != (entry.controller_id == src_sp.controller_id)):
-					continue
-				if not spec.is_empty():
-					var spell: GameObject = engine.state.objects.get(entry.object_id)
-					if spell == null or not Query._matches(spell, null, spec):
-						continue
-				out.append(entry.stack_id)
+				if spec.is_empty() or StackEffects.fits(engine, entry, src_sp, spec):
+					out.append(entry.stack_id)
 	elif kind == "PERMANENT":
 		var src_obj: GameObject = engine.state.objects.get(src) if src > 0 else null
 		var q: Dictionary = query.get("query", {})
@@ -210,11 +285,16 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 				var creature: GameObject = engine.state.objects.get(oid2)
 				if creature == null or not (creature.definition is CardDefinition):
 					continue
-				if not engine.is_creature_now(creature) and not engine.is_planeswalker_now(creature):
-					continue
 				## "target opponent or planeswalker": players and planeswalkers, not creatures.
 				var any_q: Variant = query.get("query", {})
+				## ("target permanent or player": any permanent)
+				if not engine.is_creature_now(creature) and not engine.is_planeswalker_now(creature) \
+						and not (any_q is Dictionary and bool((any_q as Dictionary).get("permanents", false))):
+					continue
 				if any_q is Dictionary and bool((any_q as Dictionary).get("pw_only", false)) and not engine.is_planeswalker_now(creature):
+					continue
+				## "any other target": anything but the source
+				if any_q is Dictionary and bool((any_q as Dictionary).get("other", false)) and creature.object_id == src:
 					continue
 				if _cant_be_targeted(engine, creature, src):
 					continue
@@ -269,44 +349,31 @@ func _cant_be_targeted(engine: RulesEngine, obj: GameObject, source_id: int) -> 
 		if low == "hexproof":
 			if src != null and src.controller_id != obj.controller_id:
 				return true
+		elif low.begins_with("hexproof from ") and src != null and src.controller_id != obj.controller_id and engine.has_quality(src, KeywordDb.qualities(low)):
+			return true
 	## Protection from a color (CR 702.16b), from the card's own keyword line or a granted keyword.
 	if src != null and engine.protected_from(obj, src):
+		return true
+	## "~ can't be the target of white spells or abilities from white sources." (CR 115.5)
+	if engine.CombatRules.untargetable(engine, obj, src):
 		return true
 	return false
 
 
-func _protection_matches(keyword: String, source: GameObject) -> bool:
-	if source == null or not (source.definition is CardDefinition):
-		return false
-	var quality := keyword.trim_prefix("protection from ").strip_edges()
-	var letter := ""
-	match quality:
-		"white":
-			letter = "W"
-		"blue":
-			letter = "U"
-		"black":
-			letter = "B"
-		"red":
-			letter = "R"
-		"green":
-			letter = "G"
-		_:
-			return false
-	return source.colors_now().has(letter)
+
 
 
 func _player_hexproof(engine: RulesEngine, pid: int) -> bool:
 	var bf: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return false
-	for oid in bf.object_ids:
+	for oid in bf.sources():
 		var o: GameObject = engine.state.objects.get(oid)
 		if o == null or o.controller_id != pid or not (o.definition is CardDefinition):
 			continue
 		for a in (o.definition as CardDefinition).abilities:
 			var ab := a as Ability
-			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has("player_hexproof"):
+			if ab != null and ab.kind == &"STATIC" and ab.speaks(o, "player_hexproof"):
 				return true
 	return false
 

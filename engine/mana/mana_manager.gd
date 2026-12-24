@@ -15,8 +15,16 @@ func on_step_end() -> void:
 	for p in gs.players:
 		if p.mana is ManaPool:
 			var mp := p.mana as ManaPool
-			## Leyline Tyrant: "You don't lose unspent red mana as steps and phases end."
-			var kept_red := mp.r if _keeps_red(gs, p.player_id) else 0
+			## Leyline Tyrant: "You don't lose unspent red mana as steps and phases end." Horizon Stone: "..., that mana becomes colorless instead."
+			var rules := _kept_mana(gs, p.player_id)
+			var kept := {}
+			for letter in FIELD:
+				if (rules.keep as Array).has("ALL") or (rules.keep as Array).has(letter):
+					kept[FIELD[letter]] = int(mp.get(FIELD[letter]))
+			var lost := 0
+			for letter in FIELD:
+				if not kept.has(FIELD[letter]):
+					lost += int(mp.get(FIELD[letter]))
 			## "Until end of turn, you don't lose this mana as steps and phases end." (Colossal Plow): what's left of that mana, color
 			## by color (the spent part is gone), stays.
 			var keep_turn: Dictionary = gs.turn_mana.get(p.player_id, {})
@@ -25,12 +33,15 @@ func on_step_end() -> void:
 				stays[ck] = mini(int(keep_turn[ck]), int(mp.get(ck)))
 			gs.turn_mana[p.player_id] = stays
 			mp.empty()
-			mp.r = kept_red
+			for field in kept:
+				mp.set(field, int(kept[field]))
 			for ck2 in stays.keys():
-				if str(ck2) == "r":
-					mp.r = maxi(mp.r, int(stays[ck2]))
-				else:
+				if not kept.has(ck2):
 					mp.set(ck2, int(mp.get(ck2)) + int(stays[ck2]))
+					lost -= int(stays[ck2])
+			if str(rules.becomes) != "" and lost > 0:
+				var into: String = FIELD[rules.becomes]
+				mp.set(into, int(mp.get(into)) + lost)
 	## Firebending (CR 702.189a): its {R} stays until end of combat. Unspent, it comes back after each combat step.
 	if gs.step == EngineEnums.Step.END_COMBAT:
 		gs.combat_mana.clear()
@@ -42,19 +53,36 @@ func on_step_end() -> void:
 				pl.r += keep
 
 
-func _keeps_red(gs: GameState, player_id: int) -> bool:
+const FIELD := {"W": "w", "U": "u", "B": "b", "R": "r", "G": "g", "C": "colorless"}
+
+
+## Which of a player's unspent mana stays as a step ends ({keep: letters or "ALL"}), and the color the rest becomes instead of being lost.
+func _kept_mana(gs: GameState, player_id: int) -> Dictionary:
+	var keep: Array = []
+	var becomes := ""
+	## (until end of turn: not past the cleanup step)
+	if gs.step != EngineEnums.Step.CLEANUP:
+		for letter in ["W", "U", "B", "R", "G", "ALL"]:
+			if int((gs.players[player_id] as PlayerState).turn_facts.get("keep_mana_" + letter, 0)) > 0:
+				keep.append(letter)
 	var bf: Zone = gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) if gs.zones != null else null
 	if bf == null:
-		return false
-	for oid in bf.object_ids:
+		return {"keep": keep, "becomes": becomes}
+	for oid in bf.sources():
 		var o: GameObject = gs.objects.get(oid)
-		if o == null or o.controller_id != player_id or not (o.definition is CardDefinition):
+		if o == null or not (o.definition is CardDefinition):
 			continue
 		for a in (o.definition as CardDefinition).abilities:
 			var ab := a as Ability
-			if ab != null and ab.kind == &"STATIC" and str(ab.static_spec.get("keep_mana", "")) == "R":
-				return true
-	return false
+			if ab == null or ab.kind != &"STATIC" or not ab.stands(o) or not (ab.static_spec.has("keep_mana") or ab.static_spec.has("lost_mana_becomes")):
+				continue
+			if o.controller_id != player_id and not bool(ab.static_spec.get("everyone", false)):
+				continue
+			if ab.static_spec.has("keep_mana"):
+				keep.append(str(ab.static_spec["keep_mana"]))
+			else:
+				becomes = str(ab.static_spec["lost_mana_becomes"])
+	return {"keep": keep, "becomes": becomes}
 
 
 func pool(player_id: int) -> ManaPool:

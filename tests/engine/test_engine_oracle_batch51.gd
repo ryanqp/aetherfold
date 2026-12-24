@@ -41,7 +41,7 @@ func _left(engine: RulesEngine, target_obj: GameObject, target_player: int, amou
 	var was := engine.state.step
 	if combat:
 		engine.state.step = EngineEnums.Step.COMBAT_DAMAGE
-	var left := engine.apply_prevention(target_obj, target_player, amount, src.object_id)
+	var left := engine.apply_prevention(target_obj, target_player, amount, src.object_id, combat)
 	engine.state.step = was
 	return left
 

@@ -39,7 +39,7 @@ func _line_unread(card_name: String, fragment: String) -> bool:
 
 func _combat_damage(engine: RulesEngine, target_obj: GameObject, target_player: int, amount: int, src: GameObject) -> int:
 	engine.state.step = EngineEnums.Step.COMBAT_DAMAGE
-	var left := engine.apply_prevention(target_obj, target_player, amount, src.object_id)
+	var left := engine.apply_prevention(target_obj, target_player, amount, src.object_id, true)
 	engine.state.step = EngineEnums.Step.PRECOMBAT_MAIN
 	return left
 

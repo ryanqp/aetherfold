@@ -156,7 +156,7 @@ func test_bruntar_exiles_a_castable_card() -> void:
 	var found := false
 	for oid in engine.state.zones.get_zone(EngineEnums.ZoneId.EXILE, 0).object_ids:
 		var o: GameObject = engine.state.objects[oid]
-		if o.may_play_controller == 0:
+		if o.may_play_controller == 0 or not AbilityExecutor.PlayEffects.allowed(engine, 0, o).is_empty():
 			found = true
 	assert_true(found, "the exiled nonland card may be cast this turn")
 

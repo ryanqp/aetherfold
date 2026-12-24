@@ -1,6 +1,9 @@
 class_name TurnManager
 extends RefCounted
 
+const PlayEffects = preload("res://engine/abilities/play_effects.gd")
+const Lasting = preload("res://engine/layers/lasting.gd")
+const Holding = preload("res://engine/layers/holding.gd")
 const STEPS: Array[int] = [
 	EngineEnums.Step.UNTAP,
 	EngineEnums.Step.UPKEEP,
@@ -65,6 +68,7 @@ func _enter_current_step() -> void:
 	var st := eng.state
 	st.passed_since_action.clear()
 	_sync_phase(st)
+	PlayEffects.expire(st, st.step)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
 		step = st.step,
 		phase = st.phase,
@@ -94,6 +98,13 @@ func _finish_step_and_enter_next() -> void:
 	var eng := _eng()
 	if eng == null:
 		return
+	## Nobody said how they block: no blocks. What triggers on that is played out before the damage.
+	if eng.state.step == EngineEnums.Step.DECLARE_BLOCKERS and eng.settle_blocks(true):
+		eng.tell_events()
+		if eng.state.stack is MagicStack and not (eng.state.stack as MagicStack).is_empty():
+			eng.state.passed_since_action.clear()
+			eng.priority.give(eng.state, eng.state.active_player_id)
+			return
 	var guard := 0
 	while guard < 24:
 		guard += 1
@@ -117,6 +128,7 @@ func _finish_step_and_enter_next() -> void:
 				while not st.step_queue.is_empty() and int(st.step_queue[0]) in [EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT]:
 					st.step_queue.pop_front()
 		_sync_phase(st)
+		PlayEffects.expire(st, st.step)
 		st.passed_since_action.clear()
 		st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
 			step = st.step,
@@ -143,6 +155,7 @@ func end_the_turn() -> void:
 	st.step_queue = []
 	st.step = EngineEnums.Step.CLEANUP
 	_sync_phase(st)
+	PlayEffects.expire(st, st.step)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {step = st.step, phase = st.phase, turn = st.turn_number})
 	_start_tba(eng, st)
 	if _receives_priority(st.step):
@@ -178,6 +191,13 @@ func _rotate_turn(st: GameState) -> void:
 			continue
 		lasting.append(ce)
 	st.effects = lasting
+	if _eng() != null and _eng().layers != null:
+		_eng().layers.end_watches(st, false, next_pid)
+	var copies: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	for cid in (copies.object_ids if copies != null else []):
+		var co: GameObject = st.objects.get(cid)
+		if co != null and int(co.marks.get("copy_until", -1)) == next_pid and co.marks.has("copy_revert"):
+			LayerManager.end_copy(co)
 	if lose_this_turn:
 		st.lose_at_end_turn = st.turn_number
 	st.draw_pending = false
@@ -186,6 +206,8 @@ func _rotate_turn(st: GameState) -> void:
 	st.combats_this_turn = 0
 	st.turn_mana.clear()
 	st.next_spell_copies.clear()
+	st.next_spell_kw.clear()
+	st.uncounterable.clear()
 	for i in n:
 		st.land_played[i] = false
 	_clear_sickness(st, st.active_player_id)
@@ -235,6 +257,8 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 				pcs.damage_plans.clear()
 				pcs.damage_passes_done = 0
 				pcs.damage_split = false
+		EngineEnums.Step.DECLARE_BLOCKERS:
+			eng.settle_blocks(false)
 		EngineEnums.Step.COMBAT_DAMAGE:
 			eng.apply_combat_damage()
 		EngineEnums.Step.END_COMBAT:
@@ -256,8 +280,11 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 					elif so != null and int(so.marks.get("return_hand_end_combat", -1)) == st.turn_number:
 						so.marks.erase("return_hand_end_combat")
 						st.zones.move(so.object_id, EngineEnums.ZoneId.HAND, so.owner_id)
+				RulesEngine.Shields.combat_over(eng)
 				if eng.sba != null:
 					eng.sba.check(eng)
+			if eng.layers != null:
+				eng.layers.clear_until_combat(st)
 		EngineEnums.Step.CLEANUP:
 			## Spider Climb cast when a sorcery couldn't have been: "the controller of the permanent it becomes sacrifices it at the
 			## beginning of the next cleanup step."
@@ -279,6 +306,7 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 			_clear_damage(st)
 			if eng.layers != null:
 				eng.layers.clear_until_eot(st)
+			Holding.cleanup(eng)
 			if st.combat is CombatState:
 				var cs := st.combat as CombatState
 				cs.attacker_ids.clear()
@@ -320,7 +348,7 @@ func _untap(st: GameState) -> void:
 		if obj != null and obj.controller_id != st.active_player_id and obj.tapped and obj.definition is CardDefinition \
 				and OracleIr.normalize(obj.definition as CardDefinition).to_lower().contains("untap ~ during each other player's untap step") \
 				and not (eng != null and eng.layers != null and eng.layers.loses_abilities(st, obj)):
-			obj.tapped = false
+			eng.untap(obj)
 			continue
 		if obj != null and obj.controller_id == st.active_player_id:
 			if eng != null and eng.layers != null and _held_tapped(st, eng.layers, obj):
@@ -332,11 +360,7 @@ func _untap(st: GameState) -> void:
 			## "That creature doesn't untap during its controller's untap step for as long as you control ~." (Icefall Regent,
 			## Frost Titan-style): held while that permanent is still on the battlefield under the same player.
 			if obj.marks.has("frozen_while"):
-				var holder: GameObject = st.objects.get(int((obj.marks["frozen_while"] as Dictionary).get("id", 0)))
-				## ("... for as long as ~ remains tapped": only while the source is tapped too)
-				var need_tapped := bool((obj.marks["frozen_while"] as Dictionary).get("tapped", false))
-				if holder != null and holder.zone == EngineEnums.ZoneId.BATTLEFIELD and holder.controller_id == int((obj.marks["frozen_while"] as Dictionary).get("controller", -1)) \
-						and (not need_tapped or holder.tapped):
+				if not Lasting.over(st, obj.marks["frozen_while"], obj.object_id):
 					continue
 				obj.marks.erase("frozen_while")
 			## Stun counter (CR 122.1g): instead of untapping, a stunned permanent loses one stun counter.
@@ -350,7 +374,10 @@ func _untap(st: GameState) -> void:
 					and (obj.definition as CardDefinition).oracle_text.to_lower().contains("you may choose not to untap"):
 				optional.append(obj)
 				continue
-			obj.tapped = false
+			if eng != null:
+				eng.untap(obj)
+			else:
+				obj.tapped = false
 	for o in optional:
 		var fx := AbilityEffect.new()
 		fx.kind = &"UNTAP_CHOICE"
@@ -370,6 +397,9 @@ func _held_tapped(st: GameState, layers: LayerManager, obj: GameObject) -> bool:
 			var dm := RegEx.create_from_string("doesn't untap during your untap step if it has an? ([a-z]+) counter on it").search(l)
 			if dm != null and int(obj.counters.get(dm.get_string(1), 0)) > 0:
 				return true
+	var eng: RulesEngine = st.engine.get_ref() if st.engine != null else null
+	if eng != null and eng.CombatRules.has(eng, obj, "stays_tapped"):
+		return true
 	for spec in layers.attached_specs(st, obj, "doesnt_untap"):
 		var sp: Dictionary = spec
 		if bool(sp.get("unless_monarch", false)) and st.monarch_id == obj.controller_id:

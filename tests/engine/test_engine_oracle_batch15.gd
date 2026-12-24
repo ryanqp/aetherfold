@@ -142,7 +142,7 @@ func test_maze_of_ith_stops_combat_damage_both_ways() -> void:
 	engine.state.step = EngineEnums.Step.COMBAT_DAMAGE
 	var life1 := Play.life(engine, 1)
 	var life0 := Play.life(engine, 0)
-	assert_eq(engine.apply_prevention(null, 1, 2, hawk.object_id), 0, "its combat damage to the player is prevented")
+	assert_eq(engine.apply_prevention(null, 1, 2, hawk.object_id, true), 0, "its combat damage to the player is prevented")
 	assert_eq(Play.life(engine, 1), life1)
 	assert_eq(Play.life(engine, 0), life0, "so no lifelink either")
 

@@ -10,8 +10,12 @@ extends RefCounted
 ## convoke / delve / extort / flanking / banding / enlist / rebound / phasing true, bloodthirst n,
 ## echo cost, vanishing n, fading n, cumulative_upkeep {cost, life}, ward {cost, life}, crew n, bushido n, rampage n,
 ## encore / eternalize / embalm / escalate cost, impending {n, cost}, gift ("card", "treasure", ...),
-## demonstrate / improvise / read_ahead true, enchant (what an Aura can enchant: "creature", "creature or vehicle", ...).
+## demonstrate / improvise / read_ahead true, enchant (what an Aura can enchant: "creature", "creature or vehicle", ...),
+## affinity [query, ...], hexproof_from [quality, ...].
+## A cost that isn't only mana ("Buyback—Sacrifice a land", "Flashback—{1}{U}, Pay 3 life") leaves the key's mana text empty and is
+## described in paid[key]: {parts (CastCosts), text}.
 
+const CastCosts = preload("res://engine/costs/cast_costs.gd")
 const MANA := "((?:\\{[0-9wubrgcxp/]+\\})+)"
 
 
@@ -98,14 +102,16 @@ const COSTED := ["buyback", "entwine", "overload", "replicate", "surge", "specta
 	"escalate"]
 ## Keywords followed by a number: "Modular 2", "Saddle 3" ... (key -> n).
 const NUMBERED := ["tribute", "amplify", "devour", "modular", "graft", "soulshift", "poisonous", "frenzy", "afflict",
-	"absorb", "backup", "mobilize", "firebending", "casualty", "teamwork", "dredge", "ripple", "saddle"]
+	"absorb", "backup", "mobilize", "firebending", "casualty", "teamwork", "dredge", "ripple", "saddle", "toxic"]
+## Keywords whose cost can be something else than mana.
+const PAID := "buyback|kicker|entwine|escalate|replicate|squad|flashback|evoke|freerunning|madness|morph|megamorph|cycling|unearth|warp|blitz|bestow"
 ## Keywords that are just a word.
 const FLAGS := ["convoke", "delve", "extort", "flanking", "banding", "enlist", "rebound", "phasing", "demonstrate",
 	"improvise", "split second", "storm", "gravestorm", "epic", "conspire", "cipher", "haunt", "unleash", "wither",
 	"living metal", "decayed", "exploit", "melee", "mentor", "training", "ingest", "provoke", "undaunted", "soulbond",
 	"fuse", "daybound", "nightbound", "compleated", "bargain", "ravenous", "jump-start", "sunburst", "umbra armor",
 	"totem armor", "increment", "storied", "paradigm", "station", "start your engines!", "for mirrodin!", "job select",
-	"space sculptor", "assist", "spree", "tiered", "mayhem"]
+	"assist", "spree", "tiered", "mayhem"]
 
 
 static func _one(low: String, out: Dictionary) -> bool:
@@ -124,20 +130,79 @@ static func _one(low: String, out: Dictionary) -> bool:
 		if low == key2:
 			out[key2.replace(" ", "_").replace("-", "_").replace("!", "")] = true
 			return true
-	## Awaken N—{cost} (CR 702.113), reinforce N—{cost} (CR 702.77).
-	m = _m("^(awaken|reinforce) (\\d+)[ —-]+" + MANA + "$", low)
+	## Awaken N—{cost} (CR 702.113), reinforce N—{cost} (CR 702.77). "Reinforce X—{X}{G}{G}": n is "X", named as it's paid.
+	m = _m("^(awaken|reinforce) (\\d+|x)[ —-]+" + MANA + "$", low)
+	if m != null and (m.get_string(2) == "x") == m.get_string(3).contains("{x}") and not (m.get_string(1) == "awaken" and m.get_string(2) == "x"):
+		out[m.get_string(1)] = {"n": "X" if m.get_string(2) == "x" else int(m.get_string(2)), "cost": _cost(m.get_string(3))}
+		return true
+	## Affinity for artifacts / Equipment / snow lands (CR 702.41): each line counts its own permanents.
+	m = _m("^affinity for (.+)$", low)
 	if m != null:
-		out[m.get_string(1)] = {"n": int(m.get_string(2)), "cost": _cost(m.get_string(3))}
+		var aq: Variant = CastCosts._noun(m.get_string(1))
+		if not (aq is Dictionary) or (aq as Dictionary).is_empty():
+			return false
+		out["affinity"] = (out.get("affinity", []) as Array) + [aq]
+		return true
+	## Hexproof from black / from artifacts and enchantments / from monocolored (CR 702.11d).
+	if low.begins_with("hexproof from "):
+		var hq := KeywordDb.qualities(low)
+		if hq.is_empty():
+			return false
+		out["hexproof_from"] = (out.get("hexproof_from", []) as Array) + hq
+		return true
+	## "Buyback—Sacrifice a land", "Flashback—{1}{U}, Pay 3 life", "Evoke—Exile a blue card from your hand" ...
+	m = _m("^(" + PAID + ")[ ]?—[ ]?(.+)$", low)
+	if m != null and _m("^" + MANA + "$", m.get_string(2)) == null:
+		var pp := CastCosts.read_paid(m.get_string(2))
+		if pp.is_empty():
+			return false
+		var pkey := m.get_string(1)
+		match pkey:
+			"kicker":
+				out["kicker"] = [""]
+			"cycling":
+				out["cycling"] = {"cost": "", "type": ""}
+			_:
+				out[pkey] = ""
+		var paid: Dictionary = out.get("paid", {})
+		paid[pkey] = {"parts": pp, "text": m.get_string(2)}
+		out["paid"] = paid
+		return true
+	## Emerge from artifact {cost} (CR 702.119b): an artifact is sacrificed instead of a creature.
+	m = _m("^emerge from (artifact|enchantment|land) " + MANA + "$", low)
+	if m != null:
+		out["emerge"] = _cost(m.get_string(2))
+		out["emerge_from"] = m.get_string(1)
+		return true
+	## Suspend X—{X}{W}{W}. X can't be 0. (CR 702.62)
+	m = _m("^suspend x[ —-]+" + MANA + "\\. x can't be 0$", low)
+	if m != null and m.get_string(1).contains("{x}"):
+		out["suspend"] = {"n": "X", "cost": _cost(m.get_string(1))}
+		return true
+	m = _m("^crew (\\d+)\\. activate only once each turn$", low)
+	if m != null:
+		out["crew"] = int(m.get_string(1))
+		out["crew_once"] = true
 		return true
 	## Prototype {cost} — P/T (CR 702.160).
 	m = _m("^prototype " + MANA + " [—-] (\\d+)/(\\d+)$", low)
 	if m != null:
 		out["prototype"] = {"cost": _cost(m.get_string(1)), "p": m.get_string(2), "t": m.get_string(3)}
 		return true
-	## Splice onto Arcane {cost} (CR 702.47).
-	m = _m("^splice onto ([a-z]+) " + MANA + "$", low)
+	## Splice onto Arcane {cost} (CR 702.47) / Splice onto Arcane—Exile four cards from your graveyard.
+	m = _m("^splice onto ([a-z ]+?) " + MANA + "$", low)
 	if m != null:
 		out["splice"] = {"onto": m.get_string(1), "cost": _cost(m.get_string(2))}
+		return true
+	m = _m("^splice onto ([a-z ]+?)[ ]?—[ ]?(.+)$", low)
+	if m != null:
+		var sp := CastCosts.read_paid(m.get_string(2))
+		if sp.is_empty():
+			return false
+		out["splice"] = {"onto": m.get_string(1), "cost": ""}
+		var spaid: Dictionary = out.get("paid", {})
+		spaid["splice"] = {"parts": sp, "text": m.get_string(2)}
+		out["paid"] = spaid
 		return true
 	## Craft with <materials> {cost} (CR 702.167).
 	m = _m("^craft with (.+?) " + MANA + "$", low)
@@ -145,7 +210,7 @@ static func _one(low: String, out: Dictionary) -> bool:
 		out["craft"] = {"materials": m.get_string(1), "cost": _cost(m.get_string(2))}
 		return true
 	## Champion a creature / a Faerie (CR 702.72).
-	m = _m("^champion an? ([a-z]+)$", low)
+	m = _m("^champion an? ([a-z]+(?: or [a-z]+)?)$", low)
 	if m != null:
 		out["champion"] = m.get_string(1)
 		return true
@@ -168,44 +233,23 @@ static func _one(low: String, out: Dictionary) -> bool:
 		out["waterbend_cost"] = {"n": int(m.get_string(2)), "optional": m.get_string(1) != ""}
 		return true
 	## "Collect evidence N" as an optional additional cost (CR 701.59c).
-	m = _m("^as an additional cost to cast (?:this spell|~), you may collect evidence (\\d+)$", low)
+	m = _m("^as an additional cost to cast (?:this spell|~), you may collect evidence (\\d+)(?:\\. (?:this spell|~) costs " + MANA + " less to cast if evidence was collected)?$", low)
 	if m != null:
 		out["collect_evidence"] = int(m.get_string(1))
+		if m.get_string(2) != "":
+			out["evidence_less"] = _cost(m.get_string(2))
 		return true
-	## "As an additional cost to cast this spell, sacrifice a creature or pay {3}{B}." / "... discard a card or pay {1}." / "... pay {2}
-	## or sacrifice an artifact or creature." (CR 118.8: the caster picks one as it's cast; KeywordRules: the mana by default, the
-	## other as its own cast option)
-	m = _m("^as an additional cost to cast (?:this spell|~), (sacrifice|discard) (a|an) ([a-z ]+?) or pay " + MANA + "$", low)
-	if m == null:
-		var m2 := _m("^as an additional cost to cast (?:this spell|~), pay " + MANA + " or (sacrifice|discard) (a|an) ([a-z ]+?)$", low)
-		if m2 != null:
-			out["or_pay_" + m2.get_string(2)] = {"what": m2.get_string(4), "cost": _cost(m2.get_string(1))}
-			return true
+	## "Strive — This spell costs {1}{U} more to cast for each target beyond the first." (RulesEngine.strive_extra)
+	m = _m("^(?:strive — )?(?:this spell|~) costs " + MANA + " more to cast for each target beyond the first$", low)
 	if m != null:
-		out["or_pay_" + m.get_string(1)] = {"what": m.get_string(3), "cost": _cost(m.get_string(4))}
+		out["strive"] = _cost(m.get_string(1))
 		return true
-	## "As an additional cost to cast this spell, sacrifice a creature / discard a card / pay N life." (CR 118.8)
-	m = _m("^as an additional cost to cast (?:this spell|~), (sacrifice|discard) (a|an|two) ([a-z ,]+?)(?: or ([a-z]+))?$", low)
-	if m != null:
-		out["additional_" + m.get_string(1)] = {"n": 2 if m.get_string(2) == "two" else 1, "what": m.get_string(3), "or": m.get_string(4)}
-		return true
-	m = _m("^as an additional cost to cast (?:this spell|~), pay (\\d+) life$", low)
-	if m != null:
-		out["additional_life"] = int(m.get_string(1))
-		return true
-	## "As an additional cost to cast this spell, pay X life." (Toxic Deluge) / "... discard X cards [at random]." (Firestorm):
-	## X is chosen as it's cast (CR 107.3a; one cast option per X, KeywordRules.cast_options).
-	if _m("^as an additional cost to cast (?:this spell|~), pay x life$", low) != null:
-		out["additional_life_x"] = true
-		return true
-	m = _m("^as an additional cost to cast (?:this spell|~), discard x cards( at random)?$", low)
-	if m != null:
-		out["additional_discard_x"] = {"random": m.get_string(1) != ""}
-		return true
-	## "As an additional cost to cast this spell, exile a creature card from your graveyard." (Cobbled Lancer, Makeshift Mauler)
-	m = _m("^as an additional cost to cast (?:this spell|~), exile (a|an|two|three) ([a-z]+ )?cards? from your graveyard$", low)
-	if m != null:
-		out["additional_exile_gy"] = {"n": {"a": 1, "an": 1, "two": 2, "three": 3}[m.get_string(1)], "what": m.get_string(2).strip_edges()}
+	## Every other "As an additional cost to cast this spell, ..." (CR 118.8): CastCosts.
+	if low.begins_with("as an additional cost to cast "):
+		var spec := CastCosts.read(low)
+		if spec.is_empty():
+			return false
+		out["add_cost"] = spec
 		return true
 	## Sephara: "You may pay {W} and tap four untapped creatures you control with flying rather than pay ~'s mana cost."
 	m = _m("^you may pay " + MANA + " and tap (two|three|four|five|\\d+) untapped creatures you control with ([a-z]+) rather than pay (?:~'s|this spell's) mana cost$", low)
@@ -223,6 +267,11 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if _m("^if you control a commander, you may cast (?:this spell|~) without paying its mana cost$", low) != null:
 		out["free_commander"] = true
 		return true
+	## Any other alternative cost (CR 118.9): "[If <condition>,] you may <costs> rather than pay ~'s mana cost [if <condition>]."
+	var alt := CastCosts.read_alternative(low)
+	if not alt.is_empty():
+		out["alt_cost"] = (out.get("alt_cost", []) as Array) + [alt]
+		return true
 	## Dash, prowl ... handled below; "Companion — <condition>" is deck building only.
 	if low.begins_with("companion —") or low.begins_with("companion -"):
 		out["companion"] = true
@@ -230,17 +279,15 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if low.begins_with("hidden agenda") or low == "double agenda":
 		out["hidden_agenda"] = true
 		return true
+	if low == "kicker {x}. x can't be 0":
+		out["kicker"] = ["{X}"]
+		return true
 	m = _m("^kicker " + MANA + "(?: and/or " + MANA + ")?$", low)
 	if m != null:
 		var list: Array = [_cost(m.get_string(1))]
 		if m.get_string(2) != "":
 			list.append(_cost(m.get_string(2)))
 		out["kicker"] = list
-		return true
-	## "As an additional cost to cast this spell, reveal a Dinosaur card from your hand or pay {1}." (CR 118.8)
-	m = _m("^as an additional cost to cast (?:this spell|~), reveal an? ([a-z]+) card from your hand or pay " + MANA + "$", low)
-	if m != null:
-		out["reveal_or_pay"] = {"type": m.get_string(1), "cost": _cost(m.get_string(2))}
 		return true
 	## Graveyard and casting keywords from the precons (CR 702.141, 702.129, 702.128, 702.120).
 	for key3 in ["encore", "eternalize", "embalm", "escalate"]:
@@ -259,8 +306,10 @@ static func _one(low: String, out: Dictionary) -> bool:
 		out["gift"] = m.get_string(1).strip_edges()
 		return true
 	## Enchant creature / permanent / creature or Vehicle / creature, land, or planeswalker (CR 702.5, 303.4).
-	m = _m("^enchant ([a-z ,]+)$", low)
+	m = _m("^enchant ([a-z0-9 ,'-]+)$", low)
 	if m != null:
+		if not m.get_string(1) in ["player", "opponent"] and OracleIr.new()._enchant_query(m.get_string(1)).is_empty() and m.get_string(1) != "permanent":
+			return false
 		out["enchant"] = m.get_string(1).strip_edges()
 		return true
 	if low == "read ahead":
@@ -320,7 +369,23 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if m != null:
 		out["ward"] = {"cost": "", "life": int(m.get_string(1))}
 		return true
+	## "Ward—{2}, Pay 2 life": both.
+	m = _m("^ward[ ]?—[ ]?" + MANA + ", pay (\\d+) life$", low)
+	if m != null:
+		out["ward"] = {"cost": _cost(m.get_string(1)), "life": int(m.get_string(2))}
+		return true
+	## "Ward—Discard a card", "Ward—Sacrifice a creature", "Ward—Pay life equal to ~'s power": one of `costs`, paid as it resolves.
+	m = _m("^ward[ ]?—[ ]?(.+)$", low)
+	if m != null:
+		var wc := OracleIr.new()._pay_phrase(m.get_string(1))
+		if wc.is_empty():
+			return false
+		out["ward"] = {"cost": "", "life": 0, "costs": wc, "text": m.get_string(1)}
+		return true
 	return false
+
+
+
 
 
 static func _m(pattern: String, s: String) -> RegExMatch:

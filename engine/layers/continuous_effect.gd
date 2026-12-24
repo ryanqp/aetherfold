@@ -5,8 +5,14 @@ extends RefCounted
 var power: int = 0
 var toughness: int = 0
 var until_eot: bool = true
+## "This combat": it ends as the combat phase does (until_eot is true too, for a turn that ends early).
+var until_combat: bool = false
 ## "Until your next turn" (CR 611.2b): the player whose next turn ends it, as that turn begins (until_eot is false); -1 for none.
 var until_turn_of: int = -1
+## Any other duration, begun (engine/layers/lasting.gd: "for as long as ~ remains tapped"); until_eot is false then. Empty for none.
+var lasts: Dictionary = {}
+## Layers 4 and 5: other changes to types and colors (keys: engine/layers/type_changes.gd): "Target land becomes an Island until end of turn".
+var change: Dictionary = {}
 var query: Dictionary = {}
 var controller_id: int = 0
 var source_id: int = 0
@@ -29,6 +35,11 @@ var gain_ability_ids: Array = []
 var add_types: PackedStringArray = PackedStringArray()
 ## Layer 4: subtypes added to the ones it has ("becomes a 3/3 Elemental creature ... It's still a land.").
 var add_subtypes: PackedStringArray = PackedStringArray()
+## Layer 4: "becomes a 3/3 green Ape creature": these creature types instead of the ones it had, or next to them ("in addition to its
+## other types"); only_types: add_types are its only card types ("It's still a land." isn't there, CR 205.1a).
+var creature_types: PackedStringArray = PackedStringArray()
+var keep_creature_types: bool = false
+var only_types: bool = false
 ## Abilities (Ability objects) the affected permanents gain (backup, "gains '...'").
 var add_abilities: Array = []
 ## Layer 6: "Target creature loses all abilities until end of turn." (CR 613.1f): printed and earlier-granted abilities are

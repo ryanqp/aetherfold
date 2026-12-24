@@ -10,6 +10,9 @@ var source_id: int = 0
 var controller_id: int = 0
 var ability_id: StringName = &""
 var targets: Array = []
+## What each of them had to be (the slot dictionaries, in the same order), to check them again as this resolves (CR 608.2b).
+## Empty for entries whose targets are chosen as they resolve.
+var target_slots: Array = []
 var effects: Array = []
 var cursor: int = 0
 var choices: Dictionary = {}

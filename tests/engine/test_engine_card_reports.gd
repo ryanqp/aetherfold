@@ -379,7 +379,8 @@ func test_damage_prevention_shields() -> void:
 	assert_eq(engine.apply_prevention(null, 1, 4), 4, "the shield is used up")
 	engine.state.prevention.append({"to": "ANY", "combat_only": true, "n": -1})
 	engine.state.step = EngineEnums.Step.COMBAT_DAMAGE
-	assert_eq(engine.apply_prevention(null, 0, 7), 0, "a Fog stops combat damage")
+	assert_eq(engine.apply_prevention(null, 0, 7, -1, true), 0, "a Fog stops combat damage")
+	assert_eq(engine.apply_prevention(null, 0, 7), 7, "and only combat damage")
 
 
 func test_token_copy_of_itself() -> void:
@@ -520,9 +521,10 @@ func test_attack_tax_follows_the_untapped_archangel() -> void:
 	var d := _db7()
 	var engine := Fixtures.empty_engine_1v1()
 	var tithes := Fixtures.spawn_named(engine, d, 1, EngineEnums.ZoneId.BATTLEFIELD, "Test Tithes")
-	assert_eq(engine._attack_tax_for(1), 1, "each attacker costs {1}")
+	var bear := Fixtures.spawn_named(engine, d, 0, EngineEnums.ZoneId.BATTLEFIELD, "Test Bear")
+	assert_eq(str(engine.CombatRules.toll(engine, bear, "attack", 1).get("mana", "")), "{1}", "each attacker costs {1}")
 	tithes.tapped = true
-	assert_eq(engine._attack_tax_for(1), 0, "nothing while it is tapped")
+	assert_true(engine.CombatRules.toll(engine, bear, "attack", 1).is_empty(), "nothing while it is tapped")
 
 
 func test_reanimate_puts_counters_only_on_an_angel() -> void:
@@ -764,7 +766,8 @@ func test_opposing_creatures_shrink_and_cannot_block() -> void:
 	assert_false(_on_bf(engine, theirs), "a 2/2 with -2/-2 dies")
 	assert_eq(engine.toughness_of(mine), 2, "mine is untouched")
 	var blocker := Fixtures.spawn_named(engine, d, 1, EngineEnums.ZoneId.BATTLEFIELD, "Test Bird")
-	assert_false(engine.has_keyword(blocker, "Can't block"), "a creature that arrives later is not affected")
+	assert_eq(engine.toughness_of(blocker), 1, "a creature that arrives later doesn't shrink")
+	assert_true(engine.has_keyword(blocker, "Can't block"), "but it can't block either (CR 611.2c: each part of the effect has its own set)")
 
 
 func _on_bf(engine: RulesEngine, obj: GameObject) -> bool:
@@ -1606,7 +1609,8 @@ func test_more_trigger_headers_are_read() -> void:
 	var brute := _trigger_on(d.definition_for("Test Brute"))
 	assert_true(brute.has("BECOMES_BLOCKED") and brute.has("LEAVES") and brute.has("SELF_ATTACKS_ALONE"), "Brute: %s" % str(brute))
 	var twin := _trigger_on(d.definition_for("Test Twin"))
-	assert_true(twin.has("SPELL_CAST") and twin.has("BLOCKS") and twin.has("BECOMES_BLOCKED"), "Twin: %s" % str(twin))
+	## ("becomes blocked by a creature" triggers for each blocker, CR 509.3d)
+	assert_true(twin.has("SPELL_CAST") and twin.has("BLOCKS") and twin.has("BLOCKED_BY"), "Twin: %s" % str(twin))
 	var edge := _trigger_on(d.definition_for("Test Edge"))
 	assert_true(edge.has("COMBAT_DAMAGE_TO_PLAYER"), "Edge: %s" % str(edge))
 

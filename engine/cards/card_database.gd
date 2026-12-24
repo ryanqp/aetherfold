@@ -34,9 +34,8 @@ func definition_for(name_or_id: String) -> CardDefinition:
 
 func _from_row(row: Dictionary) -> CardDefinition:
 	var d := CardDefinition.from_catalog_row(row)
-	for face in [d.back_face, d.other_half]:
-		if face != null:
-			face.abilities = _abilities_for(face)
+	for face in d.other_faces():
+		(face as CardDefinition).abilities = _abilities_for(face)
 	_build_abilities(d)
 	return d
 
@@ -77,26 +76,14 @@ func _build_abilities(d: CardDefinition) -> void:
 		d.abilities = abs
 
 
-## Oracle lines the engine does not act on yet, for a card without hand-written IR: not a keyword the
-## engine enforces, not read into an ability, not "enters tapped". The table lists them in History.
+## Oracle lines the engine does not act on yet: not a keyword it enforces, not read into an ability, not done elsewhere. The table lists
+## them in History and the inspector. The same count as `line_status` (what the coverage tool uses), on every face: an instant or sorcery
+## with a sentence that isn't coded is listed too.
 func unread_lines(d: CardDefinition) -> Array:
 	var out: Array = []
-	if d == null or d.is_basic_land() or not _ir_for(d).is_empty():
-		return out
-	var text := OracleIr.normalize(d)
-	var covered: Array = []
-	var etb := EtbRules.parse(d)
-	for a in d.abilities:
-		if (a as Ability).kind == &"SPELL" and (d.is_instant() or d.is_sorcery()):
-			return out  ## instants and sorceries are read whole or not at all
-		covered.append(str((a as Ability).text).strip_edges())
-	for raw in text.split("\n"):
-		var line := OracleIr.strip_ability_word(str(raw).strip_edges())
-		if line == "" or line.begins_with("•") or covered.has(line) or _keyword_line(line):
-			continue
-		if _handled_elsewhere(d, line, etb):
-			continue
-		out.append(KeywordDb.describe_unread(line))
+	for st in line_status(d):
+		if not bool((st as Dictionary)["read"]):
+			out.append(KeywordDb.describe_unread(str((st as Dictionary)["line"])))
 	return out
 
 
@@ -109,9 +96,9 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## "If you control two or more other lands, ~ enters tapped." (read by EtbRules)
 	if not etb.is_empty() and low_line.begins_with("if you control") and low_line.contains("~ enters tapped"):
 		return true
-	## "Prevent all damage that would be dealt to ~." (RulesEngine.apply_prevention) / "~ can't block creatures with power 2 or
-	## greater." (RulesEngine._can_block)
-	if low_line == "prevent all damage that would be dealt to ~." or RegEx.create_from_string("^~ can't block creatures with power \\d+ or greater\\.$").search(low_line) != null:
+
+	## "~ can't block creatures with power 2 or greater.", "~ must be blocked if able.": combat rules printed on it (CombatRules.on)
+	if not OracleIr.CombatWords.line_rules(line).is_empty():
 		return true
 	## "~ can't attack if defending player controls an untapped creature with power 3 or greater." (RulesEngine._attack_allowed_vs_defenders)
 	if RegEx.create_from_string("^~ can't attack if defending player controls an untapped creature with power \\d+ or greater\\.$").search(low_line) != null:
@@ -119,21 +106,17 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## True-Name Nemesis: "~ has protection from the chosen player." (RulesEngine.protected_from)
 	if low_line == "~ has protection from the chosen player.":
 		return true
-	## "Enchanted creature can't be blocked by black creatures." (RulesEngine._block_text_allows)
-	var ecb := RegEx.create_from_string("^(?:enchanted|equipped) creature can't be blocked (?:except )?by ([a-z ]+)\\.$").search(low_line)
-	if ecb != null and not OracleIr.new()._event_subject(ecb.get_string(1), false).is_empty():
-		return true
+
 	## "~ escapes with a +1/+1 counter on it." (ZoneManager._on_enter, for a permanent cast with escape)
 	if RegEx.create_from_string("^~ escapes with (a|an|one|two|three|four|five|\\d+) (\\+1/\\+1|[a-z]+) counters? on it\\.$").search(low_line) != null:
 		return true
 	## "~ doesn't untap during your untap step if it has a depletion counter on it." (TurnManager._held_tapped)
 	if RegEx.create_from_string("^~ doesn't untap during your untap step if it has an? [a-z]+ counter on it\\.$").search(low_line) != null:
 		return true
-	## The Phantoms' prevention (RulesEngine.apply_prevention)
-	if low_line == "if damage would be dealt to ~, prevent that damage. remove a +1/+1 counter from ~.":
-		return true
+
 	## "If ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead." (ZoneManager.move)
-	if low_line == "if ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead.":
+	if low_line == "if ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead." \
+			or low_line == "if ~ would be put into a graveyard from anywhere, exile it instead.":
 		return true
 	## "You may have ~ assign its combat damage as though it weren't blocked." (RulesEngine._assigns_as_unblocked)
 	if low_line == "you may have ~ assign its combat damage as though it weren't blocked." \
@@ -145,21 +128,15 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## "Creatures don't untap during their controllers' untap steps." (TurnManager._held_tapped)
 	if low_line in ["creatures don't untap during their controllers' untap steps.", "artifacts don't untap during their controllers' untap steps.", "lands don't untap during their controllers' untap steps."]:
 		return true
-	## "~ can't block." / "~ can't attack." / "~ can't attack or block.": enforced from the card's own text (Engine._printed_cant).
-	## "~ attacks each combat if able." is enforced when attackers are declared (Engine._must_attack).
-	if low_line == "~ attacks each combat if able.":
-		return true
-	## Printed combat-damage prevention on the permanent itself (Engine._prints_combat_prevention).
-	if low_line == "prevent all combat damage that would be dealt to ~.":
-		return true
+
+
 	## Enforced while paying (Engine._creature_mana_only_ctx): only creatures' mana can pay for this spell.
 	if low_line.begins_with("spend only mana produced by creatures to cast"):
 		return true
 	## "No maximum hand size" is honoured by RulesEngine.max_hand_size (the cleanup discard, CR 514.1).
 	if low_line in ["you have no maximum hand size.", "players have no maximum hand size.", "each player has no maximum hand size."]:
 		return true
-	if low_line in ["~ can't block.", "~ can't attack.", "~ can't attack or block.", "~ can't block or attack."]:
-		return true
+
 	## Enforced from the printed text: the draw step (TurnManager._has_skip_draw) and blocking (Engine._can_block).
 	if low_line.begins_with("~ can't attack unless defending player controls a"):
 		return true
@@ -168,9 +145,7 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## Shown on the table: the revealed top card of the library (TableView._revealed_top).
 	if low_line == "you may look at the top card of your library any time." or low_line == "play with the top card of your library revealed.":
 		return true
-	if low_line in ["~ can block an additional creature each combat.", "~ can block any number of creatures."]:
-		return true
-	if low_line in ["~ can't attack or block alone.", "~ can't attack alone.", "~ can't block alone.", "~ must be blocked if able.", "damage can't be prevented.", "each player can't cast more than one spell each turn."]:
+	if low_line == "each player can't cast more than one spell each turn.":
 		return true
 	## Deck-building lines, enforced by CommanderValidator: Backgrounds, Doctor's companion, "a deck can have ...".
 	if low_line == "choose a background" or low_line == "doctor's companion" or low_line.begins_with("a deck can have ") or low_line.begins_with("draft ~ face up"):
@@ -180,39 +155,24 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 		return true
 	if low_line.begins_with("if ~ is in your opening hand, you may begin the game with it on the battlefield"):
 		return true
-	## "Protection from artifacts" (a card type): RulesEngine.protection_types.
-	if low_line.begins_with("protection from "):
-		var all_types := true
-		for part in low_line.trim_prefix("protection from ").trim_suffix(".").replace(", and ", ",").replace(" and ", ",").replace(", ", ",").split(","):
-			var w := str(part).strip_edges()
-			if not (w in ["artifact", "artifacts", "creature", "creatures", "enchantment", "enchantments", "land", "lands", "planeswalker", "planeswalkers", "instant", "instants", "sorcery", "sorceries"]):
-				all_types = false
-		if all_types:
-			return true
-	if low_line == "~ can't be blocked by more than one creature." or low_line == "each creature you control with power 4 or greater can't be blocked by more than one creature." or low_line.begins_with("~ can't attack or block unless you control another creature with power"):
+
+	if low_line.begins_with("~ can't attack or block unless you control another creature with power"):
 		return true
-	## Blocking rules printed on the attacker, enforced as blockers are declared (RulesEngine._can_block, _block_text_allows,
-	## min_blockers, lures_blockers): only when the group of creatures is one the reader turns into a query.
-	if low_line in ["creatures with power less than ~'s power can't block it.", "all creatures able to block ~ do so."]:
+	## Blocking rules printed on the attacker, enforced as blockers are declared (RulesEngine._can_block, lures_blockers)
+	if low_line == "creatures with power less than ~'s power can't block it.":
 		return true
-	if RegEx.create_from_string("^~ can't be blocked except by (two|three|four|five|\\d+) or more creatures\\.$").search(low_line) != null:
-		return true
-	var blk := RegEx.create_from_string("^~ can't be blocked (except )?by ([^.,]+)\\.$").search(low_line)
-	if blk != null and not blk.get_string(2).begins_with("more than") and not blk.get_string(2).contains(" or more ") \
-			and not OracleIr.new()._event_subject(blk.get_string(2), false).is_empty():
-		return true
+
 	if low_line == "you may choose not to untap ~ during your untap step." or low_line == "~ doesn't untap during your untap step." \
-			or low_line == "skip your draw step." or low_line == "~ can block only creatures with flying." \
-			or (low_line.begins_with("~ can't be blocked by creatures with power ") and (low_line.ends_with(" or less.") or low_line.ends_with(" or greater."))):
+			or low_line == "skip your draw step.":
 		return true
 	if low_line.begins_with("~ enters with") and not low_line.contains(" if ") and not ZoneManager.enters_with_counters(d).is_empty():
 		return true
-	if low_line == "you may play an additional land on each of your turns." or low_line == "creatures your opponents control enter tapped.":
+	if low_line == "you may play an additional land on each of your turns.":
 		return true
 	if low_line.ends_with("can be your commander.") or low_line.contains("causes a triggered ability of that creature to trigger"):
 		return true
 	## ("... triggers an additional time" is read by OracleIr as an extra_trigger static; a variant it can't read stays unread.)
-	if low_line.contains("can't be countered") or low_line.contains("have riot") or low_line.contains("prevent all but 1 of that damage") \
+	if low_line == "~ can't be countered." or low_line.contains("have riot") \
 			or low_line.contains("while you're the monarch, add an additional"):
 		return true
 	## "enters tapped unless ..." / reveal-or-tapped / shock: handled as it enters (EtbRules).
@@ -225,6 +185,25 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 ## lines: [{line, read}]. Lines handled elsewhere or that are keywords count as read; mode bullets are read as part of
 ## their "Choose ..." line. This is what the coverage tool counts.
 func line_status(d: CardDefinition) -> Array:
+	var out: Array = []
+	for face in (d.all_faces() if d != null else []):
+		for st in _face_status(face):
+			(st as Dictionary)["face"] = face
+			out.append(st)
+	return out
+
+
+## The lines of one face, as {line, read}.
+func _face_status(d: CardDefinition) -> Array:
+	## (each line is read alone, but "this way" and "additional cost was paid" need to know there is a cost)
+	var was := OracleIr.cost_kind
+	OracleIr.cost_kind = OracleIr._cost_kind_of(d)
+	var out := _face_lines(d)
+	OracleIr.cost_kind = was
+	return out
+
+
+func _face_lines(d: CardDefinition) -> Array:
 	var out: Array = []
 	if d == null or d.is_basic_land() or not _ir_for(d).is_empty():
 		return out
@@ -239,6 +218,9 @@ func line_status(d: CardDefinition) -> Array:
 			noted.append(str((a as Ability).text).strip_edges())
 	var text := OracleIr.normalize(d)
 	var is_spell := d.is_instant() or d.is_sorcery()
+	## (a spell's lines are checked one by one below; only its other abilities - "When you cycle ~, ..." - cover a line by their text)
+	if is_spell:
+		covered = covered_apart(d)
 	var lines: Array = []
 	for raw in text.split("\n"):
 		lines.append(str(raw).strip_edges())
@@ -254,8 +236,13 @@ func line_status(d: CardDefinition) -> Array:
 		if RegEx.create_from_string("^(LEVEL|STATION) \\d+(-\\d+|\\+)$").search(line) != null or RegEx.create_from_string("^\\d+/\\d+$").search(line) != null:
 			out.append({"line": line, "read": true})
 			continue
-		if covered.has(line) and not is_spell and not noted.has(line):
+		if covered.has(line) and not noted.has(line):
 			out.append({"line": line, "read": true})
+			continue
+		## "Exhaust — {3}: ...", "Boast — {1}: ...": the ability's own text goes without the word in front.
+		var worded := OracleIr.prefixed(line)
+		if worded != null:
+			out.append({"line": line, "read": covered.has(worded.get_string(2)) and not noted.has(worded.get_string(2)) and not noted.has(line)})
 			continue
 		var ok := false
 		var clean := line.trim_suffix(".")
@@ -272,6 +259,7 @@ func line_status(d: CardDefinition) -> Array:
 				ok = not OracleIr.new()._modal_permanent_line(d, line, bullets).is_empty()
 		elif is_spell:
 			var rd := OracleIr.new()
+			rd._is_spell = true
 			## (a "Roll a d20." line reads with the result rows under it)
 			OracleIr.die_table = []
 			var rj := i + 1
@@ -285,6 +273,7 @@ func line_status(d: CardDefinition) -> Array:
 			## creature died this turn."): OracleIr._read reads a spell's lines into one effect list, so it's read after that line.
 			if not ok and i > 0 and str(lines[i - 1]) != "" and not str(lines[i - 1]).begins_with("•"):
 				var rd2 := OracleIr.new()
+				rd2._is_spell = true
 				var prev_line := OracleIr.strip_ability_word(str(lines[i - 1]))
 				if not _keyword_line(prev_line) and rd2._read_effects(prev_line):
 					ok = rd2._read_effects(line)
@@ -296,17 +285,23 @@ func line_status(d: CardDefinition) -> Array:
 	return out
 
 
+## The texts of an instant's or sorcery's abilities other than the spell itself.
+func covered_apart(d: CardDefinition) -> Array:
+	var out: Array = []
+	for a in d.abilities:
+		if (a as Ability).kind != &"SPELL" and not _has_note(a as Ability) and str((a as Ability).text) != "":
+			out.append(str((a as Ability).text).strip_edges())
+	return out
+
+
 func _has_note(ab: Ability) -> bool:
 	for fx in ab.effects:
 		var e := fx as AbilityEffect
 		if e == null:
 			continue
-		if str(e.kind) == "NOTE_UNREAD":
+		## (also inside a mode, a row of a die table or "When you do, ...")
+		if str(e.kind) == "NOTE_UNREAD" or OracleIr.has_note(e.params):
 			return true
-		for mode in e.params.get("modes", []):
-			for mfx in (mode as Dictionary).get("effects", []):
-				if str((mfx as Dictionary).get("kind", "")) == "NOTE_UNREAD":
-					return true
 	return false
 
 
@@ -330,6 +325,19 @@ const BASIC_TYPES := [
 
 
 ## CR 305.6: a land with a basic land type has "{T}: Add <that color>". Applies to dual lands too.
+static var _basic_mana: Dictionary = {}
+
+
+## The mana ability that goes with a basic land type (CR 305.6), null for anything else.
+static func basic_mana(land_type: String) -> Ability:
+	if _basic_mana.is_empty():
+		for t in BASIC_TYPES:
+			var d := CardDefinition.new()
+			d.type_line = "Land — " + str(t[0])
+			_basic_mana[str(t[0])] = CardDatabase.new()._infer_basic_mana(d)[0]
+	return _basic_mana.get(land_type)
+
+
 func _infer_basic_mana(d: CardDefinition) -> Array:
 	var out: Array = []
 	if not d.is_land():

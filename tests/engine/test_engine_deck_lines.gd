@@ -266,6 +266,8 @@ func test_kalitas_exiles_the_dying_creature_and_makes_a_zombie() -> void:
 
 
 func _graveyard_mode(engine: RulesEngine, obj: GameObject) -> bool:
+	if not AbilityExecutor.PlayEffects.allowed(engine, obj.owner_id, obj).is_empty():
+		return true
 	for opt in engine.kw.cast_options(obj.owner_id, obj):
 		if str(((opt as Dictionary).get("extra", {}) as Dictionary).get("mode", "")) == "graveyard_perm":
 			return true
@@ -287,6 +289,7 @@ func test_zul_ashur_lets_you_cast_a_zombie_from_the_graveyard_this_turn() -> voi
 	assert_false(_graveyard_mode(engine, zombie), "not by itself")
 	_run(engine, zul, 0, _effects(zul, &"ACTIVATED"), {}, [zombie.object_id])
 	assert_true(_graveyard_mode(engine, zombie), "after the ability: this turn")
+	AbilityExecutor.PlayEffects.expire(engine.state, EngineEnums.Step.CLEANUP)
 	engine.state.turn_number += 1
 	assert_false(_graveyard_mode(engine, zombie), "but not next turn")
 

@@ -23,8 +23,15 @@ var abilities: Array = []
 var layer_cache: Dictionary = {}
 ## The other face of a double-faced card (transform, disturb, daybound, craft, MDFC back), or null.
 var back_face: CardDefinition = null
+## A flip card (CR 710): its other half is what the permanent becomes once it's flipped.
+var flips: bool = false
+## A modal double-faced card (CR 712.3): it may be cast, or played as a land, as either face.
+var modal_dfc := false
 ## A split card's second half or an adventure / aftermath half, castable on its own; null if none.
 var other_half: CardDefinition = null
+## A preparation card's prepare spell (CR 722): never cast from the card itself; while the creature is prepared its controller
+## may cast the copy of this in exile. null if none.
+var prepare_spell: CardDefinition = null
 var _kw: Dictionary = {}
 var _kw_ready: bool = false
 
@@ -72,13 +79,66 @@ static func from_catalog_row(row: Dictionary) -> CardDefinition:
 		var layout := str(row.get("layout", ""))
 		if layout in ["split", "adventure", "aftermath"]:
 			d.other_half = other
+		elif layout == "prepare":
+			d.prepare_spell = other
 		else:
 			d.back_face = other
+			d.modal_dfc = layout == "modal_dfc"
+			## A flip card has the same color and mana cost either way up (CR 710.1c).
+			d.flips = layout == "flip"
+			if d.flips:
+				other.mana_cost = str(row.get("mana_cost", ""))
+				other.cmc = ManaCost.parse(other.mana_cost).cmc()
+				other.colors = _string_array(row.get("colors", f1.get("colors", [])))
 		## A split card's front half keeps its own name for casting; the whole card's name stays on `d`.
 		var f0: Variant = (faces as Array)[0]
 		if f0 is Dictionary and layout in ["split", "aftermath"] and str(d.oracle_text) == "":
 			d.oracle_text = str((f0 as Dictionary).get("oracle_text", ""))
+		## The catalog lists the keywords of both faces together: each face has its own (CR 712.8).
+		other.keywords = own_keywords(d.keywords, other.oracle_text)
+		d.keywords = own_keywords(d.keywords, d.oracle_text)
+	elif d.keywords.has("Hexproof from"):
+		d.keywords = own_keywords(d.keywords, d.oracle_text)
 	return d
+
+
+## Keywords the rules look up by name on a permanent or a spell: a face has one only when a line of its own says so.
+const BY_NAME := ["flying", "reach", "menace", "first strike", "double strike", "trample", "deathtouch", "lifelink", "indestructible", "hexproof",
+	"shroud", "haste", "defender", "vigilance", "flash", "fear", "intimidate", "skulk", "shadow", "horsemanship", "infect", "wither", "prowess", "changeling",
+	"decayed", "phasing", "convoke", "delve", "improvise", "split second", "exalted", "toxic", "ward", "banding", "flanking", "landwalk", "plainswalk",
+	"islandwalk", "swampwalk", "mountainwalk", "forestwalk", "ascend", "riot", "undying", "persist", "station", "crew", "equip", "cycling", "protection",
+	"unblockable", "living metal", "umbra armor", "daybound", "nightbound", "devoid", "partner", "infinity"]
+
+
+## The ones that are followed by a cost, a number or a quality.
+const WITH_MORE := ["toxic", "ward", "crew", "equip", "cycling", "protection", "partner"]
+
+
+## Which of a card's listed keywords belong to the face with this text. "Hexproof from black" is kept as that, not as hexproof.
+static func own_keywords(listed: PackedStringArray, text: String) -> PackedStringArray:
+	var plain := RegEx.create_from_string("\\([^)]*\\)").sub(text, "", true).to_lower()
+	var parts := PackedStringArray()
+	for line in plain.split("\n"):
+		for p in str(line).replace(";", ",").split(","):
+			parts.append(str(p).strip_edges())
+	var out := PackedStringArray()
+	for k in listed:
+		var low := str(k).to_lower()
+		if low == "hexproof from":
+			for p2 in parts:
+				if str(p2).begins_with("hexproof from ") and not str(p2).contains("."):
+					out.append("Hexproof from " + str(p2).trim_prefix("hexproof from "))
+			continue
+		if not low in BY_NAME:
+			if plain.contains(low):
+				out.append(str(k))
+			continue
+		for p3 in parts:
+			var s := str(p3)
+			if s == low or (low in WITH_MORE and s.begins_with(low) and s.length() > low.length() and s[low.length()] in [" ", "{", "—"]):
+				out.append(str(k))
+				break
+	return out
 
 
 ## A Saga's last chapter number (CR 714.2b): the highest chapter of its chapter abilities, 0 if none.
@@ -89,6 +149,20 @@ func saga_final_chapter() -> int:
 			for c in (a as Ability).trigger.get("chapters", []):
 				best = maxi(best, int(c))
 	return best
+
+
+## The card's other faces and halves that have rules of their own: a back face, a split or adventure half, a prepare spell.
+func other_faces() -> Array:
+	var out: Array = []
+	for f in [back_face, other_half, prepare_spell]:
+		if f != null:
+			out.append(f)
+	return out
+
+
+## Every face of the card, this one first: what "is the whole card read?" is about.
+func all_faces() -> Array:
+	return [self] + other_faces()
 
 
 ## A copy of the printed card (token copies: encore, eternalize, embalm). Abilities are shared, not re-read.
@@ -108,6 +182,7 @@ func copy_def() -> CardDefinition:
 	d.keywords = keywords.duplicate()
 	d.commander_legal = commander_legal
 	d.abilities = abilities.duplicate()
+	d.prepare_spell = prepare_spell  ## (CR 722.4: the prepare spell is copiable, being prepared isn't)
 	return d
 
 

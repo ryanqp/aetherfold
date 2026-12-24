@@ -1,6 +1,8 @@
 class_name KeywordEffects
 extends RefCounted
 
+const Lasting = preload("res://engine/layers/lasting.gd")
+
 ## Effects behind the keyword abilities and keyword actions: ward, echo, vanishing, fading, cumulative upkeep,
 ## extort, enlist, flanking, rampage, madness, miracle, adapt, connive, learn, incubate, support, manifest, cloak,
 ## suspect, goad, fateseal. Called by AbilityExecutor for kinds it doesn't know.
@@ -49,13 +51,17 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"MANIFEST":
 			_manifest(engine, entry, fx)
 		"SUSPECT":
-			var t := _target_obj(engine, entry, fx, source)
-			if t != null:
-				t.suspected = true
+			for t in ex._affected(engine, entry, source, fx):
+				(t as GameObject).suspected = true
 		"GOAD":
-			var g := _target_obj(engine, entry, fx, source)
-			if g != null and not g.goaded_by.has(entry.controller_id):
-				g.goaded_by.append(entry.controller_id)
+			var gspec: Variant = fx.params.get("duration", "")
+			for gone in ex._affected(engine, entry, source, fx):
+				var g: GameObject = gone
+				if str(gspec) != "":
+					## ("for the rest of the game", "for as long as ~ remains on the battlefield")
+					(g.marks.get_or_add("goaded_while", []) as Array).append({} if not (gspec is Dictionary) else Lasting.start(engine, entry, gspec))
+				elif not g.goaded_by.has(entry.controller_id):
+					g.goaded_by.append(entry.controller_id)
 		"FATESEAL":
 			_fateseal(ex, engine, entry, fx)
 		"INCUBATOR_FLIP":
@@ -73,6 +79,10 @@ static func _counters(obj: GameObject, name: String, n: int) -> void:
 
 
 static func _target_obj(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect, source: GameObject) -> GameObject:
+	if bool(fx.params.get("trigger_object", false)) or bool(fx.params.get("attached", false)):
+		var about: GameObject = engine.state.objects.get(int(entry.ctx.get("object_id", 0)) if bool(fx.params.get("trigger_object", false)) \
+			else AbilityExecutor.AttachEffects.host_of(entry, source))
+		return about if about != null and about.zone == EngineEnums.ZoneId.BATTLEFIELD else null
 	if bool(fx.params.get("self", false)) or not fx.params.has("target"):
 		return source
 	var idx := int(fx.params.get("target", 0))
@@ -86,7 +96,7 @@ static func _target_obj(engine: RulesEngine, entry: StackEntry, fx: AbilityEffec
 
 static func _sacrifice(engine: RulesEngine, obj: GameObject) -> void:
 	if obj != null and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
-		engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
+		engine.state.zones.sacrifice(obj.object_id)
 
 
 static func _lose(engine: RulesEngine, pid: int, n: int) -> void:
@@ -95,8 +105,7 @@ static func _lose(engine: RulesEngine, pid: int, n: int) -> void:
 
 
 static func _gain(engine: RulesEngine, pid: int, n: int) -> void:
-	engine.state.players[pid].life += n
-	engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, pid, {to_player = pid, amount = n, gain = true})
+	engine.gain_life(pid, n)
 
 
 static func _can_pay(engine: RulesEngine, pid: int, cost: ManaCost, life: int) -> bool:
@@ -150,6 +159,14 @@ static func _echo(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		return
 	var cost := ManaCost.parse(str(fx.params.get("cost", "")))
 	var pid := source.controller_id
+	if fx.params.has("costs"):
+		var got := _pay_other(ex, engine, entry, pid, "echo", fx.params["costs"], 1, "Echo: pay for %s, or sacrifice it." % ex._name_of(engine, source.object_id), source)
+		if got == "paused":
+			return
+		_counters(source, "echo", -1)
+		if got != "paid":
+			_sacrifice(engine, source)
+		return
 	var a := _pay_question(ex, engine, entry, pid, "echo", "Pay echo %s for %s? (No sacrifices it.)" % [str(fx.params.get("cost", "")), ex._name_of(engine, source.object_id)], engine.can_afford(pid, cost))
 	if a == "paused":
 		return
@@ -157,6 +174,22 @@ static func _echo(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 	if a == "yes" and _pay(engine, pid, cost, 0):
 		return
 	_sacrifice(engine, source)
+
+
+## A cost that isn't mana (OracleIr._pay_phrase), `times` over: "paid", "unpaid" or "paused". The bot pays when `keep` is worth more.
+static func _pay_other(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, key: String, costs: Array, times: int, prompt: String, keep: GameObject, stake: float = -1.0) -> String:
+	var all: Array = []
+	for c in costs:
+		var more: Dictionary = (c as Dictionary).duplicate()
+		if times > 1:
+			more["n"] = int(more.get("n", 1)) * times
+			if str(more.get("kind", "")) == "mana":
+				more["cost"] = str(more["cost"]).repeat(times)
+		all.append(more)
+	var pay := AbilityEffect.new()
+	pay.kind = &"PAY_OPTIONAL"
+	pay.params = {"costs": all, "prompt": prompt, "stake": stake if stake >= 0.0 else float(engine.kw._value_of(keep.object_id))}
+	return CardEffects._pay_one_of(ex, engine, entry, pid, pay, key)
 
 
 ## Vanishing (CR 702.63) and fading (CR 702.32): count a counter down each upkeep.
@@ -189,6 +222,31 @@ static func _cumulative(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 	var life := int(fx.params.get("life", 0)) * age
 	var pid := source.controller_id
 	var nm := ex._name_of(engine, source.object_id)
+	## "Cumulative upkeep—Sacrifice a creature": that many times.
+	if fx.params.has("costs"):
+		var got := _pay_other(ex, engine, entry, pid, "cu", fx.params["costs"], age, "Cumulative upkeep for %s (age %d): pay, or sacrifice it." % [nm, age], source)
+		if got == "paused":
+			return
+		_counters(source, "age", 1)
+		if got != "paid":
+			_sacrifice(engine, source)
+		return
+	## "Cumulative upkeep—Draw a card" / "—Put a -1/-1 counter on ~": something to do, that many times.
+	if fx.params.has("do"):
+		var doing := _pay_question(ex, engine, entry, pid, "cu", "Cumulative upkeep for %s: %s, %d time%s? (No sacrifices it.)" % [nm, str(fx.params.get("text", "")), age, "" if age == 1 else "s"], true)
+		if doing == "paused":
+			return
+		_counters(source, "age", 1)
+		if doing != "yes":
+			_sacrifice(engine, source)
+			return
+		var loader := IrLoader.new()
+		for _t in age:
+			for d in fx.params["do"]:
+				var one: AbilityEffect = loader._effect_from(d)
+				if one != null:
+					ex._apply(engine, entry, engine.state.objects.get(source.object_id), one)
+		return
 	var a := _pay_question(ex, engine, entry, pid, "cu", "Pay cumulative upkeep for %s (age %d)? (No sacrifices it.)" % [nm, age], _can_pay(engine, pid, total, life))
 	if a == "paused":
 		return
@@ -236,7 +294,7 @@ static func _cast_offer(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 	var a := _pay_question(ex, engine, entry, pid, mode, "%s: cast %s for its %s cost?" % [mode.capitalize(), nm, mode], ok)
 	if a == "paused":
 		return
-	if a == "yes" and engine.kw.cast_now(pid, oid, {"mode": mode}):
+	if a == "yes" and AbilityExecutor.PlayEffects.cast_asking(ex, engine, entry, pid, oid, {"mode": mode}, false) != "no":
 		return
 	if is_madness and obj.zone == EngineEnums.ZoneId.EXILE:
 		engine.state.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
@@ -252,13 +310,35 @@ static func _ward(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, f
 	if found == null:
 		return
 	var payer := found.controller_id
+	## Ward—Discard a card / Sacrifice a creature / Pay life equal to its power ...
+	if fx.params.has("costs"):
+		var what := ex._name_of(engine, found.source_id if found.object_id == 0 else found.object_id)
+		var worth := 5.0
+		var fo: GameObject = engine.state.objects.get(found.object_id)
+		if fo != null and fo.definition is CardDefinition:
+			worth = 3.0 + float((fo.definition as CardDefinition).cmc)
+		var got := _pay_other(ex, engine, entry, payer, "ward", fx.params["costs"], 1, "Ward: pay, or %s is countered." % what, null, worth)
+		if got != "paid" and got != "paused":
+			engine.counter_entry(sid)
+		return
 	var cost := ManaCost.parse(str(fx.params.get("cost", "")))
 	var life := int(fx.params.get("life", 0))
-	var label := ("%s" % str(fx.params.get("cost", ""))) if life == 0 else "%d life" % life
-	var a := _pay_question(ex, engine, entry, payer, "ward", "Ward: pay %s or your spell or ability is countered." % label, _can_pay(engine, payer, cost, life))
+	var parts := PackedStringArray()
+	if str(fx.params.get("cost", "")) != "":
+		parts.append(str(fx.params["cost"]))
+	if life > 0:
+		parts.append("%d life" % life)
+	var label := " and ".join(parts)
+	var ask := "Ward: pay %s or your spell or ability is countered." % label
+	if fx.params.has("by"):
+		ask = "%s: pay %s or your spell is countered." % [str(fx.params["by"]), label]
+	var a := _pay_question(ex, engine, entry, payer, "ward", ask, _can_pay(engine, payer, cost, life))
 	if a == "paused":
 		return
 	if a == "yes" and _pay(engine, payer, cost, life):
+		return
+	if fx.params.has("to"):
+		AbilityExecutor.StackEffects.countered_to(ex, engine, entry, sid, str(fx.params["to"]))
 		return
 	engine.counter_entry(sid)
 
@@ -351,6 +431,9 @@ static func _connive(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	engine.discard_card(pid, pick)
 	if nonland:
 		_counters(who, "+1/+1", 1)
+	## "Whenever a creature you control connives" (CR 701.50e)
+	if engine.triggers != null and who.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		engine.triggers.fire_object_event(engine, "CONNIVED", who, engine.triggers._ctx_for(engine, who))
 
 
 ## Learn (CR 701.48): with no sideboard, the rummage half: discard a card to draw one.
@@ -415,9 +498,13 @@ static func _manifest(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect)
 		if lib.is_empty():
 			break
 		var top_id := int(lib.object_ids[0])
+		engine.state.entering_face_down = true
 		var moved: GameObject = engine.state.zones.move(top_id, EngineEnums.ZoneId.BATTLEFIELD, pid)
+		engine.state.entering_face_down = false
 		if moved == null:
 			continue
+		## ("Manifest the top card of your library, then put two +1/+1 counters on it.")
+		entry.ctx["last_moved"] = moved.object_id
 		moved.face_down = true
 		moved.cast_mode = "cloak" if cloak else "manifest"
 		if cloak:

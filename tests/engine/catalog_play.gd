@@ -11,13 +11,23 @@ static func load_db(names: Array) -> CardDatabase:
 	var m := CatalogSource.Memory.new()
 	var f := FileAccess.open("res://data/scryfall/catalog.jsonl", FileAccess.READ)
 	var seen := {}
+	## (the names are looked up, not searched for one by one in all 35,000 lines)
+	var wanted := {}
+	for n in names:
+		wanted[str(n).replace("\"", "\\\"")] = true
 	while f != null and not f.eof_reached():
 		var raw := f.get_line()
 		var hit := false
-		for n in names:
-			if raw.contains("\"name\":\"%s" % n):
-				hit = true
+		var at := raw.find("\"name\":\"")
+		while at >= 0 and not hit:
+			var end := raw.find("\"", at + 8)
+			while end > 0 and raw[end - 1] == "\\":
+				end = raw.find("\"", end + 1)
+			if end < 0:
 				break
+			var called := raw.substr(at + 8, end - at - 8)
+			hit = wanted.has(called) or wanted.has(called.get_slice(" // ", 0))
+			at = raw.find("\"name\":\"", end)
 		if not hit:
 			continue
 		var r: Variant = JSON.parse_string(raw)
@@ -86,6 +96,7 @@ static func ability(obj: GameObject, kind: StringName = &"ACTIVATED", index: int
 static func activate(engine: RulesEngine, pid: int, obj: GameObject, ab: Ability, targets: Array = [], extra: Dictionary = {}) -> SubmitResult:
 	if ab == null:
 		var bad := SubmitResult.new()
+		bad.ok = false
 		bad.error = "no such ability"
 		return bad
 	var a := Fixtures.activate_ability(pid, obj.object_id, ab.ability_id)
@@ -102,6 +113,12 @@ static func _then_targets(engine: RulesEngine, pid: int, r: SubmitResult, target
 		t.extra = {auto_pay = true}
 		r = engine.submit(t)
 		i += 1
+	## Fewer targets than an "up to" spell has slots: the rest stay empty.
+	while r.ok and engine.state.mode == EngineEnums.EngineMode.CASTING and engine._cast_targets.size() < engine._cast_queries.size() \
+			and bool((engine._cast_queries[engine._cast_targets.size()] as Dictionary).get("optional", false)):
+		var none := Fixtures.choose_targets(pid, [TargetingManager.NO_TARGET])
+		none.extra = {auto_pay = true}
+		r = engine.submit(none)
 	return r
 
 
@@ -130,6 +147,47 @@ static func resolve(engine: RulesEngine, answer: Callable = Callable()) -> void:
 		if (engine.state.stack as MagicStack).is_empty():
 			break
 		engine.submit(Fixtures.pass_priority(int(engine.state.awaiting.get("player_id", engine.state.priority_player_id))))
+
+
+## Passes priority (and answers questions, see resolve) until the given step begins and its triggers have resolved.
+static func to_step(engine: RulesEngine, step: int, answer: Callable = Callable()) -> void:
+	for _i in 60:
+		resolve(engine, answer)
+		if engine.state.step == step:
+			return
+		engine.submit(Fixtures.pass_priority(int(engine.state.awaiting.get("player_id", engine.state.priority_player_id))))
+
+
+## The active player attacks with `attackers`; `blocks` is {attacker: blocker or [blockers]}. Plays on until `until` begins.
+static func combat(engine: RulesEngine, attackers: Array, blocks: Dictionary = {}, until: int = EngineEnums.Step.POSTCOMBAT_MAIN, answer: Callable = Callable()) -> String:
+	to_step(engine, EngineEnums.Step.DECLARE_ATTACKERS, answer)
+	var a := GameAction.new()
+	a.kind = GameAction.Kind.DECLARE_ATTACKERS
+	a.player_id = engine.state.active_player_id
+	a.extra = {attackers = attackers.map(func(o: GameObject) -> int: return o.object_id)}
+	var r := engine.submit(a)
+	if not r.ok:
+		return r.error
+	if until == EngineEnums.Step.DECLARE_ATTACKERS:
+		resolve(engine, answer)
+		return ""
+	to_step(engine, EngineEnums.Step.DECLARE_BLOCKERS, answer)
+	if not blocks.is_empty():
+		var by := {}
+		for k in blocks:
+			var who: Array = blocks[k] if blocks[k] is Array else [blocks[k]]
+			by[(k as GameObject).object_id] = who.map(func(o: GameObject) -> int: return o.object_id)
+		if int(engine.state.awaiting.get("player_id", -1)) == engine.state.active_player_id:
+			engine.submit(Fixtures.pass_priority(engine.state.active_player_id))
+		var b := GameAction.new()
+		b.kind = GameAction.Kind.DECLARE_BLOCKERS
+		b.player_id = 1 - engine.state.active_player_id
+		b.extra = {blockers = by}
+		r = engine.submit(b)
+		if not r.ok:
+			return r.error
+	to_step(engine, until, answer)
+	return ""
 
 
 static func count_in(engine: RulesEngine, zone: int, pid: int, card_name: String) -> int:

@@ -15,6 +15,22 @@ var unparsed: bool = false
 var granted: bool = false
 ## STATIC abilities: what they change while the permanent is on the battlefield (see LayerManager).
 var static_spec: Dictionary = {}
+## A triggered ability that lasts for a while and watches one permanent ("Whenever that creature deals combat damage this turn, ..."):
+## {controller}: whose it is, whoever controls the permanent (CR 603.7d).
+var watch: Dictionary = {}
+
+
+## A static ability that says `key`, while what it depends on ("as long as you control an artifact") holds for `src`.
+func speaks(src: GameObject, key: String) -> bool:
+	return static_spec.has(key) and stands(src)
+
+
+func stands(src: GameObject) -> bool:
+	var cond: Variant = static_spec.get("condition")
+	if src == null or src.game == null or not (cond is Dictionary) or (cond as Dictionary).is_empty():
+		return true
+	var gs: GameState = src.game.get_ref() as GameState
+	return gs == null or gs.layers == null or gs.layers.condition_met(gs, src, cond)
 
 
 func is_mana() -> bool:

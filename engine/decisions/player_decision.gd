@@ -20,6 +20,10 @@ var total: int = 0
 ## DISTRIBUTE: at most this many candidates may get anything (0 = no limit): "divided among one, two, or three targets".
 var max_targets: int = 0
 
+## "Choose a card name": the name of any card that fits name_filter is an answer, not only the candidates (NameEffects.named).
+var any_name: bool = false
+var name_filter: Dictionary = {}
+
 ## Text for the choice screen, keyed by str(candidate): {label, detail}.
 var info: Dictionary = {}
 

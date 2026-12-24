@@ -7,8 +7,10 @@ extends RefCounted
 ## doesn't know. An effect that asks the player something asks first and changes the game after: a paused effect
 ## runs again from its start once answered (answers are kept in entry.choices).
 
-const KINDS := ["AURA_ATTACH", "LIVING_WEAPON", "BEHOLD", "CLASH", "EMPOWER", "DOUBLE_PT", "HAND_TO_LIBRARY",
-	"REVEAL_UNTIL_PUT", "FLICKER", "DESTROY_ALL_POWER", "EMBLEM", "RETURN_CARD_CHOICE", "SACRIFICE_GREATEST",
+const AttachEffects := preload("res://engine/abilities/attach_effects.gd")
+
+const KINDS := ["AURA_ATTACH", "LIVING_WEAPON", "BEHOLD", "CLASH", "EMPOWER", "HAND_TO_LIBRARY",
+	"REVEAL_UNTIL_PUT", "FLICKER", "DESTROY_ALL_POWER", "EMBLEM", "WATCH", "RETURN_CARD_CHOICE", "SACRIFICE_GREATEST",
 	"PUT_FROM_HAND_ATTACKING", "RETURN_SELF_HAND", "EXILE_ALL", "DEMONSTRATE", "READ_AHEAD", "GIFT",
 	"SELF_EXILE_ON_RESOLVE", "SELF_SHUFFLE_ON_RESOLVE", "DISCARD_ANY_DRAW", "TAP_ATTACHED", "TUCK", "BOUNCE_ANY"]
 
@@ -30,8 +32,6 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			_clash(ex, engine, entry, source)
 		"EMPOWER":
 			empower(engine, entry.controller_id, str(fx.params.get("name", "Jace")), int(fx.params.get("n", 1)))
-		"DOUBLE_PT":
-			_double_pt(ex, engine, entry, source, fx)
 		"HAND_TO_LIBRARY":
 			_hand_to_library(ex, engine, entry, fx)
 		"REVEAL_UNTIL_PUT":
@@ -40,8 +40,13 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			_flicker(engine, entry, fx)
 		"DESTROY_ALL_POWER":
 			_destroy_all_power(engine, fx)
+		"WATCH":
+			_watch(engine, entry, source, fx)
 		"EMBLEM":
-			_emblem(engine, entry, fx)
+			if fx.params.has("texts"):
+				_emblem_of(ex, engine, entry, source, fx)
+			else:
+				_emblem(engine, entry, fx)
 		"RETURN_CARD_CHOICE":
 			_return_card_choice(ex, engine, entry, fx)
 		"SACRIFICE_GREATEST":
@@ -58,6 +63,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			_read_ahead(ex, engine, entry, source, fx)
 		"GIFT":
 			_gift(engine, entry, fx)
+			RulesEngine.Events.did(engine, entry.controller_id, "gift")
 		"SELF_SHUFFLE_ON_RESOLVE":
 			## A spell: "Shuffle ~ into its owner's library." as it finishes resolving (MagicStack); a permanent's own ability: now.
 			if source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD and entry.kind != StackEntry.Kind.SPELL:
@@ -72,6 +78,12 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				var gone: GameObject = engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
 				if gone != null:
 					entry.ctx["last_moved"] = gone.object_id
+			elif entry.kind != StackEntry.Kind.SPELL:
+				## "When ~ dies, target land becomes a Swamp. Exile ~.": the card in the graveyard
+				if source != null and source.zone == EngineEnums.ZoneId.GRAVEYARD:
+					var buried: GameObject = engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
+					if buried != null:
+						entry.ctx["last_moved"] = buried.object_id
 			else:
 				entry.ctx["exile_self"] = true
 				## "Exile ~ with three time counters on it." (MagicStack puts them on as it lands in exile)
@@ -120,6 +132,10 @@ static func _aura_attach(engine: RulesEngine, entry: StackEntry, source: GameObj
 		return
 	if idx >= 0 and idx < entry.targets.size():
 		host = engine.state.objects.get(int(entry.targets[idx]))
+	## ("Enchant creature card in a graveyard")
+	if host != null and source != null and host.zone == EngineEnums.ZoneId.GRAVEYARD and AttachEffects.at_home(source, host):
+		entry.ctx["aura_target"] = host.object_id
+		return
 	if host == null or host.zone != EngineEnums.ZoneId.BATTLEFIELD or (source != null and engine.protected_from(host, source)):
 		entry.ctx["aura_fizzle"] = true
 		return
@@ -152,7 +168,7 @@ static func _behold(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 	var options: Array = []
 	for oid in _bf_ids(engine):
 		var o: GameObject = engine.state.objects.get(oid)
-		if o != null and o.controller_id == pid and (engine.layers.has_subtype(engine.state, o, sub) or engine.has_keyword(o, "Changeling")):
+		if o != null and o.controller_id == pid and engine.layers.has_subtype(engine.state, o, sub):
 			var opt := ex._card_option(engine, o.object_id)
 			opt["label"] = "Choose %s (on the battlefield)" % str(opt.label)
 			options.append(opt)
@@ -221,6 +237,8 @@ static func _clash(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 	var clink := str(entry.ctx.get("_clash_link", ""))
 	if clink != "":
 		entry.choices[clink] = int(mv[me]) > int(mv[opp])
+	for clasher in [me, opp]:
+		RulesEngine.Events.did(engine, int(clasher), "clash", {"is": {"clash": true, "won": int(mv[clasher]) > int(mv[opp if clasher == me else me])}})
 	if int(mv[me]) > int(mv[opp]) and engine.triggers != null:
 		engine.triggers.fire_player_event(engine, "CLASH_WON", me)
 	if int(mv[opp]) > int(mv[me]) and engine.triggers != null:
@@ -257,24 +275,6 @@ static func empower(engine: RulesEngine, pid: int, walker: String, n: int) -> Ga
 
 
 # --- Double (CR 701.10) -------------------------------------------------------------------------------
-
-static func _double_pt(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
-	for o in ex._each(engine, entry, source, fx.params.get("each", {})):
-		var obj: GameObject = o
-		if not engine.is_creature_now(obj):
-			continue
-		var eff := ContinuousEffect.new()
-		eff.object_ids = [obj.object_id]
-		eff.source_id = source.object_id if source != null else 0
-		eff.controller_id = entry.controller_id
-		eff.timestamp = engine.state.next_timestamp
-		engine.state.next_timestamp += 1
-		eff.until_eot = true
-		## Doubling gives +X/+X where X is its current power (and toughness) (CR 701.10e).
-		eff.power = engine.power_of(obj)
-		eff.toughness = engine.toughness_of(obj)
-		engine.state.effects.append(eff)
-
 
 # --- Loyalty-ability effects --------------------------------------------------------------------------
 
@@ -354,7 +354,9 @@ static func _flicker(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) 
 	var gone: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
 	if gone == null:
 		return
-	engine.state.zones.move(gone.object_id, EngineEnums.ZoneId.BATTLEFIELD, entry.controller_id)
+	## ("under its owner's control", and "that creature" from here on is the one that came back)
+	var back: GameObject = engine.state.zones.move(gone.object_id, EngineEnums.ZoneId.BATTLEFIELD, gone.owner_id if bool(fx.params.get("owner", false)) else entry.controller_id)
+	entry.ctx["last_moved"] = back.object_id if back != null else 0
 
 
 static func _destroy_all_power(engine: RulesEngine, fx: AbilityEffect) -> void:
@@ -368,6 +370,60 @@ static func _destroy_all_power(engine: RulesEngine, fx: AbilityEffect) -> void:
 
 ## An emblem (CR 114) that says "Creatures you control get +N/+N and have <keywords>": a continuous effect that
 ## never ends.
+## "You get an emblem with '...'" (CR 114): an object in the command zone whose abilities work from there. It isn't a permanent, and nothing
+## removes it.
+static func _emblem_of(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var pids: Array = [entry.controller_id]
+	if fx.params.has("target"):
+		var i := int(fx.params["target"])
+		pids = [TargetingManager.decode_player(int(entry.targets[i]))] if i >= 0 and i < entry.targets.size() else []
+	elif fx.params.has("who"):
+		pids = ex._players_for(engine, entry, str(fx.params["who"]))
+	var text := "\n".join(PackedStringArray(fx.params["texts"]))
+	for pid in pids:
+		if int(pid) < 0 or int(pid) >= engine.state.players.size():
+			continue
+		var o := _ability_object(engine, int(pid), text, "Emblem", source)
+		engine.state.emblems.append({"player_id": int(pid), "text": text.replace("~", "this emblem"), "object_id": o.object_id})
+
+
+## An object that isn't a permanent, whose static and triggered abilities work: an emblem, or a trigger that lasts for a while.
+static func _ability_object(engine: RulesEngine, pid: int, text: String, called: String, source: GameObject) -> GameObject:
+	var def := OracleIr.emblem_def(text)
+	if source != null and source.definition is CardDefinition:
+		def.name = "%s (%s)" % [called, (source.definition as CardDefinition).name] if called != "" else (source.definition as CardDefinition).name
+	var o := GameObject.new()
+	o.object_id = engine.state.next_object_id
+	engine.state.next_object_id += 1
+	o.owner_id = pid
+	o.controller_id = pid
+	o.zone = EngineEnums.ZoneId.COMMAND
+	o.definition = def
+	o.timestamp = engine.state.next_timestamp
+	engine.state.next_timestamp += 1
+	o.game = weakref(engine.state)
+	if source != null:
+		o.chosen_type = source.chosen_type
+		o.chosen_color = source.chosen_color
+	engine.state.objects[o.object_id] = o
+	engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).emblem_ids.append(o.object_id)
+	engine.layers.forget_grants()
+	return o
+
+
+## "Whenever a creature dies this turn, ..." (CR 603.7): a triggered ability of the one who controls this, until it ends. "~" in what it
+## does is the card that made it (`watch_of`).
+static func _watch(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var text := str(fx.params["text"])
+	var o := _ability_object(engine, entry.controller_id, text, "", source)
+	o.marks["watch_of"] = entry.source_id if entry.object_id == 0 else entry.object_id
+	## ("When you next cast a creature spell this turn, ...": gone once it has triggered)
+	if bool(fx.params.get("once", false)):
+		o.marks["watch_once"] = true
+	var next_turn := str(fx.params.get("until", "")) == "UNTIL_YOUR_NEXT_TURN"
+	engine.state.watches.append({"object_id": o.object_id, "eot": not next_turn, "until_turn_of": entry.controller_id if next_turn else -1, "text": text})
+
+
 static func _emblem(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
 	var eff := ContinuousEffect.new()
 	eff.until_eot = false
@@ -466,7 +522,7 @@ static func _sacrifice_greatest(ex: AbilityExecutor, engine: RulesEngine, entry:
 			pick = int(ans.value)
 	var victim: GameObject = engine.state.objects.get(pick)
 	if victim != null and victim.zone == EngineEnums.ZoneId.BATTLEFIELD:
-		engine.state.zones.move(pick, EngineEnums.ZoneId.GRAVEYARD, victim.owner_id)
+		engine.state.zones.sacrifice(pick)
 
 
 # --- Pack tactics payoff, Angelic Destiny, Sunfall ------------------------------------------------------
@@ -497,7 +553,7 @@ static func _put_from_hand_attacking(ex: AbilityExecutor, engine: RulesEngine, e
 	var landed: GameObject = engine.state.zones.move(pick, EngineEnums.ZoneId.BATTLEFIELD, pid)
 	if landed == null:
 		return
-	landed.tapped = true
+	engine.land_tapped(landed)
 	if engine.state.combat is CombatState:
 		var cs := engine.state.combat as CombatState
 		cs.attacker_ids.append(landed.object_id)
@@ -523,14 +579,22 @@ static func _return_self_hand(engine: RulesEngine, entry: StackEntry, source: Ga
 
 static func _exile_all(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var n := 0
+	## "... until ~ leaves the battlefield": nothing is exiled when it has left already (CR 610.3)
+	var held := bool(fx.params.get("until_leaves", false))
+	if held and (source == null or source.zone != EngineEnums.ZoneId.BATTLEFIELD):
+		return
 	for o in ex._each(engine, entry, source, fx.params.get("query", {})):
 		var obj: GameObject = o
 		var token := obj.is_token
 		var gone: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
 		if gone != null or token:
 			n += 1
+		if held and gone != null and not token:
+			var linked: Array = engine.state.exile_links.get(source.object_id, [])
+			linked.append(gone.object_id)
+			engine.state.exile_links[source.object_id] = linked
 		## (Worldgorger Dragon: "return the exiled cards"; a token stays gone, CR 111.7)
-		if not token:
+		elif not token:
 			ex._remember_exiled(engine, entry, gone)
 	entry.ctx["exiled_count"] = n
 
@@ -539,11 +603,7 @@ static func _exile_all(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 
 ## "When you cast this spell, you may copy it. If you do, choose an opponent to also copy it."
 static func _demonstrate(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry) -> void:
-	var spell_id := int(entry.ctx.get("spell_stack_id", 0))
-	var spell: StackEntry = null
-	for e in (engine.state.stack as MagicStack).entries:
-		if (e as StackEntry).stack_id == spell_id:
-			spell = e
+	var spell := KeywordActions._cast_entry(engine, int(entry.ctx.get("spell_stack_id", 0)))
 	if spell == null:
 		return
 	var pid := entry.controller_id
@@ -563,33 +623,67 @@ static func _demonstrate(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 	copy_spell(engine, spell, pid)
 
 
-## Puts a copy of a spell on the stack under `controller` (CR 707.10), with targets picked for that player.
-static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int) -> StackEntry:
+## Puts a copy of a spell on the stack under `controller` (CR 707.10). It has the spell's targets; when new ones may be chosen a
+## person is asked as the copy resolves (AbilityExecutor._pick_copy_targets) and the bot's are picked here. `same_targets`: the card
+## doesn't say "You may choose new targets for the copy."
+static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int, same_targets: bool = false) -> StackEntry:
 	var obj: GameObject = engine.state.objects.get(spell.object_id)
 	var def := _def(obj)
+	## (a copy of a copy, or of an epic spell that's long gone: what it was is in ctx.copy_def)
+	if def == null and spell.ctx.get("copy_def") is CardDefinition:
+		def = spell.ctx["copy_def"]
+	if def == null:
+		def = engine.state.left_defs.get(spell.object_id) as CardDefinition
+	var first_id := spell.object_id if spell.object_id != 0 else spell.source_id
 	var copy := StackEntry.new()
 	copy.stack_id = engine.state.next_stack_id
 	engine.state.next_stack_id += 1
 	copy.kind = StackEntry.Kind.SPELL
 	copy.object_id = 0
-	copy.source_id = spell.object_id
+	copy.source_id = first_id
 	copy.controller_id = controller
 	copy.ability_id = spell.ability_id
 	copy.effects = spell.effects.duplicate()
 	copy.ctx = spell.ctx.duplicate()
 	copy.ctx["copy"] = true
+	copy.ctx["copy_def"] = def
+	## (the choices made for the spell - kicked, X, how it was cast - are copied too, CR 707.10: kept for a permanent spell's token)
+	if obj != null:
+		copy.ctx["copy_choices"] = {"kicked": obj.kicked, "x_paid": obj.x_paid, "marks": obj.marks.duplicate()}
+	copy.ctx.erase("targets_checked")
+	for stale in ["new_targets", "copy_old_targets", "copy_new_targets"]:
+		copy.ctx.erase(stale)
 	var sp: Ability = def.spell_ability() if def != null else null
-	if sp != null and engine.targeting != null:
+	var person := engine.interactive_seats.has(controller)
+	if (same_targets or person) and spell.targets.size() == spell.target_slots.size():
+		copy.targets = spell.targets.duplicate()
+		copy.target_slots = spell.target_slots.duplicate()
+		copy.ctx["new_targets"] = person and not same_targets
+	elif sp != null and engine.targeting != null:
 		var hostile := TargetingManager.effects_hostile(sp.effects)
-		for slot in sp.targets:
-			var tid := engine.targeting.auto_pick(engine, slot, spell.object_id, controller, TargetingManager.slot_hostile(slot, hostile), copy.targets)
+		## New targets: rather something no other copy of the spell (or the spell) is aimed at already - two of them on one creature
+		## would leave the later one without a legal target (CR 608.2b).
+		var taken: Array = spell.targets.duplicate()
+		for se in (engine.state.stack as MagicStack).entries:
+			if (se as StackEntry).source_id == spell.object_id:
+				taken.append_array((se as StackEntry).targets)
+		for slot in (spell.target_slots if not spell.target_slots.is_empty() else sp.targets):
+			var aim := TargetingManager.slot_hostile(slot, hostile)
+			var tid := engine.targeting.auto_pick(engine, slot, spell.object_id, controller, aim, copy.targets)
+			if taken.has(tid) and engine.state.objects.has(tid):
+				var other := engine.targeting.auto_pick(engine, slot, spell.object_id, controller, aim, copy.targets + taken)
+				## (but never one that's worse than sharing: the second Bolt doesn't go at your own face)
+				if other >= 0 and (TargetingManager.auto_score(engine, other, controller, aim) >= 0 or TargetingManager.auto_score(engine, tid, controller, aim) < 0):
+					tid = other
 			if tid < 0 and not bool((slot as Dictionary).get("optional", false)):
 				return null
 			copy.targets.append(tid)
+			copy.target_slots.append(slot)
 	(engine.state.stack as MagicStack).push(copy)
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, controller, {object_id = spell.object_id, stack_id = copy.stack_id, copy = true})
 	if engine.triggers != null:
 		engine.triggers.on_spell_copied(engine, obj, controller, copy.stack_id)
+		RulesEngine.Events.tell(engine, "EV_COPIED", {"player": controller, "objs": [obj] if obj != null else [], "ctx": {"spell_stack_id": copy.stack_id}})
 	return copy
 
 

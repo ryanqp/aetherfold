@@ -71,13 +71,18 @@ func _initialize() -> void:
 				rd._self_it = true
 				print("     mode %s %s" % ["ok " if rd._read_effects(btext) else "-- ", btext])
 		if dump:
-			for ab in def.abilities:
+			var all_abs: Array = []
+			for face in def.all_faces():
+				all_abs.append_array((face as CardDefinition).abilities)
+			for ab in all_abs:
 				var a := ab as Ability
 				print("     [%s] %s" % [str(a.kind), str(a.text)])
 				if not a.trigger.is_empty():
 					print("        trigger ", JSON.stringify(a.trigger))
 				if not a.restrictions.is_empty():
 					print("        restrictions ", JSON.stringify(a.restrictions))
+				if not a.targets.is_empty():
+					print("        targets ", JSON.stringify(a.targets))
 				if not a.static_spec.is_empty():
 					print("        static ", JSON.stringify(a.static_spec))
 				for fx in a.effects:

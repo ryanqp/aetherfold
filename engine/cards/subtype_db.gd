@@ -28,7 +28,7 @@ const NAMES: PackedStringArray = [
 	"Island", "Jace", "Jackal", "Jared", "Jaya", "Jellyfish", "Jem'Hadar", "Jeska", "Juggernaut", "Junk", "Kaito", "Kangaroo",
 	"Karn", "Kasmina", "Kavu", "Kaya", "Kelpien", "Kiora", "Kirin", "Kithkin", "Klingon", "Knight", "Kobold", "Kor", "Koth",
 	"Kraken", "Kree", "Kwejian", "Lair", "Lamia", "Lammasu", "Lander", "Lanthanite", "Leech", "Lemur", "Lesson", "Leviathan",
-	"Lhurgoyf", "Licid", "Liliana", "Lizard", "Lobster", "Locus", "Lolth", "Lukka", "Manticore", "Map", "Masticore", "Medusan",
+	"Lhurgoyf", "Licid", "Liliana", "Lizard", "Llama", "Lobster", "Locus", "Lolth", "Lukka", "Manticore", "Map", "Masticore", "Medusan",
 	"Melkotian", "Mercenary", "Merfolk", "Metathran", "Mine", "Minion", "Minotaur", "Minsc", "Mite", "Mole", "Monger", "Mongoose",
 	"Monk", "Monkey", "Moogle", "Moonfolk", "Mordenkainen", "Mount", "Mountain", "Mouse", "Mutagen", "Mutant", "Myr", "Mystic",
 	"Na'kuhl", "Nahiri", "Narset", "Nautilus", "Necron", "Nephilim", "Nightmare", "Nightstalker", "Niko", "Ninja", "Nissa",
@@ -57,7 +57,7 @@ const NOT_CREATURE_TYPES: PackedStringArray = [
 	"Attraction", "Blood", "Bobblehead", "Clue", "Equipment", "Food", "Fortification", "Gold", "Incubator", "Junk", "Lander", "Map",
 	"Mutagen", "Powerstone", "Shard", "Spacecraft", "Treasure", "Vehicle", "Aura", "Background", "Cartouche", "Case", "Class", "Curse",
 	"Role", "Room", "Rune", "Saga", "Shrine", "Cave", "Desert", "Forest", "Gate", "Island", "Lair", "Locus", "Mine", "Mountain", "Plains",
-	"Planet", "Power-Plant", "Sphere", "Swamp", "Tower", "Town", "Urza's", "Adventure", "Arcane", "Lesson", "Omen", "Trap", "Siege",
+	"Plan", "Planet", "Power-Plant", "Sphere", "Swamp", "Tower", "Town", "Urza's", "Adventure", "Arcane", "Lesson", "Omen", "Trap", "Siege",
 ]
 
 const IRREGULAR := {
@@ -94,3 +94,7 @@ static func _build() -> void:
 		_index[w] = IRREGULAR[w]
 	for n2 in NAMES:
 		_index[n2.to_lower()] = n2
+	## ("creatures you control of the chosen type", put this way by OracleIr._kinded: Query looks at what the source chose)
+	_index["chosenkind"] = "$chosen"
+	## ("creature that's a Wolf or a Werewolf": SplitWords.mixed)
+	_index["mixedkind"] = "$mixed"

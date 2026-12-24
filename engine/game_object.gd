@@ -10,11 +10,19 @@ var game: WeakRef = null
 var owner_id: int = 0
 var controller_id: int = 0
 var zone: int = EngineEnums.ZoneId.LIBRARY
-var definition = null
+var definition = null:
+	set(v):
+		definition = v
+		def_changes += 1
+## Goes up whenever any object is made or becomes something else: what LayerManager.board found then may no longer hold.
+static var def_changes: int = 0
 var timestamp: int = 0
 var linked_from: int = 0
 var face_id: int = 0
 var is_token: bool = false
+## A copy of a card or spell that isn't a card (CR 707.12, 722.3c: a prepared creature's spell, paradigm's copy): it's made in exile and
+## can only go to the stack; anywhere else it ceases to exist, or is a token on the battlefield (CR 707.10f).
+var spell_copy: bool = false
 var is_commander: bool = false
 var tapped: bool = false
 var summoned_this_turn: bool = false
@@ -24,7 +32,22 @@ var deathtouch_damage: bool = false
 var counters: Dictionary = {}
 var attachments: Array[int] = []
 ## Equipment: the creature this is attached to (0 = unattached). Checked for validity when read.
-var attached_to: int = 0
+var attached_to: int = 0:
+	set(v):
+		## An Aura, Equipment or Fortification gets a new timestamp when it becomes attached (CR 613.7e).
+		var was := attached_to
+		var st: GameState = game.get_ref() as GameState if v != was and game != null else null
+		attached_to = v
+		if st == null:
+			return
+		if v != 0:
+			timestamp = st.next_timestamp
+			st.next_timestamp += 1
+		if zone == EngineEnums.ZoneId.BATTLEFIELD and st.log != null:
+			if was != 0:
+				st.log.append(EngineEnums.EventType.UNATTACHED, controller_id, {object_id = object_id, host = was})
+			if v != 0:
+				st.log.append(EngineEnums.EventType.ATTACHED, controller_id, {object_id = object_id, host = v})
 ## "As ~ enters, choose a creature type" (Icon of Ancestry, Herald's Horn, ...).
 var chosen_type: String = ""
 ## "As ~ enters, choose a color other than green" (Thriving lands): the color its second mana ability makes.
@@ -81,17 +104,22 @@ var front_def = null
 ## The card's own definition while a copy effect makes it something else (Clone, CR 707): it's that card again once it leaves
 ## the battlefield (CR 400.7). null = not a copy.
 var printed_def = null
-## Layer 5 (CR 613.1e): the colors an effect set ("Target permanent becomes white until end of turn."), or null for its own.
+## The colors of what a stand-in stands in for (AbilityExecutor._stand_in), or null for its own.
 var color_override = null
 
 
-## Its colors now: an effect's (color_override) or the card's.
+## Its colors now (CR 613.1e, layer 5): the card's, changed by effects and permanents ("All creatures are black", LayerManager.colors).
 func colors_now() -> PackedStringArray:
 	if color_override is PackedStringArray:
 		return color_override
-	if definition is CardDefinition:
-		return (definition as CardDefinition).colors
-	return PackedStringArray()
+	## A face-down permanent is colorless (CR 708.2a).
+	var own := PackedStringArray()
+	if definition is CardDefinition and not (face_down and zone == EngineEnums.ZoneId.BATTLEFIELD):
+		own = (definition as CardDefinition).colors
+	var st: GameState = game.get_ref() as GameState if game != null else null
+	if st != null and st.layers != null and st.layers.colors_may_change(st):
+		return st.layers.colors(st, self, own)
+	return own
 ## The printing of this physical card from the player's deck list ({set, collector_number, scryfall_id}): only the art the table
 ## shows; the rules come from the card's Oracle text, whatever the printing. {} = the catalog's default printing.
 var printing: Dictionary = {}
@@ -107,6 +135,8 @@ var encoded: Array = []
 var merged: Array = []
 ## Turn this permanent was last declared as an attacker (boast, CR 702.142a).
 var attacked_turn: int = -1
+## The turn this permanent entered the battlefield ("target creature that entered this turn"); -1 before that.
+var entered_turn: int = -1
 ## {X} paid when the spell was cast (CR 107.3), mana spent on it (increment) and its colors (sunburst).
 var x_paid: int = 0
 var mana_spent: int = 0

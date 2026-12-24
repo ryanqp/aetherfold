@@ -6,8 +6,9 @@ extends RefCounted
 ## back transformed, protection from a chosen colour, and the like. AbilityExecutor hands these kinds here.
 
 const KINDS := ["GRAVE_CARD_MOVE", "ATTACHED_ACT", "RETURN_SELF_FROM_GY", "RETURN_EXILED", "TAP_OR_UNTAP", "FLIP_COIN",
-	"BLINK_TRANSFORM", "PROTECT_COLOR_CHOICE", "TOP_CARD_DECIDE", "PEEK_TOP", "PREVENT_NEXT_FROM_SOURCE", "GET_EXPERIENCE"]
+	"BLINK_TRANSFORM", "PROTECT_COLOR_CHOICE", "TOP_CARD_DECIDE", "PEEK_TOP", "GET_EXPERIENCE"]
 
+const AttachEffects = preload("res://engine/abilities/attach_effects.gd")
 const COLOR_NAMES := {"W": "White", "U": "Blue", "B": "Black", "R": "Red", "G": "Green"}
 
 
@@ -21,22 +22,27 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"GRAVE_CARD_MOVE":
 			_grave_card_move(ex, engine, entry, source, p)
 		"ATTACHED_ACT":
-			_attached_act(engine, source, str(p.get("act", "")))
+			var acted: GameObject = engine.state.objects.get(int(p["obj"]) if int(p.get("obj", 0)) != 0 else AttachEffects.host_of(entry, source))
+			if acted != null and acted.zone == EngineEnums.ZoneId.BATTLEFIELD:
+				entry.ctx["host_controller"] = acted.controller_id
+			_attached_act(engine, str(p.get("act", "")), int(p["obj"]) if int(p.get("obj", 0)) != 0 else AttachEffects.host_of(entry, source))
 		"RETURN_SELF_FROM_GY":
 			## "Return ~ from your graveyard to the battlefield [tapped]" / "... to your hand".
 			if source == null or source.zone != EngineEnums.ZoneId.GRAVEYARD:
 				return
 			var to := EngineEnums.ZoneId.HAND if str(p.get("to", "BATTLEFIELD")) == "HAND" else EngineEnums.ZoneId.BATTLEFIELD
-			var back: GameObject = engine.state.zones.move(source.object_id, to, source.owner_id)
+			var back: GameObject = engine.state.zones.move(source.object_id, to, entry.controller_id if bool(p.get("mine", false)) else source.owner_id)
+			if back != null:
+				entry.ctx["last_moved"] = back.object_id
 			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and bool(p.get("tapped", false)):
-				back.tapped = true
+				engine.land_tapped(back)
 			## "... with a finality counter on it" (CR 122.1g: if it would die, it's exiled instead)
 			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and bool(p.get("finality", false)):
 				back.counters["finality"] = 1
 			## "... with a +1/+1 counter on it"
 			if back != null and to == EngineEnums.ZoneId.BATTLEFIELD and str(p.get("counter", "")) != "":
 				var ck := str(p["counter"])
-				back.counters[ck] = int(back.counters.get(ck, 0)) + 1
+				engine.add_counters(back, ck, int(p.get("counter_n", 1)))
 		"RETURN_EXILED":
 			_return_exiled(engine, entry, source, str(p.get("to", "BATTLEFIELD")))
 		"TAP_OR_UNTAP":
@@ -46,6 +52,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			var won := engine.state.rng.randi_range(0, 1) == 1
 			entry.choices[str(p.get("link", "coin"))] = won
 			engine.state.log.append(EngineEnums.EventType.NOTE, entry.controller_id, {text = "Coin flip: %s." % ("won" if won else "lost")})
+			RulesEngine.Events.tell(engine, "EV_COIN", {"player": entry.controller_id, "is": {"won": won}})
 		"BLINK_TRANSFORM":
 			## A Saga's last chapter: "Exile ~, then return it to the battlefield transformed." Done in place: it turns to its back
 			## face as a new permanent (no counters, summoning sick, untapped).
@@ -66,44 +73,9 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, entry.controller_id)
 			if lib != null and not lib.is_empty():
 				engine.state.log.append(EngineEnums.EventType.NOTE, entry.controller_id, {text = "Top card of your library: %s." % ex._name_of(engine, int(lib.object_ids[0])), private_to = entry.controller_id})
-		"PREVENT_NEXT_FROM_SOURCE":
-			_prevent_next_from_source(ex, engine, entry, p)
+
 		"GET_EXPERIENCE":
 			engine.state.players[entry.controller_id].experience += int(p.get("n", 1))
-
-
-## Circle of Protection: "The next time a red source of your choice would deal damage to you this turn, prevent that damage."
-## The player picks a permanent or spell (of that colour); the bot picks the opponents' hardest hitter. One shield, used once.
-static func _prevent_next_from_source(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, p: Dictionary) -> void:
-	var pid := entry.controller_id
-	var color := str(p.get("color", ""))
-	var options: Array = []
-	var best := 0
-	var best_power := -1
-	var ids: Array = []
-	ids.append_array((engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) as Zone).object_ids)
-	for se in (engine.state.stack as MagicStack).entries:
-		if (se as StackEntry).stack_id != entry.stack_id and engine.state.objects.has((se as StackEntry).source_id):
-			ids.append((se as StackEntry).source_id)
-	for oid in ids:
-		var o: GameObject = engine.state.objects.get(int(oid))
-		if o == null or not (o.definition is CardDefinition) or options.any(func(x) -> bool: return int(x.value) == int(oid)):
-			continue
-		if color != "" and not o.colors_now().has(color):
-			continue
-		options.append(ex._card_option(engine, int(oid)))
-		if o.controller_id != pid and o.zone == EngineEnums.ZoneId.BATTLEFIELD and engine.is_creature_now(o) and engine.power_of(o) > best_power:
-			best_power = engine.power_of(o)
-			best = int(oid)
-	if options.is_empty():
-		return
-	var ans := ex._ask(engine, entry, pid, "cop_source", "Choose a source: the next damage it would deal to you this turn is prevented.", options, true)
-	if ans.s == "paused":
-		return
-	var pick := int(ans.value) if ans.s == "picked" else (best if ans.s == "auto" else 0)
-	if pick == 0:
-		return
-	engine.state.prevention.append({"to": "PLAYER", "player_id": pid, "n": -1, "source_id": pick, "once": true})
 
 
 static func _grave_card_move(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:
@@ -112,15 +84,23 @@ static func _grave_card_move(ex: AbilityExecutor, engine: RulesEngine, entry: St
 		return
 	match str(p.get("to", "EXILE")):
 		"EXILE":
-			ex._remember_exiled(engine, entry, engine.state.zones.move(card.object_id, EngineEnums.ZoneId.EXILE, card.owner_id))
+			var gone: GameObject = engine.state.zones.move(card.object_id, EngineEnums.ZoneId.EXILE, card.owner_id)
+			ex._remember_exiled(engine, entry, gone)
+			if gone != null:
+				entry.ctx["last_moved"] = gone.object_id
+			var put: Dictionary = p.get("counters", {})
+			for cn in put:
+				if gone != null:
+					gone.counters[str(cn)] = int(gone.counters.get(str(cn), 0)) + int(put[cn])
 		"HAND":
 			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.HAND, card.owner_id)
 		"BATTLEFIELD":
-			var back: GameObject = engine.state.zones.move(card.object_id, EngineEnums.ZoneId.BATTLEFIELD, card.owner_id)
-			if back != null and bool(p.get("under_my_control", false)):
-				back.controller_id = entry.controller_id
+			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.BATTLEFIELD, entry.controller_id if bool(p.get("under_my_control", false)) else card.owner_id)
 		"LIBRARY_TOP":
 			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.LIBRARY, card.owner_id)
+		"LIBRARY_SHUFFLE":
+			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.LIBRARY, card.owner_id)
+			engine.shuffle_library(card.owner_id)
 		"LIBRARY_BOTTOM":
 			var low: GameObject = engine.state.zones.move(card.object_id, EngineEnums.ZoneId.LIBRARY, card.owner_id)
 			if low != null:
@@ -128,10 +108,7 @@ static func _grave_card_move(ex: AbilityExecutor, engine: RulesEngine, entry: St
 
 
 ## "Regenerate / untap / tap / exile / destroy / sacrifice / return enchanted creature": the permanent this is attached to.
-static func _attached_act(engine: RulesEngine, source: GameObject, act: String) -> void:
-	if source == null:
-		return
-	var host_id := source.attached_to if source.attached_to != 0 else source.aura_host_left
+static func _attached_act(engine: RulesEngine, act: String, host_id: int) -> void:
 	var host: GameObject = engine.state.objects.get(host_id)
 	if host == null or host.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return
@@ -139,7 +116,7 @@ static func _attached_act(engine: RulesEngine, source: GameObject, act: String) 
 		"regenerate":
 			host.regen_shields += 1
 		"untap":
-			host.tapped = false
+			engine.untap(host)
 		"tap":
 			host.tapped = true
 		"exile":
@@ -147,7 +124,7 @@ static func _attached_act(engine: RulesEngine, source: GameObject, act: String) 
 		"destroy":
 			engine.destroy_permanent(host)
 		"sacrifice":
-			engine.state.zones.move(host.object_id, EngineEnums.ZoneId.GRAVEYARD, host.owner_id)
+			engine.state.zones.sacrifice(host.object_id)
 		"bounce":
 			engine.state.zones.move(host.object_id, EngineEnums.ZoneId.HAND, host.owner_id)
 	if engine.sba != null:
@@ -254,7 +231,7 @@ static func _move_top(engine: RulesEngine, card: GameObject, to: String, tapped:
 		"BATTLEFIELD":
 			var bo: GameObject = engine.state.zones.move(card.object_id, EngineEnums.ZoneId.BATTLEFIELD, pid)
 			if bo != null and tapped:
-				bo.tapped = true
+				engine.land_tapped(bo)
 		"GRAVEYARD":
 			engine.state.zones.move(card.object_id, EngineEnums.ZoneId.GRAVEYARD, pid)
 		"EXILE":

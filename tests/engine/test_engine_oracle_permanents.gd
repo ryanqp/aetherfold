@@ -75,7 +75,7 @@ func test_lord_boosts_other_dinosaurs_only() -> void:
 
 func test_unread_lines_shrink_when_read() -> void:
 	assert_true(db.unread_lines(db.definition_for("Test Egg Layer")).is_empty(), "everything on it is read")
-	assert_true(db.unread_lines(db.definition_for("Test Unsure")).is_empty(), "a half understood spell announces its unread sentence when it resolves instead")
+	assert_false(db.unread_lines(db.definition_for("Test Unsure")).is_empty(), "a half understood spell is listed too")
 
 
 func test_reveal_land_enters_untapped_only_with_a_matching_card_in_hand() -> void:
@@ -137,7 +137,10 @@ func test_discover_trigger_is_once_per_turn() -> void:
 	assert_true(ab != null, "discover trigger read")
 	assert_eq(str(ab.trigger.get("scope")), "ANY")
 	assert_true(bool(ab.trigger.get("once_per_turn", false)))
-	assert_eq(str(ab.effects[0].kind), "DISCOVER")
+	## ("you may discover X": asked first)
+	assert_eq(str(ab.effects[0].kind), "MAY")
+	assert_eq(str(ab.effects[1].kind), "DISCOVER")
+	assert_eq(str(ab.effects[1].params.get("if_link", "")), str(ab.effects[0].params.get("link", "-")))
 
 
 func test_monarch_and_destroy_either_type() -> void:

@@ -78,6 +78,48 @@ static func for_card(mana_cost: String, printed_cmc: int) -> ManaCost:
 	return c
 
 
+## This cost with `n` less generic mana and one less of each colour in `colored` ("{B}"), never below nothing (CR 118.7).
+func less(n: int, colored: String = "") -> ManaCost:
+	var c := duplicate_cost()
+	c.generic = maxi(0, c.generic - n)
+	if colored != "":
+		var off := ManaCost.parse(colored)
+		c.w = maxi(0, c.w - off.w)
+		c.u = maxi(0, c.u - off.u)
+		c.b = maxi(0, c.b - off.b)
+		c.r = maxi(0, c.r - off.r)
+		c.g = maxi(0, c.g - off.g)
+	return c
+
+
+## This cost reduced by a whole mana cost: each colored mana takes away one of its color, or a generic one when the cost asks for none
+## (CR 118.7c).
+func minus(off: ManaCost) -> ManaCost:
+	var c := duplicate_cost()
+	var spare := off.generic
+	var pips: Array = []
+	for k in ["w", "u", "b", "r", "g", "colorless"]:
+		for _i in int(off.get(k)):
+			pips.append([k])
+	for h in off.hybrid:
+		pips.append((h as Array).map(func(s: Variant) -> String: return str(s).to_lower()))
+	for pip in pips:
+		var hit := false
+		for k in pip:
+			if not hit and k in ["w", "u", "b", "r", "g", "colorless"] and int(c.get(k)) > 0:
+				c.set(k, int(c.get(k)) - 1)
+				hit = true
+		for hi in c.hybrid.size():
+			if not hit and (c.hybrid[hi] as Array).any(func(s: Variant) -> bool: return (pip as Array).has(str(s).to_lower())):
+				c.hybrid.remove_at(hi)
+				hit = true
+				break
+		if not hit:
+			spare += 1
+	c.generic = maxi(0, c.generic - spare)
+	return c
+
+
 func is_zero() -> bool:
 	return cmc() == 0 and hybrid.is_empty()
 

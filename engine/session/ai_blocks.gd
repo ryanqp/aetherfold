@@ -116,12 +116,53 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 
 	# 4. "~ must be blocked if able": a free creature has to block it, or the declaration is rejected.
 	for atk in attackers:
-		if out.has(atk.object_id) or not engine._printed_line(atk, "must be blocked if able"):
-			continue
-		for blk in _weakest_first(engine, _untapped_creatures(engine, defender_id)):
-			if not used.has(blk.object_id) and engine.can_block_attacker(blk.object_id, atk.object_id):
-				_assign(out, used, atk, [blk])
-				break
+		for who in engine.CombatRules.wanted_blockers(engine, atk):
+			var on_it: Array = out.get(atk.object_id, [])
+			var fits := func(b: GameObject) -> bool: return b != null and ((who as Dictionary).is_empty() or Query._matches(b, atk, who))
+			if on_it.any(func(i: Variant) -> bool: return fits.call(engine.state.objects.get(int(i)))):
+				continue
+			for blk in _weakest_first(engine, _untapped_creatures(engine, defender_id)):
+				if not used.has(blk.object_id) and fits.call(blk) and engine.can_block_attacker(blk.object_id, atk.object_id):
+					## (another blocker if it already has one)
+					used[blk.object_id] = true
+					out[atk.object_id] = on_it + [blk.object_id]
+					break
+	return _settled(engine, out, defender_id)
+
+
+## The blocks with the rules about how many creatures may block together heeded: enough of them for menace, one at most for "can't be
+## blocked by more than one creature", and never "can't block alone" by itself.
+static func _settled(engine: RulesEngine, out: Dictionary, defender_id: int) -> Dictionary:
+	var used := {}
+	for ids in out.values():
+		for i in ids:
+			used[int(i)] = true
+	for aid in out.keys():
+		var atk: GameObject = engine.state.objects.get(int(aid))
+		var ids: Array = out[aid]
+		if ids.size() > 1 and engine.single_blocker_only(atk):
+			ids = ids.slice(0, 1)
+		if not ids.is_empty() and ids.size() < engine.min_blockers(atk):
+			for blk in _weakest_first(engine, _untapped_creatures(engine, defender_id)):
+				if ids.size() < engine.min_blockers(atk) and not used.has(blk.object_id) and engine.can_block_attacker(blk.object_id, atk.object_id):
+					used[blk.object_id] = true
+					ids = ids + [blk.object_id]
+			if ids.size() < engine.min_blockers(atk):
+				ids = []
+		if ids.is_empty():
+			out.erase(aid)
+		else:
+			out[aid] = ids
+	## ("can't block unless at least two other creatures block")
+	var all_ids: Array = []
+	for b in out.values():
+		all_ids.append_array(b)
+	for aid2 in out.keys():
+		if (out[aid2] as Array).any(func(i: Variant) -> bool: return engine.CombatRules.lonely(engine, engine.state.objects.get(int(i)), all_ids, "block")):
+			out.erase(aid2)
+			return _settled(engine, out, defender_id) if not out.is_empty() else {}
+	if out.size() == 1 and (out.values()[0] as Array).size() == 1 and engine.CombatRules.has(engine, engine.state.objects.get(int((out.values()[0] as Array)[0])), "not_lone_blocker"):
+		return {}
 	return out
 
 

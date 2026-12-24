@@ -358,7 +358,14 @@ func test_channel_from_hand() -> void:
 	_mana(e, "{1}{G}")
 	var c := _card(e, "Test Channeler", EngineEnums.ZoneId.HAND)
 	var life := e.state.players[0].life
-	assert_true(_special(e, c, "hand_ability").ok, "channelled")
+	var channel: Ability = null
+	for ab in (c.definition as CardDefinition).abilities:
+		if (ab as Ability).restrictions.has("CHANNEL"):
+			channel = ab
+	assert_true(channel != null, "its channel ability is read")
+	var act := Fixtures.activate_ability(0, c.object_id, channel.ability_id)
+	act.extra = {auto_pay = true}
+	assert_true(e.submit(act).ok, "channelled")
 	_resolve(e)
 	assert_eq(e.state.players[0].life, life + 4, "gained 4")
 	assert_eq(e.state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, 0).size(), 1, "discarded")

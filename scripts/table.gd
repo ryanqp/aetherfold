@@ -3,6 +3,7 @@ extends Control
 const BUILD := 57
 const Mats := preload("res://engine/session/playmat_catalog.gd")
 const AiBlocks := preload("res://engine/session/ai_blocks.gd")
+const NameEffects := preload("res://engine/abilities/name_effects.gd")
 const SuperPlaymatScript := preload("res://scripts/playmat/super_playmat.gd")
 const LivingBattlefieldScript := preload("res://scripts/playmat/living_battlefield.gd")
 const MAT_STYLES := ["battlefield", "aether", "painted"]
@@ -159,6 +160,8 @@ var gameover_again: Button
 var _gameover_shown := false
 var _peer_left := false
 var _net_banner: Label
+var _big_note: Label
+var _big_note_fade: Tween
 
 func _ready() -> void:
 	clip_contents = true
@@ -321,7 +324,7 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 	session.as_seat(player_id, func() -> void:
 		match kind:
 			"pass":
-				session.pass_once()
+				session.pass_to_next_part()
 			"end_turn":
 				session.end_you_turn()
 			"attack":
@@ -331,12 +334,14 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 			"play":
 				var oid := int(payload.get("id", 0))
 				var zone := str(payload.get("zone", "hand"))
+				session.settle_for(oid)
 				if zone == "battlefield":
 					session.activate_auto(oid)
 				elif str(payload.get("kind", "")) == "land":
 					session.play_land(oid)
 				else:
 					session.cast_auto(player_id, oid)
+				session.last_error = session.plain_error(session.last_error, oid)
 	)
 	_notice_if_failed(player_id)
 	_refresh()
@@ -852,6 +857,9 @@ func _build_phase_track() -> Control:
 		elif key == "end":
 			chip.pressed.connect(_on_end_turn)
 			chip.tooltip_text = "End your turn."
+		elif key == "main1" or key == "main2":
+			chip.pressed.connect(_on_main_chip.bind(key))
+			chip.tooltip_text = "Go to this main phase, where you play lands, creatures and sorceries."
 		row.add_child(chip)
 		phase_chips[key] = chip
 	hint_label = Label.new()
@@ -2184,8 +2192,17 @@ func _short_cmd(player: Dictionary) -> String:
 func _set_pile(who: String, player: Dictionary) -> void:
 	var lib = pile_labels["%s_library" % who]
 	lib.text = str(player["library"])
-	pile_labels["%s_graveyard" % who].text = str(player["graveyard"])
-	pile_labels["%s_exile" % who].text = str(player["exile"])
+	## A star and gold on a pile that has a card you can play right now (flashback, "you may play that card this turn").
+	for key in ["graveyard", "exile"]:
+		var pile_btn: Control = pile_labels["%s_%s" % [who, key]]
+		var ready_now: bool = (player.get(key + "_cards", []) as Array).any(func(c) -> bool: return bool((c as Dictionary).get("playable", false)))
+		pile_btn.set("text", ("★ %s" if ready_now else "%s") % str(player[key]))
+		if pile_btn is Button:
+			for look in ["font_color", "font_hover_color"]:
+				if ready_now:
+					pile_btn.add_theme_color_override(look, PLAYABLE_GOLD)
+				else:
+					pile_btn.remove_theme_color_override(look)
 	var cmd_node = pile_labels["%s_command" % who]
 	if cmd_node is Button:
 		(cmd_node as Button).text = _short_cmd(player)
@@ -2471,7 +2488,7 @@ func _engine_play_card(card_id: String) -> void:
 	var before: Dictionary = b.find_card(card_id) if b != null else {}
 	var play_zone := str(before.get("zone", "hand"))
 	var play_kind := str(before.get("kind", ""))
-	if _is_guest() and play_kind != "land" and (play_zone == "hand" or play_zone == "command" or play_zone == "battlefield"):
+	if _is_guest() and (play_kind != "land" or bool(before.get("two_faces", false))) and (play_zone == "hand" or play_zone == "command" or play_zone == "battlefield"):
 		_client_net("menu", {"id": int(card_id)})
 		return
 	if _client_net("play", {id = int(card_id), zone = play_zone, kind = play_kind}):
@@ -2496,8 +2513,15 @@ func _engine_play_card(card_id: String) -> void:
 	var zone := str(before.get("zone", "hand"))
 	var is_land := str(before.get("kind", "")) == "land"
 	var r: SubmitResult
+	## Clicked in the upkeep or draw step: go to the main phase first, so the click just works.
+	if zone == "hand" or zone == "command":
+		session.settle_for(oid)
+		if session.draw_waiting() or session.engine.state.mode == EngineEnums.EngineMode.AWAITING_DECISION:
+			_refresh()
+			_say_big(session.plain_error("illegal timing", oid))
+			return
 	## More than one way to cast it, or something besides casting to do with it: let the player pick.
-	if not is_land and (zone == "hand" or zone == "command" or zone == "battlefield"):
+	if (not is_land or bool(before.get("two_faces", false))) and (zone == "hand" or zone == "command" or zone == "battlefield"):
 		var menu: Array = session.card_menu(oid)
 		var plain_only: bool = menu.size() == 1 and str((menu[0] as Dictionary).kind) == "cast" and (menu[0] as Dictionary).extra.is_empty()
 		## (an ability that can't be used right now is listed greyed out with the reason, so a menu with one is shown)
@@ -2519,7 +2543,7 @@ func _engine_play_card(card_id: String) -> void:
 	if r.ok and session.target_pending:
 		_refresh()
 		return
-	var msg := r.error if not r.ok else _play_ok_message(before, zone, is_land)
+	var msg: String = session.plain_error(r.error, oid) if not r.ok else _play_ok_message(before, zone, is_land)
 	if r.ok:
 		_tap_sfx("card")
 		var to_pos := _zone_anchor("Lands" if is_land else "Creatures")
@@ -2529,7 +2553,46 @@ func _engine_play_card(card_id: String) -> void:
 		)
 		return
 	_refresh()
-	_set_status(msg)
+	_say_big(msg)
+
+
+## Something you tried didn't work: said in the middle of the table for a few seconds, where it can't be missed.
+func _say_big(text: String) -> void:
+	_set_status(text)
+	if text == "":
+		return
+	if _big_note == null:
+		_big_note = Label.new()
+		_big_note.z_index = 90
+		_big_note.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_big_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_big_note.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		_big_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_big_note.add_theme_font_size_override("font_size", 22)
+		_big_note.add_theme_color_override("font_color", Color(1, 0.95, 0.78))
+		var box := StyleBoxFlat.new()
+		box.bg_color = Color(0.06, 0.05, 0.04, 0.94)
+		box.border_color = GOLD
+		box.set_border_width_all(2)
+		box.set_corner_radius_all(10)
+		box.set_content_margin_all(16)
+		_big_note.add_theme_stylebox_override("normal", box)
+		_big_note.anchor_left = 0.2
+		_big_note.anchor_right = 0.7
+		_big_note.anchor_top = 0.4
+		_big_note.anchor_bottom = 0.4
+		_big_note.grow_vertical = Control.GROW_DIRECTION_BOTH
+		add_child(_big_note)
+	_big_note.text = text
+	_big_note.modulate.a = 1.0
+	_big_note.visible = true
+	if _big_note_fade != null:
+		_big_note_fade.kill()
+	_big_note_fade = create_tween()
+	_big_note_fade.tween_interval(4.0)
+	_big_note_fade.tween_property(_big_note, "modulate:a", 0.0, 0.6)
+	_big_note_fade.tween_callback(_big_note.hide)
+
 
 func _play_ok_message(before: Dictionary, zone: String, is_land: bool) -> String:
 	var nm := str(before.get("name", "card"))
@@ -2694,6 +2757,31 @@ func _on_all_defend() -> void:
 	_confirm_blocks()
 
 
+## "Main 1" / "Main 2" in the turn bar: goes there when it is the next part of the turn, else says what comes first.
+func _on_main_chip(key: String) -> void:
+	if session == null or session.view == null:
+		return
+	var v = session.view
+	var track := str(v.turn_track)
+	if not bool(v.active_is_you):
+		_say_big("It's the rival's turn.")
+	elif track == key:
+		_say_big("You're already there: play cards with a gold border.")
+	elif key == "main1" and track in ["upkeep", "draw"]:
+		if session.draw_waiting():
+			_say_big("Draw your card first: click your deck (bottom right).")
+		else:
+			_on_next_phase()
+	elif key == "main1":
+		_say_big("Main 1 is over this turn.")
+	elif track == "combat" or (track == "main1" and not bool(v.can_attack)):
+		_on_next_phase()
+	elif track == "main1":
+		_say_big("Main 2 comes after combat. Press Attack first (you can attack with nothing).")
+	else:
+		_say_big("Main 1 comes first: press the green button." if track in ["upkeep", "draw"] else "Main 2 is over this turn.")
+
+
 ## The green button: step to the next part of the turn.
 func _on_next_phase() -> void:
 	if _mp_wait():
@@ -2713,6 +2801,10 @@ func _on_next_phase() -> void:
 		_confirm_attack()
 		return
 	var v = session.view
+	## Something is still waiting to happen: that comes first (the button says "Go on").
+	if bool(v.active_is_you) and bool(v.your_priority) and not v.stack.is_empty():
+		_on_next_stage()
+		return
 	if bool(v.active_is_you) and not session.draw_waiting() and str(v.turn_track) == "main1" and bool(v.can_attack):
 		_on_attack()
 		return
@@ -2728,9 +2820,11 @@ func _next_phase_label(v) -> String:
 	if bool(v.your_priority) and not v.stack.is_empty() and app_is_mp():
 		return "Pass priority ▶"
 	if not bool(v.active_is_you):
-		return "Rival's turn"
+		return "Go on ▶" if bool(v.your_priority) and not v.stack.is_empty() else "Rival's turn"
 	if session.draw_waiting():
 		return "Draw card ▶"
+	if bool(v.your_priority) and not v.stack.is_empty() and str(v.turn_track) not in ["upkeep", "draw"]:
+		return "Go on ▶"
 	match str(v.turn_track):
 		"upkeep":
 			return "Draw ▶"
@@ -2762,10 +2856,12 @@ func _on_next_stage() -> void:
 	if session.draw_waiting():
 		_on_click_library()
 		return
-	session.pass_once()
+	session.pass_to_next_part()
 	_refresh()
 	if session.engine != null and session.engine.is_over():
 		_set_status("Game over.")
+	else:
+		_set_status(str(session.view.prompt))
 
 func _client_net(kind: String, payload: Dictionary = {}) -> bool:
 
@@ -3311,12 +3407,36 @@ func _update_prompts() -> void:
 	_choice_dialog.docked = kind == "target"
 	if kind == "target" and _targeting.size() > (1 if _targeting.has("targeting") else 0):
 		sub = (sub + "\n" if sub != "" else "") + "Legal targets glow red on the table: click one there or here."
+	if bool(data.get("any_name", false)):
+		_choice_dialog.finder = _find_card_names.bind(data.get("name_filter", {}))
 	add_child(_choice_dialog)
 	_choice_dialog.show_choices(title, sub, options, cancel_text, faces)
 	_choice_dialog.option_hovered.connect(_on_dialog_option_hover)
 	_choice_dialog.option_unhovered.connect(_on_unhover_card)
 	_choice_dialog.picked.connect(_on_choice_picked.bind(kind))
 	_choice_dialog.cancelled.connect(_on_choice_cancelled.bind(kind))
+
+
+## "Choose a card name": the cards whose name has the typed text in it, the ones that start with it first.
+func _find_card_names(typed: String, filt: Dictionary) -> Array:
+	const MOST := 40
+	var want := typed.strip_edges().to_lower()
+	var starts: Array = []
+	var others: Array = []
+	for n in ScryfallCatalog.cards_by_name:
+		var at := str(n).find(want)
+		if at >= 0:
+			(starts if at == 0 else others).append(str(n))
+	starts.sort()
+	others.sort()
+	var out: Array = []
+	for n in starts + others:
+		var d := CardDefinition.from_catalog_row(ScryfallCatalog.cards_by_name[n])
+		if d != null and NameEffects.fits(d, filt) and not out.any(func(o: Dictionary) -> bool: return str(o["value"]) == d.name):
+			out.append({"value": d.name, "label": d.name, "detail": d.type_line})
+		if out.size() >= MOST:
+			break
+	return out
 
 
 func _on_dialog_option_hover(card: Dictionary) -> void:
@@ -4182,6 +4302,8 @@ func _finish_coin_mp() -> void:
 ## A guest clicked a card ("menu") or chose one of its ways to be played ("menu_pick"). Runs as the guest's seat.
 ## One plain way plays at once; several are sent to the guest as a pick screen, like the host's own table shows.
 func _net_card_menu(kind: String, oid: int, index: int, player_id: int) -> void:
+	if kind == "menu":
+		session.settle_for(oid)
 	var menu: Array = session.card_menu(oid)
 	if kind == "menu_pick":
 		if index >= 0 and index < menu.size():
@@ -4934,7 +5056,7 @@ func _pile_card(card: Dictionary, is_you: bool) -> Control:
 		pic.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		pic.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		b.add_child(pic)
-		b.tooltip_text = "Exiled face down (hideaway)."
+		b.tooltip_text = "Exiled face down: only the player who may look at it can see it."
 		return b
 	var face := _make_card_face(card, size)
 	face.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -4943,8 +5065,9 @@ func _pile_card(card: Dictionary, is_you: bool) -> Control:
 	b.mouse_entered.connect(_on_dialog_option_hover.bind(card.duplicate()))
 	b.mouse_exited.connect(_on_unhover_card)
 	var cid := str(card.get("id", ""))
-	var playable := false
-	if is_you and session != null and session.engine != null and not _is_guest():
+	## (a card of the rival's you may play - "exile the top card of target opponent's library. You may play it this turn" - glows too)
+	var playable: bool = bool(card.get("playable", false))
+	if is_you and not playable and session != null and session.engine != null and not _is_guest():
 		playable = session.can_use(int(cid))
 	var frame := Panel.new()
 	frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -4961,7 +5084,7 @@ func _pile_card(card: Dictionary, is_you: bool) -> Control:
 	b.add_child(frame)
 	if playable:
 		b.tooltip_text = "You can play this from here. Click to choose how."
-	if is_you:
+	if is_you or playable or _is_guest():
 		b.pressed.connect(_on_pile_card_clicked.bind(cid))
 	## Right-click: inspect it (and its menu, for your own cards).
 	b.gui_input.connect(_on_hand_chip_input.bind(cid))

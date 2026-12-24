@@ -1,5 +1,6 @@
 class_name CardEffects
 extends RefCounted
+const MoreEffects = preload("res://engine/abilities/more_effects.gd")
 
 ## Effects that more than one card needs but that don't fit AbilityExecutor's basic list: modal spells, optional
 ## payments, free casts from hand / library / exile, copy effects, riot, graveyard-exile riders.
@@ -7,7 +8,7 @@ extends RefCounted
 ## something asks first and changes the game after: a paused effect runs again from its start once answered.
 
 const KINDS := ["REVEAL_TOP_BRANCH", "DRAW_HAND_SIZE", "WHEEL_GREATEST", "CHOOSE_RANDOM_OPPONENT", "EACH_DAMAGES_CONTROLLER", "SWAP_LIFE_TOTALS", "FIGHT_PAIRS", "EACH_PLAYER_CHOOSES", "DESTROY_CHOSEN", "PERMIT_GRAVEYARD_CAST", "MODAL", "POWER_DAMAGE_EACH", "CAST_FREE_FROM_HAND", "PAY_OPTIONAL", "GRANT_FLASH",
-	"GAIN_KEYWORD_CHOICE", "BECOME_COPY", "EXILE_CARD", "GRAVEYARD_EXILED_WITH", "REVEAL_TOP_CAST_FREE",
+	"GAIN_KEYWORD_CHOICE", "BECOME_COPY", "COPY_PERMANENT", "EXILE_CARD", "GRAVEYARD_EXILED_WITH", "REVEAL_TOP_CAST_FREE",
 	"EXILE_TOP_EACH_CAST_FREE", "RIOT"]
 
 
@@ -27,11 +28,14 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				if pa >= 0 and pb >= 0 and pa != pb:
 					var la: int = engine.state.players[pa].life
 					var lb: int = engine.state.players[pb].life
-					engine.state.players[pa].life = lb
-					engine.state.players[pb].life = la
 					entry.ctx["life_diff"] = absi(la - lb)
-					engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, entry.controller_id, {to_player = pa, amount = la - lb})
-					engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, entry.controller_id, {to_player = pb, amount = lb - la})
+					## (each gains or loses the difference; when one of them can't gain life, neither changes: CR 119.7)
+					var low := pa if la < lb else pb
+					if la != lb and not ex.life_gain_blocked(engine, low):
+						var high := pb if low == pa else pa
+						engine.state.players[high].life -= absi(la - lb)
+						engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, entry.controller_id, {to_player = high, amount = absi(la - lb)})
+						engine.gain_life(low, absi(la - lb))
 					if engine.sba != null:
 						engine.sba.check(engine)
 		"REVEAL_TOP_BRANCH":
@@ -43,7 +47,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 					if (rtop.definition as CardDefinition).is_land():
 						var rland: GameObject = engine.state.zones.move(rtop.object_id, EngineEnums.ZoneId.BATTLEFIELD, entry.controller_id)
 						if rland != null and bool(fx.params.get("tapped", false)):
-							rland.tapped = true
+							engine.land_tapped(rland)
 					elif bool(fx.params.get("draw", false)):
 						engine.draw_card(entry.controller_id)
 					else:
@@ -122,6 +126,8 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			_gain_keyword_choice(ex, engine, entry, source, fx)
 		"BECOME_COPY":
 			_become_copy(ex, engine, entry, source, fx)
+		"COPY_PERMANENT":
+			_copy_permanent(ex, engine, entry, source, fx)
 		"EXILE_CARD":
 			_exile_card(ex, engine, entry, source, fx)
 		"GRAVEYARD_EXILED_WITH":
@@ -195,12 +201,141 @@ static func _each_player_chooses(ex: AbilityExecutor, engine: RulesEngine, entry
 	entry.ctx["chosen_ids"] = picked
 
 
+## "At the beginning of your next upkeep, <effects>" (CR 603.7): a delayed triggered ability with these effects. It keeps the targets and
+## what was done so far, for "that creature", "those cards", "that spell's mana value".
+static func later(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var load := IrLoader.new()
+	var abs: Array = load.from_dict({"abilities": [fx.params.get("ability", {})]})
+	if abs.is_empty():
+		return
+	var ctx := entry.ctx.duplicate(true)
+	for k in ["pick_slots", "picked_targets", "target_mvs", "still_if"]:
+		ctx.erase(k)
+	## (of what was answered, only what these effects depend on: a pick made then isn't an answer now)
+	var known := {}
+	for lfx in (abs[0] as Ability).effects:
+		for gate in ["if_link", "if_not_link"]:
+			var gl := str((lfx as AbilityEffect).params.get(gate, ""))
+			if gl != "" and entry.choices.has(gl):
+				known[gl] = entry.choices[gl]
+	var d := {"step": str(fx.params.get("step", "END")), "whose": str(fx.params.get("whose", "ANY")), "turn": engine.state.turn_number, "step_index": int(engine.state.step),
+		"controller": entry.controller_id, "object_id": entry.source_id, "effects": (abs[0] as Ability).effects, "ctx": ctx, "targets": entry.targets.duplicate(),
+		"choices": known, "this_turn": bool(fx.params.get("this_turn", false))}
+	if fx.params.has("who"):
+		var pids := ex._players_for(engine, entry, str(fx.params["who"]))
+		if pids.is_empty():
+			return
+		d["whose"] = "PLAYER"
+		d["whose_id"] = int(pids[0])
+	engine.state.delayed.append(d)
+
+
+## "Return that card / those cards / them to the battlefield under their owners' control": the cards this ability moved, if they're still
+## in the zone it put them in.
+static func return_moved(engine: RulesEngine, entry: StackEntry, _source: GameObject, fx: AbilityEffect) -> void:
+	var from := Query._zone_id(str(fx.params.get("from", "EXILE")))
+	var ids: Array = (entry.ctx.get("moved_ids", []) as Array).filter(func(i) -> bool: return engine.state.objects.has(int(i)) and (engine.state.objects[int(i)] as GameObject).zone == from)
+	if fx.params.has("of_slot"):
+		var gone := int(entry.targets[int(fx.params["of_slot"])]) if int(fx.params["of_slot"]) < entry.targets.size() else 0
+		ids = ids.filter(func(i) -> bool: return (engine.state.objects[int(i)] as GameObject).linked_from == gone)
+	elif bool(fx.params.get("one", false)) and ids.size() > 1:
+		ids = [ids[-1]]
+	for id in ids:
+		var o: GameObject = engine.state.objects[int(id)]
+		match str(fx.params.get("to", "HAND")):
+			"BATTLEFIELD":
+				var back: GameObject = engine.state.zones.move(o.object_id, EngineEnums.ZoneId.BATTLEFIELD, entry.controller_id if bool(fx.params.get("mine", false)) else o.owner_id)
+				if back == null:
+					continue
+				entry.ctx["last_moved"] = back.object_id
+				back.tapped = back.tapped or bool(fx.params.get("tapped", false))
+				var put: Dictionary = fx.params.get("counters", {})
+				for c in put:
+					back.counters[str(c)] = int(back.counters.get(str(c), 0)) + int(put[c])
+			"GRAVEYARD":
+				engine.state.zones.move(o.object_id, EngineEnums.ZoneId.GRAVEYARD, o.owner_id)
+			"BOTTOM":
+				engine.put_library_bottom(o.object_id, o.owner_id)
+			_:
+				engine.state.zones.move(o.object_id, EngineEnums.ZoneId.HAND, o.owner_id)
+
+
+## "You may put a land card from among the milled cards into your hand" (they can be found in whatever public zone they went to, CR
+## 701.17c), and "return a creature card from your graveyard to your hand", "exile two cards from your graveyard" with no target (`pool`).
+static func take_cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var pid := entry.controller_id
+	var to := str(fx.params.get("to", "HAND"))
+	var pool := str(fx.params.get("pool", "MILLED"))
+	var ids: Array = entry.ctx.get("milled", [])
+	if pool != "MILLED":
+		ids = []
+		for p in engine.state.players:
+			if pool == "ANY" or p.player_id == pid:
+				ids.append_array((engine.state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, p.player_id) as Zone).object_ids)
+	var legal: Array = []
+	for id in ids:
+		var o: GameObject = engine.state.objects.get(int(id))
+		if o != null and o.zone in [EngineEnums.ZoneId.GRAVEYARD, EngineEnums.ZoneId.EXILE] and Query._matches(o, source if source != null else o, fx.params.get("filter", {}) as Dictionary) \
+				and not (bool(fx.params.get("other", false)) and o.object_id == entry.source_id):
+			legal.append(o.object_id)
+	var picks: Array = []
+	var want := ex._value(engine, entry, source, fx.params.get("n", 1))
+	if bool(fx.params.get("all", false)):
+		picks = legal
+	elif bool(fx.params.get("random", false)):
+		while picks.size() < want and picks.size() < legal.size():
+			var left := legal.filter(func(l) -> bool: return not picks.has(l))
+			picks.append(left[engine.state.rng.randi_range(0, left.size() - 1)])
+	else:
+		var place := {"HAND": "put into your hand", "TOP": "put on top of your library", "BOTTOM": "put on the bottom of your library", "BATTLEFIELD": "put onto the battlefield", "EXILE": "exile"}
+		while picks.size() < want and picks.size() < legal.size():
+			var options: Array = []
+			var best := -1
+			var best_mv := -1
+			for id2 in legal:
+				if picks.has(id2):
+					continue
+				options.append(ex._card_option(engine, int(id2)))
+				var d := (engine.state.objects[id2] as GameObject).definition as CardDefinition
+				## (the rival takes its best card back, and exiles its worst)
+				var worth := 0 if d == null else (d.cmc if to != "EXILE" else 100 - d.cmc)
+				if worth > best_mv:
+					best_mv = worth
+					best = int(id2)
+			var ans := ex._ask(engine, entry, pid, "take_%d_%d" % [entry.cursor, picks.size()], "Choose a card to %s." % str(place.get(to, "")), options, bool(fx.params.get("may", false)))
+			if ans.s == "paused":
+				return
+			if ans.s == "declined":
+				break
+			picks.append(int(ans.value) if ans.s == "picked" else best)
+	var taken: Array = entry.ctx.get_or_add("milled_taken", [])
+	for pk in picks:
+		var card: GameObject = engine.state.objects.get(int(pk))
+		if card == null:
+			continue
+		if to == "BOTTOM":
+			engine.put_library_bottom(card.object_id, card.owner_id)
+			continue
+		var zone: int = {"HAND": EngineEnums.ZoneId.HAND, "TOP": EngineEnums.ZoneId.LIBRARY, "EXILE": EngineEnums.ZoneId.EXILE}.get(to, EngineEnums.ZoneId.BATTLEFIELD)
+		var moved: GameObject = engine.state.zones.move(card.object_id, zone, pid if to == "BATTLEFIELD" else card.owner_id)
+		if moved == null:
+			continue
+		if to == "TOP":
+			var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, card.owner_id)
+			lib.object_ids.erase(moved.object_id)
+			lib.object_ids.push_front(moved.object_id)
+		if bool(fx.params.get("tapped", false)):
+			engine.land_tapped(moved)
+		entry.ctx["last_moved"] = moved.object_id
+		taken.append(moved)
+
+
 # --- Modal spells (CR 700.2) ----------------------------------------------------------------------------
 
 ## "Choose one / three. You may choose the same mode more than once. If you control a commander, you may choose
 ## both instead." The modes are picked as the spell resolves (targets of a mode too), then run in printed order.
 static func _mode_used_this_turn(engine: RulesEngine, source: GameObject, mode_index: int) -> bool:
-	if source == null or int(source.marks.get("modes_used_turn", -1)) != engine.state.turn_number:
+	if source == null or (int(source.marks.get("modes_used_turn", -1)) != engine.state.turn_number and int(source.marks.get("modes_used_turn", -1)) != 0):
 		return false
 	return (source.marks.get("modes_used", []) as Array).has(mode_index)
 
@@ -210,6 +345,8 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 	var modes: Array = fx.params.get("modes", [])
 	if modes.is_empty():
 		return
+	## "Choose one that hasn't been chosen [this turn]": the modes taken before are out (Demonic Pact, Parapet Thrasher).
+	var no_again := bool(fx.params.get("no_repeat_turn", false)) or bool(fx.params.get("no_repeat", false))
 	var choose := mini(int(fx.params.get("choose", 1)), modes.size() if not bool(fx.params.get("repeat", false)) else 99)
 	## Escalate (CR 702.120): the number of modes was chosen, and paid for, as the spell was cast.
 	if entry.ctx.has("modes_n"):
@@ -226,6 +363,12 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				picks.append(int(i))
 		choose = 0
 		up_to = 0
+	## "If you control a Wizard as you cast ~, you may choose two instead" (as_cast: what was true then, RulesEngine._spell_extras)
+	if fx.params.get("more_if") is Dictionary and not entry.ctx.has("modes_n") and not entry.ctx.has("modes_fixed"):
+		var more_if: Dictionary = fx.params["more_if"]
+		if bool(entry.ctx["more_modes"]) if bool(more_if.get("cast", false)) and entry.ctx.has("more_modes") else ex._cond_holds(engine, entry, source, more_if["cond"]):
+			choose = mini(int(more_if.get("min", 1)), modes.size())
+			up_to = mini(int(more_if.n), modes.size())
 	var both := false
 	if bool(fx.params.get("both_if_commander", false)) and modes.size() == 2 and _controls_commander(engine, pid):
 		var yn := ex._ask_yes_no(engine, entry, pid, "both_modes", "You control a commander: choose both modes?")
@@ -241,15 +384,21 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			for i in modes.size():
 				if picks.has(i) and not bool(fx.params.get("repeat", false)):
 					continue
-				if bool(fx.params.get("no_repeat_turn", false)) and _mode_used_this_turn(engine, source, i):
+				if no_again and _mode_used_this_turn(engine, source, i):
 					continue
 				options.append({"value": i, "label": _short(str((modes[i] as Dictionary).get("text", "Mode"))), "detail": str((modes[i] as Dictionary).get("text", ""))})
 			if options.is_empty():
 				break
+			## "Choose one at random"
+			if bool(fx.params.get("random", false)):
+				if not entry.ctx.has("mode_rnd_%d" % n):
+					entry.ctx["mode_rnd_%d" % n] = int((options[engine.state.rng.randi_range(0, options.size() - 1)] as Dictionary).value)
+				picks.append(int(entry.ctx["mode_rnd_%d" % n]))
+				continue
 			var ans := ex._ask(engine, entry, pid, "mode_%d" % n, "Choose a mode (%d of %d)." % [n + 1, choose], options)
 			if ans.s == "paused":
 				return
-			picks.append(int(ans.value) if ans.s == "picked" else _auto_mode(modes, picks, bool(fx.params.get("repeat", false))))
+			picks.append(int(ans.value) if ans.s == "picked" else _auto_mode(modes, picks if not no_again else range(modes.size()).filter(func(mi: int) -> bool: return picks.has(mi) or _mode_used_this_turn(engine, source, mi)), bool(fx.params.get("repeat", false))))
 		## Further optional modes ("one or both", "one or more").
 		var extra_n := 0
 		while up_to > picks.size() and extra_n < 6:
@@ -260,21 +409,27 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 					more.append({"value": i2, "label": _short(str((modes[i2] as Dictionary).get("text", "Mode"))), "detail": str((modes[i2] as Dictionary).get("text", ""))})
 			if more.is_empty():
 				break
-			var ans2 := ex._ask(engine, entry, pid, "mode_more_%d" % extra_n, "Choose another mode? (%d chosen)" % picks.size(), more, true)
+			var ans2 := ex._ask(engine, entry, pid, "mode_more_%d" % extra_n, "Choose another mode? (%d chosen)" % picks.size() if not picks.is_empty() else "Choose a mode, or none.", more, true)
 			if ans2.s == "paused":
 				return
+			## (the rival takes a mode when none is chosen yet: "choose up to one")
+			if ans2.s == "auto" and picks.is_empty():
+				picks.append(_auto_mode(modes, picks, false))
+				continue
 			if ans2.s != "picked":
 				break
 			picks.append(int(ans2.value))
 		picks.sort()
 	## "Choose one that hasn't been chosen this turn" (Parapet Thrasher): remember which modes were taken.
-	if bool(fx.params.get("no_repeat_turn", false)) and source != null:
-		var used: Array = source.marks.get("modes_used", []) if int(source.marks.get("modes_used_turn", -1)) == engine.state.turn_number else []
+	if no_again and source != null:
+		## (turn 0 = for as long as it's on the battlefield)
+		var when := engine.state.turn_number if bool(fx.params.get("no_repeat_turn", false)) else 0
+		var used: Array = source.marks.get("modes_used", []) if int(source.marks.get("modes_used_turn", -1)) == when else []
 		for pk in picks:
 			if not used.has(int(pk)):
 				used.append(int(pk))
 		source.marks["modes_used"] = used
-		source.marks["modes_used_turn"] = engine.state.turn_number
+		source.marks["modes_used_turn"] = when
 	## Targets of each chosen mode.
 	var chosen_targets: Array = []
 	for k in picks.size():
@@ -287,6 +442,7 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			var legal: Array = engine.targeting.legal_ids(engine, spec, source.object_id if source != null else -1)
 			for taken in ids:
 				legal.erase(taken)
+			legal = legal.filter(func(lt: int) -> bool: return TargetingManager.fits_with(engine, spec, ids, lt))
 			if legal.is_empty():
 				ids.append(-1)
 				continue
@@ -300,11 +456,35 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 					best_score = sc
 					best = int(tid)
 				options2.append(_target_option(ex, engine, int(tid), pid))
-			var tans := ex._ask(engine, entry, pid, "mt_%d_%d" % [k, j], "Choose a target.", options2)
+			## ("up to one target ..." in a mode can be left empty)
+			var may_skip := bool(spec.get("optional", false))
+			var tans := ex._ask(engine, entry, pid, "mt_%d_%d" % [k, j], "Choose a target%s." % (" (or skip it)" if may_skip else ""), options2, may_skip)
 			if tans.s == "paused":
 				return
+			if tans.s == "declined" or (tans.s == "auto" and may_skip and best_score < 0):
+				ids.append(TargetingManager.NO_TARGET)
+				continue
 			ids.append(int(tans.value) if tans.s == "picked" else best)
 		chosen_targets.append(ids)
+	## The chosen modes take their place in the list right after this, each with its own targets, so a question halfway, "if you do" and
+	## the rest work as they do anywhere else.
+	var here := entry.effects[entry.cursor] as AbilityEffect if entry.cursor < entry.effects.size() else null
+	if here != null and str(here.kind) in ["MODAL", "ROLL_DIE"] and str(here.kind) == str(fx.kind if not fx.params.has("row") else &"ROLL_DIE"):
+		var list: Array = entry.effects.slice(0, entry.cursor + 1)
+		for k3 in picks.size():
+			var chosen_mode: Dictionary = modes[int(picks[k3])]
+			var its := _effects_of(chosen_mode)
+			var forget: Array = []
+			for f3 in its:
+				for key3 in ["link", "did_link"]:
+					if (f3 as AbilityEffect).params.has(key3):
+						forget.append(str((f3 as AbilityEffect).params[key3]))
+			list.append(MoreEffects.scope(chosen_targets[k3], chosen_mode.get("targets", []), forget))
+			list.append_array(its)
+		list.append(MoreEffects.scope(entry.targets, entry.target_slots))
+		list.append_array(entry.effects.slice(entry.cursor + 1))
+		entry.effects = list
+		return
 	## A mode's "you may ..." is asked now, before any mode runs (a question asked halfway would run the earlier effects twice when
 	## resolution picks up again).
 	for k1 in picks.size():
@@ -328,6 +508,7 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 	for k2 in picks.size():
 		var mode2: Dictionary = modes[int(picks[k2])]
 		entry.targets = (chosen_targets[k2] as Array).duplicate()
+		entry.ctx.erase("t_seen")
 		for raw in mode2.get("effects", []):
 			var d: Dictionary = raw
 			var f := AbilityEffect.new()
@@ -335,6 +516,7 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			f.params = (d.get("params", {}) as Dictionary).duplicate(true)
 			if str(f.kind) == "MAY" or not ex.gate_passes(engine, entry, source, f):
 				continue
+			ex._remember_targets(engine, entry)
 			ex._apply(engine, entry, source, f)
 	entry.targets = saved
 
@@ -445,7 +627,7 @@ static func _cast_free_from_hand(ex: AbilityExecutor, engine: RulesEngine, entry
 	if ans.s == "paused" or ans.s == "declined":
 		return
 	if ans.s == "picked":
-		engine.cast_free(pid, int(ans.value))
+		AbilityExecutor.PlayEffects.cast_asking(ex, engine, entry, pid, int(ans.value))
 		return
 	## The rival casts the most expensive card it can.
 	cands.sort_custom(func(a, b) -> bool: return (engine.state.objects[a].definition as CardDefinition).cmc > (engine.state.objects[b].definition as CardDefinition).cmc)
@@ -456,9 +638,219 @@ static func _cast_free_from_hand(ex: AbilityExecutor, engine: RulesEngine, entry
 
 ## "You may pay {G}. If you do, ...": records whether the cost was paid in entry.choices[link] for if_link effects.
 ## `who` names another payer: "... unless that player pays {1}" (Rhystic Study) asks the player the trigger is about.
+## "... unless that player sacrifices a creature or pays 3 life": the player picks one of `costs` they can pay, or doesn't pay. The link
+## holds when it was paid. For "each opponent ... unless they ...", everyone is asked in turn order; the ones who didn't pay are kept
+## for the effects that say "UNPAID" (AbilityExecutor._players_for).
+static func _pay_costs(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, fx: AbilityEffect, link: String) -> void:
+	var payers: Array = ex._players_for(engine, entry, str(fx.params.get("who", "CONTROLLER")))
+	var unpaid: Array = []
+	for raw in payers:
+		var pid := int(raw)
+		var got := _pay_one_of(ex, engine, entry, pid, fx, "%s_p%d" % [link, pid])
+		if got == "paused":
+			return
+		if got != "paid":
+			unpaid.append(pid)
+	entry.ctx["unpaid"] = unpaid
+	entry.choices[link] = not payers.is_empty() and unpaid.is_empty()
+	if engine.sba != null:
+		engine.sba.check(engine)
+
+
+## How many (or how much) a cost takes. "Pay life equal to ~'s power" depends on the permanent.
+static func _cost_n(engine: RulesEngine, source: GameObject, c: Dictionary) -> int:
+	if str(c.get("of", "")) == "SELF_POWER":
+		return maxi(0, engine.power_of(source)) if source != null else 0
+	return int(c.get("n", 1))
+
+
+## The cards a player could use for one of those costs ([] for mana, life and the like).
+static func _cost_cards(engine: RulesEngine, pid: int, source: GameObject, c: Dictionary) -> Array:
+	var zone: int = {"discard": EngineEnums.ZoneId.HAND, "put_top": EngineEnums.ZoneId.HAND, "exile_gy": EngineEnums.ZoneId.GRAVEYARD}.get(str(c["kind"]), EngineEnums.ZoneId.BATTLEFIELD)
+	var z: Zone = engine.state.zones.get_zone(zone, -1 if zone == EngineEnums.ZoneId.BATTLEFIELD else pid)
+	var out: Array = []
+	var q: Dictionary = c.get("query", {})
+	for oid in (z.object_ids if z != null else []):
+		var o: GameObject = engine.state.objects.get(oid)
+		if o == null or not (o.definition is CardDefinition) or (zone == EngineEnums.ZoneId.BATTLEFIELD and o.controller_id != pid and not bool(c.get("anyones", false))):
+			continue
+		if bool(c.get("other", false)) and source != null and o.object_id == source.object_id:
+			continue
+		if str(c["kind"]) == "tap" and o.tapped:
+			continue
+		if q.is_empty() or Query._matches(o, source if source != null else o, q):
+			out.append(o.object_id)
+	return out
+
+
+static func _pay_one_of(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, fx: AbilityEffect, key: String) -> String:
+	if entry.ctx.has(key + "_done"):
+		return str(entry.ctx[key + "_done"])
+	var source: GameObject = engine.state.objects.get(entry.source_id)
+	var ps: PlayerState = engine.state.players[pid]
+	var costs: Array = fx.params.get("costs", [])
+	var options: Array = []
+	var cards := {}
+	for i in costs.size():
+		var c: Dictionary = costs[i]
+		var n := _cost_n(engine, source, c)
+		var label := ""
+		match str(c["kind"]):
+			"mana":
+				if engine.can_afford(pid, ManaCost.parse(str(c["cost"]))):
+					label = "Pay %s" % str(c["cost"])
+			"life":
+				if ps.life >= n:
+					label = "Pay %d life (you have %d)" % [n, ps.life]
+			"energy":
+				if ps.energy >= n:
+					label = "Pay %s" % "{E}".repeat(n)
+			"damage":
+				label = "Take %d damage" % n
+			"poison":
+				label = "Get %d poison counter%s (you have %d)" % [n, "" if n == 1 else "s", ps.poison]
+			_:
+				cards[i] = _cost_cards(engine, pid, source, c)
+				if (cards[i] as Array).size() >= n:
+					label = "%s %s" % [{"sacrifice": "Sacrifice", "discard": "Discard", "exile_gy": "Exile from your graveyard:", "return": "Return to hand:", "exile": "Exile",
+						"tap": "Tap", "put_top": "Put on top of your library:", "counter": "Put %d -1/-1 counter(s) on" % int(c.get("counters", 1))}[str(c["kind"])], "%d of these" % n if n > 1 else "one"]
+		if label != "":
+			options.append({"value": i, "label": label})
+	if options.is_empty():
+		entry.ctx[key + "_done"] = "unpaid"
+		return "unpaid"
+	var name := ex._name_of(engine, entry.source_id)
+	var ans := ex._ask(engine, entry, pid, key, str(fx.params.get("prompt", "%s: pay to stop its effect? (or decline)" % name)), options, true)
+	if ans.s == "paused":
+		return "paused"
+	var pick := -1
+	if ans.s == "picked":
+		pick = int(ans.value)
+	elif ans.s == "auto":
+		pick = _bot_cost(engine, entry, pid, costs, options, cards, float(fx.params.get("stake", -1.0)))
+	if pick < 0:
+		entry.ctx[key + "_done"] = "unpaid"
+		return "unpaid"
+	var cost: Dictionary = costs[pick]
+	var need := _cost_n(engine, source, cost)
+	match str(cost["kind"]):
+		"poison":
+			ps.poison += need
+		"mana":
+			if not engine.pay_now(pid, ManaCost.parse(str(cost["cost"]))):
+				entry.ctx[key + "_done"] = "unpaid"
+				return "unpaid"
+		"energy":
+			ps.spend_energy(need)
+		"life":
+			var lf := AbilityEffect.new()
+			lf.kind = &"LOSE_LIFE"
+			lf.params = {"n": need, "who": "PID_%d" % pid}
+			ex._apply(engine, entry, source, lf)
+		"damage":
+			ex._damage_player(engine, entry, pid, need)
+		_:
+			var left: Array = (cards[pick] as Array).duplicate()
+			left.sort_custom(func(a, b) -> bool: return engine.kw._value_of(int(a)) < engine.kw._value_of(int(b)))
+			var chosen: Array = []
+			if bool(cost.get("random", false)):
+				engine.state.rng.shuffle(left)
+				chosen = left.slice(0, need)
+			while chosen.size() < need:
+				var opts: Array = []
+				for oid in left:
+					opts.append(ex._card_option(engine, int(oid)))
+				var which := ex._ask(engine, entry, pid, "%s_card%d" % [key, chosen.size()], "%s: which one?" % name, opts) if left.size() > 1 else {"s": "auto"}
+				if which.s == "paused":
+					return "paused"
+				var got := int(which.value) if which.s == "picked" else int(left[0])
+				chosen.append(got)
+				left.erase(got)
+			for oid2 in chosen:
+				var o: GameObject = engine.state.objects.get(int(oid2))
+				if o == null:
+					continue
+				match str(cost["kind"]):
+					"sacrifice":
+						ex.note_sacrificed(engine, entry, o)
+						engine.state.zones.sacrifice(o.object_id)
+					"discard":
+						engine.discard_card(pid, o.object_id)
+					"exile_gy", "exile":
+						var xo: GameObject = engine.state.zones.move(o.object_id, EngineEnums.ZoneId.EXILE, o.owner_id)
+						## (Wormfang Drake returns "the exiled card" later, CR 607.2a)
+						if xo != null and source != null:
+							var links: Array = engine.state.exile_links.get(source.object_id, [])
+							links.append(xo.object_id)
+							engine.state.exile_links[source.object_id] = links
+							xo.marks["exiled_with"] = source.object_id
+					"return":
+						engine.state.zones.move(o.object_id, EngineEnums.ZoneId.HAND, o.owner_id)
+					"tap":
+						o.tapped = true
+					"counter":
+						engine.add_counters(o, "-1/-1", int(cost.get("counters", 1)))
+					"put_top":
+						engine.state.zones.move(o.object_id, EngineEnums.ZoneId.LIBRARY, pid)
+	entry.ctx[key + "_done"] = "paid"
+	return "paid"
+
+
+## What the bot pays: the cheapest way, when it costs less than what happens otherwise. -1 = it doesn't pay.
+static func _bot_cost(engine: RulesEngine, entry: StackEntry, pid: int, costs: Array, options: Array, cards: Dictionary, known: float = -1.0) -> int:
+	## how bad not paying is, roughly, on the scale of KeywordRules._value_of
+	var stake := known if known >= 0.0 else 6.0
+	if known < 0.0 and entry.cursor + 1 < entry.effects.size() and entry.effects[entry.cursor + 1] is AbilityEffect:
+		var next := entry.effects[entry.cursor + 1] as AbilityEffect
+		var amount: Variant = next.params.get("n", 0)
+		if str(next.kind) in ["LOSE_LIFE", "DEAL_DAMAGE"] and not (amount is Dictionary):
+			stake = float(amount) * (2.0 if engine.state.players[pid].life > 10 else 5.0)
+		elif str(next.kind) in ["SACRIFICE", "TAP"] and bool(next.params.get("self", false)):
+			stake = float(engine.kw._value_of(entry.source_id)) * (1.0 if str(next.kind) == "SACRIFICE" else 0.4)
+	var best := -1
+	var best_price := stake
+	for o in options:
+		var c: Dictionary = costs[int(o.value)]
+		var n := float(_cost_n(engine, engine.state.objects.get(entry.source_id), c))
+		var price := 0.0
+		match str(c["kind"]):
+			"mana":
+				price = 1.0
+			"energy", "tap":
+				price = n
+			"poison":
+				price = n * 2.0
+				if engine.state.players[pid].poison + int(n) >= 10:
+					continue
+			"life", "damage":
+				price = n * (1.0 if engine.state.players[pid].life > 10 else 4.0)
+				if engine.state.players[pid].life <= int(n):
+					continue
+			_:
+				var vals: Array = (cards[int(o.value)] as Array).map(func(id) -> int:
+					var co: GameObject = engine.state.objects.get(int(id))
+					return 1 if co != null and co.is_token else maxi(3, engine.kw._value_of(int(id))))
+				vals.sort()
+				for i in int(n):
+					price += float(vals[i]) * (0.6 if str(c["kind"]) in ["discard", "return", "put_top"] else (0.2 if str(c["kind"]) == "exile_gy" else 1.0))
+		if price < best_price:
+			best_price = price
+			best = int(o.value)
+	return best
+
+
 static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
 	var pid := entry.controller_id
 	var link := str(fx.params.get("link", "paid"))
+	if fx.params.get("costs") is Array:
+		_pay_costs(ex, engine, entry, fx, link)
+		return
+	## ("You may sacrifice ~ and pay {2}": not when ~ isn't there any more)
+	if bool(fx.params.get("with_self", false)):
+		var here: GameObject = engine.state.objects.get(entry.source_id)
+		if here == null or here.zone != EngineEnums.ZoneId.BATTLEFIELD or here.controller_id != pid:
+			entry.choices[link] = false
+			return
 	var who := str(fx.params.get("who", ""))
 	if who != "":
 		var payers: Array = ex._players_for(engine, entry, who)
@@ -471,21 +863,37 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 		if fx.params.has("x"):
 			tax = ManaCost.new()
 			tax.generic = maxi(0, ex._value(engine, entry, engine.state.objects.get(entry.source_id), fx.params["x"]))
-		if not engine.can_afford(pid, tax):
+		## "... unless that player pays 3 life." (CR 119.4: only with that much life)
+		var tlife := int(fx.params.get("life", 0))
+		if not engine.can_afford(pid, tax) or engine.state.players[pid].life < tlife:
 			entry.choices[link] = false
 			return
 		var src_name := ex._name_of(engine, entry.source_id)
-		var tans := ex._ask_yes_no(engine, entry, pid, link + "_q", "Pay %s for %s? If you don't, %s gets its effect." % [tax.to_text(), src_name, engine.state.players[entry.controller_id].name])
+		var tprice := tax.to_text() if tlife == 0 else ("%d life" % tlife if tax.is_zero() else "%s and %d life" % [tax.to_text(), tlife])
+		var tans := ex._ask_yes_no(engine, entry, pid, link + "_q", "Pay %s for %s? If you don't, its effect happens (%s controls it)." % [tprice, src_name, engine.state.players[entry.controller_id].name])
 		if tans.s == "paused":
 			return
 		var tyes := true if tans.s == "auto" else bool(tans.value)
 		entry.choices[link] = tyes and engine.pay_now(pid, tax)
+		if bool(entry.choices[link]) and tlife > 0:
+			var tlf := AbilityEffect.new()
+			tlf.kind = &"LOSE_LIFE"
+			tlf.params = {"n": tlife, "who": who}
+			ex._apply(engine, entry, engine.state.objects.get(entry.source_id), tlf)
 		return
 	## Energy or life instead of mana: "you may pay {E}{E}" / "you may pay 2 life".
 	if fx.params.has("energy") or fx.params.has("life"):
 		var ps: PlayerState = engine.state.players[pid]
-		var energy := int(fx.params.get("energy", 0))
 		var psrc: GameObject = engine.state.objects.get(entry.source_id)
+		if fx.params.get("energy") is String:
+			_any_energy(ex, engine, entry, ps, link, str(fx.params["energy"]) == "SOME")
+			return
+		var energy := ex._value(engine, entry, psrc, fx.params.get("energy", 0))
+		## (an amount that comes to 0 is paid by saying yes)
+		if fx.params.get("energy") is Dictionary and energy <= 0:
+			entry.ctx["energy_paid"] = 0
+			entry.choices[link] = true
+			return
 		var life := ex._value(engine, entry, psrc, fx.params.get("life", 0))
 		if (energy > 0 and ps.energy < energy) or (fx.params.has("life") and ps.life < life):
 			entry.choices[link] = false
@@ -497,7 +905,8 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 		var pyes := true if pans.s == "auto" else bool(pans.value)
 		if pyes:
 			if energy > 0:
-				ps.energy -= energy
+				ps.spend_energy(energy)
+				entry.ctx["energy_paid"] = energy
 			else:
 				var lf := AbilityEffect.new()
 				lf.kind = &"LOSE_LIFE"
@@ -516,24 +925,32 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 		var oneed := maxi(1, int(oc.get("n", 1)))
 		var oq: Dictionary = (oc.get("query", {}) as Dictionary).duplicate()
 		var ocands: Array = []
-		var ozone := EngineEnums.ZoneId.BATTLEFIELD
-		if okind == "discard":
-			ozone = EngineEnums.ZoneId.HAND
-		elif okind == "exile_gy":
-			ozone = EngineEnums.ZoneId.GRAVEYARD
-		var oz: Zone = engine.state.zones.get_zone(ozone, -1 if ozone == EngineEnums.ZoneId.BATTLEFIELD else pid)
-		for ooid in (oz.object_ids if oz != null else []):
-			var oo: GameObject = engine.state.objects.get(ooid)
-			if oo == null or not (oo.definition is CardDefinition):
-				continue
-			if ozone == EngineEnums.ZoneId.BATTLEFIELD and oo.controller_id != pid:
-				continue
-			if bool(oc.get("other", false)) and osrc != null and oo.object_id == osrc.object_id:
-				continue
-			if not oq.is_empty() and not Query._matches(oo, osrc if osrc != null else oo, oq):
-				continue
-			ocands.append(oo.object_id)
-		if ocands.size() < oneed:
+		var ozones := {"discard": EngineEnums.ZoneId.HAND, "exile_gy": EngineEnums.ZoneId.GRAVEYARD}
+		var ozone: int = ozones.get(okind, EngineEnums.ZoneId.BATTLEFIELD)
+		## ("sacrifice an artifact or discard a card": either one, and how each card would be paid)
+		var way := {}
+		var either: Dictionary = oc.get("or", {})
+		for one in ([oc] if either.is_empty() else [oc, either]):
+			var onez: int = ozones.get(str(one["kind"]), EngineEnums.ZoneId.BATTLEFIELD)
+			var oneq: Dictionary = one.get("query", {})
+			var oz: Zone = engine.state.zones.get_zone(onez, -1 if onez == EngineEnums.ZoneId.BATTLEFIELD else pid)
+			for ooid in (oz.object_ids if oz != null else []):
+				var oo: GameObject = engine.state.objects.get(ooid)
+				if oo == null or not (oo.definition is CardDefinition):
+					continue
+				if onez == EngineEnums.ZoneId.BATTLEFIELD and oo.controller_id != pid:
+					continue
+				if str(one["kind"]) == "tap" and oo.tapped:
+					continue
+				if bool(one.get("other", false)) and osrc != null and oo.object_id == osrc.object_id:
+					continue
+				if not oneq.is_empty() and not Query._matches(oo, osrc if osrc != null else oo, oneq):
+					continue
+				ocands.append(oo.object_id)
+				way[oo.object_id] = str(one["kind"])
+		## ("you may pay {1} and discard a card": both or neither)
+		var omana := ManaCost.parse(str(fx.params.get("cost", "")))
+		if ocands.size() < oneed or (not omana.is_zero() and not engine.can_afford(pid, omana)):
 			entry.choices[link] = false
 			return
 		var opicked: Array = (entry.ctx.get(link + "_opt_picked", []) as Array).duplicate()
@@ -543,8 +960,13 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 			var oopts: Array = []
 			for oc_id in oleft:
 				oopts.append(ex._card_option(engine, int(oc_id)))
-			var overb := str({"sacrifice": "Sacrifice", "discard": "Discard", "exile_gy": "Exile from your graveyard"}.get(okind, "Pay with"))
-			var oans := ex._ask(engine, entry, pid, "%s_opt_%d" % [link, opicked.size()], "%s one for %s? (or decline)" % [overb, ex._name_of(engine, entry.source_id)], oopts, true)
+			var verbs := {"sacrifice": "Sacrifice", "discard": "Discard", "exile_gy": "Exile from your graveyard", "tap": "Tap"}
+			var overb := str(verbs.get(okind, "Pay with"))
+			if not either.is_empty():
+				overb = "%s (from the battlefield) or %s (from your hand)" % [overb, str(verbs.get(str(either["kind"]), "")).to_lower()] if okind == "sacrifice" \
+					else "%s (from your hand) or %s (from the battlefield)" % [overb, str(verbs.get(str(either["kind"]), "")).to_lower()]
+			var oans := ex._ask(engine, entry, pid, "%s_opt_%d" % [link, opicked.size()], "%s one%s for %s? (or decline)" % [overb, "" if omana.is_zero() else " and pay %s" % omana.to_text(),
+				ex._name_of(engine, entry.source_id)], oopts, true)
 			if oans.s == "paused":
 				entry.ctx[link + "_opt_picked"] = opicked
 				return
@@ -555,21 +977,26 @@ static func _pay_optional(ex: AbilityExecutor, engine: RulesEngine, entry: Stack
 		entry.ctx.erase(link + "_opt_picked")
 		for opid in opicked:
 			var po: GameObject = engine.state.objects.get(int(opid))
-			if po == null or po.zone != ozone:
+			if po == null or po.zone != (ozone if either.is_empty() else int(ozones.get(str(way.get(int(opid), "")), EngineEnums.ZoneId.BATTLEFIELD))):
 				entry.choices[link] = false
 				return
+		if not omana.is_zero() and not engine.pay_now(pid, omana):
+			entry.choices[link] = false
+			return
 		for opid2 in opicked:
 			var po2: GameObject = engine.state.objects.get(int(opid2))
-			match okind:
+			match str(way.get(int(opid2), okind)):
 				"sacrifice":
 					## ("When you do, ~ deals damage equal to that creature's power": the sacrificed creature's last power)
-					entry.ctx["sacrificed_power"] = engine.power_of(po2)
-					po2.marks["sacrificed"] = true
-					engine.state.zones.move(po2.object_id, EngineEnums.ZoneId.GRAVEYARD, po2.owner_id)
+					ex.note_sacrificed(engine, entry, po2)
+					engine.state.zones.sacrifice(po2.object_id)
 				"discard":
 					engine.discard_card(pid, po2.object_id)
+				"tap":
+					po2.tapped = true
 				"exile_gy":
-					engine.state.zones.move(po2.object_id, EngineEnums.ZoneId.EXILE, po2.owner_id)
+					var pxo: GameObject = engine.state.zones.move(po2.object_id, EngineEnums.ZoneId.EXILE, po2.owner_id)
+					entry.ctx["paid_card"] = pxo.object_id if pxo != null else 0
 		if engine.sba != null:
 			engine.sba.check(engine)
 		entry.choices[link] = true
@@ -714,6 +1141,60 @@ static func _become_copy(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 		engine.sba.check(engine)
 
 
+## "Each other creature you control becomes a copy of target creature until end of turn, except it isn't legendary." (CR 707.2): the
+## permanents named (AbilityExecutor._affected) take the copiable values of `of` - a target's number, "SELF", "TRIGGER_OBJECT" - with the
+## exceptions (OracleIr._copy_exceptions; `this_ability` keeps the ability this effect is from).
+static func _copy_permanent(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var ref: Variant = fx.params.get("of", 0)
+	var model := ex._object_ref(engine, entry, source, ref)
+	var values: CardDefinition = null
+	if model != null:
+		values = null if model.face_down else model.definition as CardDefinition
+	else:
+		## It's gone ("whenever a creature dies, ... becomes a copy of that creature"): what it was as it left (CR 608.2h).
+		var gone := 0
+		if str(ref) == "TRIGGER_OBJECT":
+			gone = int(entry.ctx.get("object_id", 0))
+		elif str(ref) == "SELF":
+			gone = entry.source_id
+		elif not (ref is String) and int(ref) >= 0 and int(ref) < entry.targets.size():
+			gone = int(entry.targets[int(ref)])
+		values = engine.state.left_defs.get(gone) as CardDefinition
+	if values == null:
+		return
+	for o0 in ex._affected(engine, entry, source, fx):
+		var o := o0 as GameObject
+		if (model != null and o.object_id == model.object_id) or o.face_down or not (o.definition is CardDefinition):
+			continue
+		var own := o.definition as CardDefinition
+		var copy := values.copy_def()
+		var spec: Dictionary = (fx.params.get("except", {}) as Dictionary).duplicate(true)
+		if str(spec.get("name", "")) == "~":
+			spec["name"] = own.name
+		ZoneManager.apply_copy_exceptions(copy, spec)
+		if bool(spec.get("this_ability", false)):
+			for a in own.abilities:
+				if a is Ability and str((a as Ability).ability_id) == str(entry.ability_id):
+					var others: Array = copy.abilities.filter(func(b) -> bool: return not (b is Ability) or str((b as Ability).ability_id) != str(entry.ability_id))
+					others.append(a)
+					copy.abilities = others
+					break
+		var lasts := str(fx.params.get("duration", ""))
+		if lasts == "":
+			o.marks.erase("copy_revert")
+		elif not o.marks.has("copy_revert"):
+			o.marks["copy_revert"] = own
+		o.marks.erase("copy_until")
+		if lasts == "UNTIL_YOUR_NEXT_TURN":
+			o.marks["copy_until"] = entry.controller_id
+		if o.printed_def == null:
+			o.printed_def = own
+		o.definition = copy
+		engine.state.log.append(EngineEnums.EventType.NOTE, entry.controller_id, {"text": "%s becomes a copy of %s." % [own.name, values.name]})
+	if engine.sba != null:
+		engine.sba.check(engine)
+
+
 ## Exile a card from a graveyard; remembers whether it was a creature card (Deathgorge Scavenger's riders).
 static func _exile_card(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var card := ex._object_ref(engine, entry, source, fx.params.get("target", 0))
@@ -788,7 +1269,7 @@ static func _reveal_top_cast_free(ex: AbilityExecutor, engine: RulesEngine, entr
 		var ans := ex._ask_yes_no(engine, entry, pid, "reveal_cast", "%s shares a creature type with one of yours. Cast it without paying its mana cost? (No puts it on the bottom of your library.)" % def.name, [top_id])
 		if ans.s == "paused":
 			return
-		if (ans.s == "auto" or bool(ans.value)) and engine.cast_free(pid, top_id):
+		if (ans.s == "auto" or bool(ans.value)) and AbilityExecutor.PlayEffects.cast_asking(ex, engine, entry, pid, top_id) != "no":
 			return
 	engine.put_library_bottom(top_id, pid)
 
@@ -818,8 +1299,8 @@ static func _exile_top_each_cast_free(ex: AbilityExecutor, engine: RulesEngine, 
 		var ans := ex._ask_yes_no(engine, entry, pid, "et_%d" % int(oid), "Cast %s without paying its mana cost?" % (c.definition as CardDefinition).name, [int(oid)])
 		if ans.s == "paused":
 			return
-		if ans.s == "auto" or bool(ans.value):
-			engine.cast_free(pid, int(oid))
+		if (ans.s == "auto" or bool(ans.value)) and AbilityExecutor.PlayEffects.cast_asking(ex, engine, entry, pid, int(oid)) == "paused":
+			return
 		done.append(oid)
 		entry.ctx["et_done"] = done
 
@@ -833,6 +1314,24 @@ static func _riot(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry) -
 	if ans.s == "paused":
 		return
 	if ans.s == "auto" or bool(ans.value):
-		obj.counters["+1/+1"] = int(obj.counters.get("+1/+1", 0)) + 1
+		engine.add_counters(obj, "+1/+1", 1)
 	else:
 		obj.granted_haste = true
+
+
+## "You may pay any amount of {E}" (at_least_one: "one or more {E}"): how much is the payer's choice; the bot pays it all.
+static func _any_energy(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, ps: PlayerState, link: String, at_least_one: bool) -> void:
+	var options: Array = []
+	for n in range(1 if at_least_one else 0, ps.energy + 1):
+		options.append({"value": n, "label": "Pay %d {E}" % n})
+	if options.is_empty() or (options.size() == 1 and not at_least_one):
+		entry.ctx["energy_paid"] = 0
+		entry.choices[link] = not at_least_one
+		return
+	var ans := ex._ask(engine, entry, ps.player_id, link + "_q", "Pay how much energy? (you have %d)" % ps.energy, options, at_least_one)
+	if ans.s == "paused":
+		return
+	var pays := ps.energy if ans.s == "auto" else (0 if ans.s == "declined" else int(ans.value))
+	ps.spend_energy(pays)
+	entry.ctx["energy_paid"] = pays
+	entry.choices[link] = pays > 0 or not at_least_one

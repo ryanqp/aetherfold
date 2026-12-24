@@ -15,6 +15,8 @@ var colorless: int = 0
 ## for the spell or ability being paid now; can_pay / pay count it only then, and spend it before unrestricted mana of its color.
 var restricted: Array = []
 var spend_ok: Callable = Callable()
+## The restricted mana spent since reset_spent(): [{"spec", "src"}], for mana that does something for the spell it pays for.
+var spent_specs: Array = []
 
 const CHANNELS := ["w", "u", "b", "r", "g", "colorless"]
 
@@ -98,6 +100,8 @@ func _relock(moved: Dictionary, before: Dictionary) -> void:
 			var take := mini(int(e.n), used)
 			e["n"] = int(e.n) - take
 			used -= take
+			if take > 0:
+				spent_specs.append({"spec": e.spec, "src": e.src})
 	if not moved.is_empty():
 		var keep: Array = []
 		for e2 in restricted:
@@ -146,6 +150,7 @@ func reset_spent() -> void:
 	spent_colors = {}
 	spent_total = 0
 	spent_amounts = {}
+	spent_specs = []
 
 
 func pay(cost: ManaCost) -> bool:

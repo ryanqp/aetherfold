@@ -59,16 +59,17 @@ func _initialize() -> void:
 			lines_total += 1
 			if not bool((st as Dictionary).read):
 				lines_unread += 1
-				bad.append(str((st as Dictionary).line))
+				bad.append(st)
 		if bad.is_empty():
 			clean += 1
 			continue
-		out.store_line("CARD|%s|%s|%s" % [def.name, def.type_line, "|".join(PackedStringArray(bad))])
-		for l in bad:
+		out.store_line("CARD|%s|%s|%s" % [def.name, def.type_line, "|".join(PackedStringArray(bad.map(func(b) -> String: return str((b as Dictionary).line))))])
+		for b in bad:
+			var l := str((b as Dictionary).line)
 			var key := RegEx.create_from_string("\\d+").sub(RegEx.create_from_string("\\{[^}]*\\}").sub(str(l), "{M}", true), "N", true)
 			freq[key] = int(freq.get(key, 0)) + 1
 			## Which piece of the line stops it: a trigger header, a cost, or one sentence (read in its place, not alone).
-			var piece := _failing_piece(def, str(l))
+			var piece := _failing_piece((b as Dictionary).get("face", def), l)
 			var pkey := _fold(piece)
 			pieces[pkey] = int(pieces.get(pkey, 0)) + 1
 			if not piece_example.has(pkey):
@@ -84,6 +85,9 @@ func _initialize() -> void:
 	for pk in pkeys:
 		out.store_line("%d	%s	[%s]" % [int(pieces[pk]), str(pk), str(piece_example[pk])])
 	out.store_line("TOTAL cards=%d clean=%d (%.1f%%) lines=%d unread=%d" % [cards, clean, 100.0 * clean / maxf(1.0, cards), lines_total, lines_unread])
+	## A slip of the reader: an ability it wrote that IrLoader turned down.
+	for le in OracleIr.load_errors.slice(0, 40):
+		printerr("REJECTED ", le)
 	out.close()
 	print("cards=%d clean=%d (%.1f%%) lines=%d unread=%d -> %s" % [cards, clean, 100.0 * clean / maxf(1.0, cards), lines_total, lines_unread, ProjectSettings.globalize_path(out_path)])
 	quit(0)

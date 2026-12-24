@@ -1,13 +1,24 @@
 class_name SbaManager
 extends RefCounted
 
+const Holding := preload("res://engine/layers/holding.gd")
+const AttachEffects := preload("res://engine/abilities/attach_effects.gd")
+
 func check(engine: RulesEngine) -> bool:
 	var st := engine.state
+	## State-based actions wait until a spell or ability has finished (CR 704.4): damage, then "that creature gets +0/+3" saves it.
+	if st.resolving > 0 or engine.asking():
+		return false
+	engine.tell_events()
 	_check_creatures(engine)
 	_check_planeswalkers(engine)
+	_check_roles(engine)
+	st.zones.check_spell_copies()
+	engine.tell_events()
 	_check_auras(engine)
-	_check_aura_control(engine)
+	Holding.settle(engine)
 	_check_sagas(engine)
+	KeywordActions.check_dungeons(engine)
 	if engine.kw != null:
 		engine.kw.update_speed()
 		engine.kw.sync_day_night()
@@ -16,6 +27,10 @@ func check(engine: RulesEngine) -> bool:
 	_check_life(st)
 	_check_commander_damage(st)
 	_check_legend(engine)
+	for p in st.players:
+		if p.lost and not p.loss_told:
+			p.loss_told = true
+			RulesEngine.Events.tell(engine, "EV_LOST", {"player": p.player_id})
 	_check_game_over(st)
 	return st.mode == EngineEnums.EngineMode.CHOOSING_SBA or st.ended
 
@@ -57,7 +72,8 @@ func _check_storied(engine: RulesEngine) -> void:
 			var def := o.definition as CardDefinition
 			if def.kw().has("storied"):
 				has_storied = true
-			if def.type_line.contains("Artifact") or def.type_line.contains("Saga") or def.type_line.contains("Legendary"):
+			var line := st.layers.line_now(st, o) if st.layers != null else def.type_line
+			if line.contains("Artifact") or line.contains("Saga") or line.contains("Legendary"):
 				count += 1
 		if has_storied and count >= 3:
 			p.enduring_story = true
@@ -126,7 +142,7 @@ func _check_creatures(engine: RulesEngine) -> void:
 			if engine.toughness_of(obj) <= 0:
 				st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 			else:
-				engine.destroy_permanent(obj)
+				engine.destroy_permanent(obj, true)
 
 
 func _check_life(st: GameState) -> void:
@@ -149,7 +165,7 @@ func _check_legend(engine: RulesEngine) -> void:
 		if obj == null or obj.definition == null or not (obj.definition is CardDefinition):
 			continue
 		var def := obj.definition as CardDefinition
-		if not def.type_line.contains("Legendary"):
+		if not (st.layers.line_now(st, obj) if st.layers != null else def.type_line).contains("Legendary"):
 			continue
 		var key := "%d|%s" % [obj.controller_id, def.name]
 		if not by_key.has(key):
@@ -197,6 +213,32 @@ func _check_planeswalkers(engine: RulesEngine) -> void:
 			st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 
 
+## CR 704.5y: of the Roles one player controls on the same permanent, only the newest stays.
+func _check_roles(engine: RulesEngine) -> void:
+	var st := engine.state
+	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bf == null:
+		return
+	var newest := {}
+	var extra: Array = []
+	for oid in bf.object_ids:
+		var o: GameObject = st.objects.get(oid)
+		if o == null or o.attached_to == 0 or not (o.definition is CardDefinition) or not Query._subtype_words((o.definition as CardDefinition).type_line).has("Role"):
+			continue
+		var key := "%d:%d" % [o.controller_id, o.attached_to]
+		if not newest.has(key):
+			newest[key] = o
+			continue
+		var other: GameObject = newest[key]
+		var o_newer := o.timestamp > other.timestamp or (o.timestamp == other.timestamp and o.object_id > other.object_id)
+		extra.append((other if o_newer else o).object_id)
+		if o_newer:
+			newest[key] = o
+	for xid in extra:
+		var gone: GameObject = st.objects.get(xid)
+		if gone != null:
+			st.zones.move(xid, EngineEnums.ZoneId.GRAVEYARD, gone.owner_id)
+
 ## CR 704.5m: an Aura that isn't attached to anything (what it enchanted left) goes to its owner's graveyard.
 ## It remembers what it was on, for "when enchanted creature dies" (Angelic Destiny).
 func _check_auras(engine: RulesEngine) -> void:
@@ -216,9 +258,15 @@ func _check_auras(engine: RulesEngine) -> void:
 				obj.attached_to = 0
 				obj.summoned_this_turn = false
 			continue
-		if not (obj.definition as CardDefinition).type_line.contains("Aura"):
+		## An Aura that an effect just put here: its controller is about to say what it goes on (AttachEffects.settle). If nobody will, the best.
+		if st.homeless.has(oid) and AttachEffects.settle_alone(engine, obj):
 			continue
-		if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		if not (obj.definition as CardDefinition).type_line.contains("Aura") and not obj.marks.has("as_aura"):
+			## Equipment on something it can't be on comes off and stays (CR 704.5n).
+			if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD and (obj.definition as CardDefinition).type_line.contains("Equipment") and not engine.attachment_ok(obj, host):
+				obj.attached_to = 0
+			continue
+		if host != null and AttachEffects.at_home(obj, host) and engine.attachment_ok(obj, host):
 			continue
 		## A Curse enchants a player (CR 303.4): legal while that player is in the game.
 		var cursed := TargetingManager.decode_player(obj.attached_to)
@@ -228,6 +276,21 @@ func _check_auras(engine: RulesEngine) -> void:
 		var moved: GameObject = st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 		if moved != null:
 			moved.aura_host_left = was_on
+			_follow_aura(st, int(oid), was_on, moved.object_id)
+
+
+## CR 400.7f: an Aura's ability that triggered as what it was on left the battlefield finds the card the Aura became ("When enchanted creature
+## dies, return ~ to its owner's hand."). Its trigger is on the stack by now; the Aura only fell off after.
+func _follow_aura(st: GameState, aura_id: int, host_id: int, card_id: int) -> void:
+	if not (st.stack is MagicStack):
+		return
+	for raw in (st.stack as MagicStack).entries:
+		var e: StackEntry = raw
+		if e.source_id != aura_id:
+			continue
+		var was: Variant = e.ctx.get("was")
+		if int(e.ctx.get("object_id", 0)) == host_id or (was is GameObject and (was as GameObject).object_id == host_id):
+			e.source_id = card_id
 
 
 ## CR 714.4: a Saga whose lore counters reached its final chapter, with no chapter ability of it still on the
@@ -253,7 +316,8 @@ func _check_sagas(engine: RulesEngine) -> void:
 				waiting = true
 				break
 		if not waiting:
-			st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
+			## CR 714.4: its controller sacrifices it.
+			st.zones.sacrifice(oid)
 
 
 ## "You can't lose the game and your opponents can't win the game." (Herald of Eternal Dawn, Platinum Angel).
@@ -261,43 +325,21 @@ func _cant_lose(st: GameState, p: PlayerState, key: String = "cant_lose") -> boo
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return false
-	for oid in bf.object_ids:
+	for oid in bf.sources():
 		var o: GameObject = st.objects.get(oid)
 		if o == null or o.controller_id != p.player_id or not (o.definition is CardDefinition):
 			continue
 		for a in (o.definition as CardDefinition).abilities:
 			var ab := a as Ability
-			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has(key):
+			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has(key) and _stands(st, o, ab.static_spec):
 				return true
 	return false
 
 
-## Control Magic and friends ("You control enchanted creature."): the Aura's controller controls what it enchants for as long as it
-## stays attached; when it goes, the permanent returns to its owner (CR 303.4e / 613.1b).
-func _check_aura_control(engine: RulesEngine) -> void:
-	var st := engine.state
-	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
-	if bf == null:
-		return
-	var holders := {}
-	for oid in bf.object_ids:
-		var aura: GameObject = st.objects.get(oid)
-		if aura == null or aura.attached_to == 0 or not (aura.definition is CardDefinition):
-			continue
-		if not (aura.definition as CardDefinition).oracle_text.to_lower().contains("you control enchanted "):
-			continue
-		var host: GameObject = st.objects.get(aura.attached_to)
-		if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD:
-			holders[host.object_id] = aura.controller_id
-	for oid in bf.object_ids:
-		var h: GameObject = st.objects.get(oid)
-		if h == null:
-			continue
-		if holders.has(h.object_id):
-			if h.controller_id != int(holders[h.object_id]):
-				h.controller_id = int(holders[h.object_id])
-				h.summoned_this_turn = true
-			h.marks["stolen_by_aura"] = true
-		elif bool(h.marks.get("stolen_by_aura", false)):
-			h.controller_id = h.owner_id
-			h.marks.erase("stolen_by_aura")
+## "As long as ~ is attached to a creature, you don't lose the game for having 0 or less life."
+func _stands(st: GameState, o: GameObject, spec: Dictionary) -> bool:
+	if not spec.has("condition"):
+		return true
+	var engine: RulesEngine = st.engine.get_ref() as RulesEngine if st.engine != null else null
+	return engine == null or engine.layers == null or engine.layers.condition_met(st, o, spec["condition"])
+

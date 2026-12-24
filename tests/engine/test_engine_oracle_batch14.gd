@@ -231,7 +231,7 @@ func test_snapcaster_gives_flashback() -> void:
 		return
 	Play.lands(engine, db, 0, "Mountain", 1)
 	var life := Play.life(engine, 1)
-	assert_eq(int(gy_bolt.marks.get("flashback_turn", -1)), engine.state.turn_number, "given flashback this turn")
+	assert_true(engine.kw.kw_of(gy_bolt).has("flashback"), "given flashback this turn")
 	var fr := Play.cast(engine, 0, gy_bolt, [TargetingManager.encode_player(1)], {"mode": "flashback"})
 	assert_true(fr.ok, "cast with flashback for its mana cost: %s" % fr.error)
 	Play.resolve(engine)

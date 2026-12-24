@@ -5,6 +5,13 @@ extends RefCounted
 ## emerge, morph, madness, miracle, suspend, rebound, convoke, delve, cycling, ninjutsu, crew, ward, phasing.
 ## Card data comes from CardDefinition.kw() (see KeywordLines). Everything here runs inside RulesEngine.
 
+const CastCosts = preload("res://engine/costs/cast_costs.gd")
+const Events = preload("res://engine/triggers/events.gd")
+const LentKeywords = preload("res://engine/keywords/lent_keywords.gd")
+const PlayEffects = preload("res://engine/abilities/play_effects.gd")
+const Lasting = preload("res://engine/layers/lasting.gd")
+const CREATURE_SLOT := {"id": 0, "kind": "PERMANENT", "count": 1, "query": {"type": "creature"}}
+
 ## The engine owns this object, so it holds the engine only weakly: a strong link back made a reference cycle that kept every
 ## finished game's objects alive (AUDIT-027).
 var _engine_ref: WeakRef
@@ -37,26 +44,20 @@ func kw_of(obj: GameObject) -> Dictionary:
 				var g: Dictionary = (sp as Dictionary)["grant_kw"]
 				for k in g.keys():
 					out[k] = g[k]
-	## "Creature spells you cast have convoke" (Dazzling Theater): a permanent lends a keyword to spells while they are cast.
+	## "Creature spells you cast have convoke", "Each creature card in your graveyard has unearth {2}{B}": what other cards give it.
 	if obj != null and obj.zone != EngineEnums.ZoneId.BATTLEFIELD and engine != null and engine.state != null and engine.state.zones != null:
-		var bfz: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
-		if bfz != null:
-			for boid in bfz.object_ids:
-				var bsrc: GameObject = engine.state.objects.get(boid)
-				if bsrc == null or not (bsrc.definition is CardDefinition):
-					continue
-				for ba in (bsrc.definition as CardDefinition).abilities:
-					var bab := ba as Ability
-					if bab != null and bab.kind == &"STATIC" and bab.static_spec.has("grant_spell_kw"):
-						var gs_spec: Dictionary = bab.static_spec["grant_spell_kw"]
-						if Query._matches(obj, bsrc, gs_spec.get("query", {}) as Dictionary):
-							out = out.duplicate()
-							out[str(gs_spec.get("keyword", ""))] = true
+		out = LentKeywords.add_to(engine, obj, out)
 	return out
 
 
 func _cost(text: String) -> ManaCost:
 	return ManaCost.parse(text)
+
+
+## The mana of a keyword's cost with what changes it ("Cycling abilities you activate cost {2} less to activate", "Flashback costs you
+## pay cost {2} less").
+func _kcost(pid: int, obj: GameObject, key: String, text: String) -> ManaCost:
+	return engine.changed_ability_cost(pid, obj, key, ManaCost.parse(text))
 
 
 func _zone_ids(zone_id: int, pid: int) -> Array:
@@ -77,6 +78,15 @@ func _is_creature(obj: GameObject) -> bool:
 ## Works out what it takes to cast `obj` with `extra` ({mode, kicks, kick_idx, sac_id, discard_id}).
 ## Returns {ok, error, cost (hybrid not yet resolved), mode, kicks, exile_ids, sac_id, discard_id, face_down}.
 func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
+	## (a modal double-faced card cast as its back face: everything goes by that face)
+	if str(extra.get("face", "")) == "back" and engine.show_back(obj):
+		var turned := _plan_face(pid, obj, extra)
+		engine.show_front(obj)
+		return turned
+	return _plan_face(pid, obj, extra)
+
+
+func _plan_face(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 	var def := _def(obj)
 	var out := {"ok": true, "error": "", "cost": ManaCost.new(), "mode": str(extra.get("mode", "")), "kicks": 0,
 		"exile_ids": [], "sac_id": 0, "discard_id": 0, "face_down": false, "life": 0, "from_zone": obj.zone}
@@ -84,9 +94,22 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 		out.ok = false
 		out.error = "no card"
 		return out
-	var kw := def.kw()
+	var kw := kw_of(obj)
 	var mode := str(out.mode)
 	var base: ManaCost = ManaCost.for_card(def.mana_cost, int(def.cmc))
+	## "You may play that card this turn, and mana of any type can be spent to cast it.": see PlayEffects.
+	var pm := {} if mode in GRAVEYARD_MODES or mode in EXILE_MODES else PlayEffects.allowed(engine, pid, obj)
+	if not pm.is_empty():
+		if bool(pm.get("free", false)) and mode != "":
+			return _fail(out, "it's cast without paying its mana cost, so not for another cost")
+		out["permit"] = pm
+		base = PlayEffects.price(pm, pid, base)
+		if bool(pm.get("life", false)):
+			if mode != "":
+				return _fail(out, "it's cast by paying life, so not for another cost")
+			out.life = int(def.cmc)
+			if engine.state.players[pid].life < int(def.cmc):
+				return _fail(out, "you don't have enough life")
 	match mode:
 		"flash_paid":
 			## "You may cast ~ as though it had flash if you pay {2} more to cast it." (Asinine Antics): the mana cost plus that.
@@ -96,12 +119,12 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 			base = base.duplicate_cost()
 			base.absorb(ManaCost.parse(extra_flash))
 		"flashback":
-			## (or flashback granted until end of turn, its cost equal to the card's mana cost: Snapcaster Mage)
-			var granted_fb := int(obj.marks.get("flashback_turn", -1)) == engine.state.turn_number
-			if (not kw.has("flashback") and not granted_fb) or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
+			if not kw.has("flashback") or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
 				return _fail(out, "can't flash this back")
-			if kw.has("flashback"):
-				base = _cost(str(kw.flashback))
+			base = _kcost(pid, obj, "flashback", str(kw.flashback))
+			_pay_key(pid, obj, kw, "flashback", extra, base, out)
+			if not bool(out.ok):
+				return out
 		"escape":
 			if not kw.has("escape") or obj.zone != EngineEnums.ZoneId.GRAVEYARD:
 				return _fail(out, "can't escape")
@@ -131,7 +154,7 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 		"dash":
 			if not kw.has("dash"):
 				return _fail(out, "no dash")
-			base = _cost(str(kw.dash))
+			base = _kcost(pid, obj, "dash", str(kw.dash))
 		"prowl":
 			if not kw.has("prowl") or not prowl_ready(pid, def):
 				return _fail(out, "prowl needs a matching creature to have hurt a player this turn")
@@ -141,10 +164,10 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 				return _fail(out, "no emerge")
 			var sac := int(extra.get("sac_id", 0))
 			if sac == 0:
-				sac = _best_emerge_sac(pid)
+				sac = _best_emerge_sac(pid, kw)
 			var victim := _obj(sac)
-			if victim == null or victim.controller_id != pid or not _is_creature(victim):
-				return _fail(out, "emerge needs a creature to sacrifice")
+			if victim == null or victim.controller_id != pid or not _emerge_ok(victim, kw):
+				return _fail(out, "emerge needs %s to sacrifice" % ("an " + str(kw.emerge_from) if kw.has("emerge_from") else "a creature"))
 			out.sac_id = sac
 			base = _cost(str(kw.emerge))
 			base.generic = maxi(0, base.generic - int(_def(victim).cmc if _def(victim) != null else 0))
@@ -157,6 +180,9 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 			if not kw.has("madness"):
 				return _fail(out, "no madness")
 			base = _cost(str(kw.madness))
+			_pay_key(pid, obj, kw, "madness", extra, base, out)
+			if not bool(out.ok):
+				return out
 		"miracle":
 			if not kw.has("miracle"):
 				return _fail(out, "no miracle")
@@ -176,6 +202,9 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 	if extra_modes > 0 and kw.has("escalate"):
 		for _e in extra_modes:
 			base.absorb(_cost(str(kw.escalate)))
+		_pay_key(pid, obj, kw, "escalate", extra, base, out, extra_modes)
+		if not bool(out.ok):
+			return out
 	out["escalate"] = extra_modes if kw.has("escalate") else 0
 	## Gift (CR 702.174): promising the gift is a choice made while casting; it costs nothing.
 	out["gift"] = bool(extra.get("gift", false)) and kw.has("gift")
@@ -186,7 +215,7 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 	if base.x > 0:
 		var per := base.x
 		base.x = 0
-		var want := int(extra.get("x", -1))
+		var want := int(out.get("x_fixed", extra.get("x", -1)))
 		var xv := want if want >= 0 else engine.max_x_for(pid, base, per)
 		base.generic += xv * per
 		out["x"] = xv
@@ -199,33 +228,57 @@ func plan(pid: int, obj: GameObject, extra: Dictionary) -> Dictionary:
 				base.absorb(mk)
 		elif kw.has("kicker"):
 			var kl: Array = kw.kicker
+			## (kick_idx -1: "Kicker {1}{G} and/or {2}{U}", both of them)
+			var both := int(extra.get("kick_idx", 0)) < 0 and kl.size() > 1
 			var idx := clampi(int(extra.get("kick_idx", 0)), 0, kl.size() - 1)
-			base.absorb(_cost(str(kl[idx])))
-			kicks = 1
+			var paid: Array = []
+			for ki in (kl.size() if both else 1):
+				var one := str(kl[ki if both else idx])
+				base.absorb(_cost(one))
+				paid.append(one)
+				if one == "":
+					_pay_key(pid, obj, kw, "kicker", extra, base, out)
+					if not bool(out.ok):
+						return out
+			kicks = paid.size()
+			out["kick_paid"] = paid
 		else:
 			kicks = 0
 	out.kicks = kicks
-	## "Reveal a Dinosaur card from your hand or pay {1}": revealing is free, so only pay when the hand has none.
-	if kw.has("reveal_or_pay"):
-		var rp: Dictionary = kw.reveal_or_pay
-		var have := false
-		for hid in _zone_ids(EngineEnums.ZoneId.HAND, pid):
-			var hc := _obj(int(hid))
-			if hc != null and hc.object_id != obj.object_id and _def(hc) != null and _def(hc).type_line.to_lower().contains(str(rp.type)):
-				have = true
-				break
-		if not have:
-			base.absorb(_cost(str(rp.cost)))
 	if obj.zone == EngineEnums.ZoneId.COMMAND:
 		var key := def.oracle_id if def.oracle_id != "" else def.name
 		var n := int(engine.state.players[pid].commander_cast_count.get(key, 0))
 		base.generic += n * engine.state.rules.commander_tax_step
+	## Strive: "This spell costs {1}{U} more to cast for each target beyond the first." (worked out again once the targets are chosen)
+	if def.kw().has("strive"):
+		for _st in engine.strive_extra(obj):
+			base.absorb(_cost(str(def.kw().strive)))
+	## "~ costs {2} less to cast if evidence was collected." (Bite Down on Crime)
+	if bool(out.get("evidence", false)) and kw.has("evidence_less"):
+		base.generic -= ManaCost.parse(str(kw.evidence_less)).generic
 	base.generic = maxi(0, base.generic - engine.cost_reduction(pid, obj))
 	var ctax: ManaCost = engine.colored_tax(pid, obj)
 	if ctax != null:
 		base.absorb(ctax)
-	out.cost = base
+	out.cost = PlayEffects.loosen(pm, base)
 	return out
+
+
+## The part of a keyword's cost that isn't mana ("Buyback—Discard two cards"), `times` over (replicate, squad, escalate).
+func _pay_key(pid: int, obj: GameObject, kw: Dictionary, key: String, extra: Dictionary, base: ManaCost, out: Dictionary, times: int = 1) -> void:
+	var paid: Dictionary = kw.get("paid", {})
+	if not paid.has(key):
+		return
+	for i in times:
+		CastCosts.plan_paid(self, pid, obj, paid[key], "%s%d_" % [key, i], extra, base, out)
+		if not bool(out.ok):
+			return
+
+
+## A keyword's cost as the menus show it: "{2}{R}", or "sacrifice a land".
+func _ct(kw: Dictionary, key: String) -> String:
+	var paid: Dictionary = kw.get("paid", {})
+	return "— " + str(paid[key].text) if paid.has(key) else str(kw.get(key, ""))
 
 
 func _fail(out: Dictionary, why: String) -> Dictionary:
@@ -265,7 +318,8 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 					_fail(out, "web-slinging needs a tapped creature to return")
 					return null
 				out["return_ids"] = [tapped_id]
-			var c := _cost(str((kw[key] as Dictionary).cost if kw[key] is Dictionary else kw[key]))
+			var c := _kcost(pid, obj, key, str((kw[key] as Dictionary).cost if kw[key] is Dictionary else kw[key]))
+			_pay_key(pid, obj, kw, key, extra, c, out)
 			return c
 		"surge":
 			if not kw.has("surge") or me.spells_this_turn.is_empty():
@@ -285,7 +339,9 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 			if not kw.has("freerunning") or not (me.combat_damagers_types.has("Assassin") or me.commander_hit_this_turn):
 				_fail(out, "freerunning needs an Assassin or your commander to have dealt combat damage to a player this turn")
 				return null
-			return _cost(str(kw.freerunning))
+			var frc := _cost(str(kw.freerunning))
+			_pay_key(pid, obj, kw, "freerunning", extra, frc, out)
+			return frc
 		"sneak":
 			if not kw.has("sneak"):
 				_fail(out, "no sneak")
@@ -353,7 +409,7 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 				return null
 			return ManaCost.for_card(def.other_half.mana_cost, def.other_half.cmc)
 		"adventure", "half":
-			if def.other_half == null or obj.zone != EngineEnums.ZoneId.HAND:
+			if def.other_half == null or not (obj.zone == EngineEnums.ZoneId.HAND or engine.can_play_from_exile(pid, obj)):
 				_fail(out, "no other half")
 				return null
 			return ManaCost.for_card(def.other_half.mana_cost, def.other_half.cmc)
@@ -368,7 +424,7 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 			if obj.zone != EngineEnums.ZoneId.EXILE or obj.exile_cast != "foretell" or obj.foretold_turn >= st.turn_number:
 				_fail(out, "a foretold card is cast on a later turn")
 				return null
-			return _cost(str(kw.get("foretell", def.mana_cost)))
+			return _cost(str(obj.marks.get("foretell_cost", kw.get("foretell", def.mana_cost))))
 		"plotted":
 			if obj.zone != EngineEnums.ZoneId.EXILE or obj.exile_cast != "plot" or obj.plotted_turn >= st.turn_number:
 				_fail(out, "a plotted card is cast on a later turn")
@@ -407,6 +463,20 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 				_fail(out, "you don't control a commander")
 				return null
 			return ManaCost.new()
+		"alt_cost":
+			## "You may return an Island you control to its owner's hand rather than pay ~'s mana cost" (CR 118.9)
+			var list: Array = kw.get("alt_cost", [])
+			if list.is_empty():
+				_fail(out, "no such cost")
+				return null
+			var ai := clampi(int(extra.get("alt_idx", 0)), 0, list.size() - 1)
+			var ac: Dictionary = list[ai]
+			if ac.has("condition") and not engine.layers.condition_met(st, obj, ac["condition"]):
+				_fail(out, "only if %s" % str(ac.when))
+				return null
+			var acb := ManaCost.new()
+			CastCosts.plan_paid(self, pid, obj, ac, "altc%d_" % ai, extra, acb, out)
+			return acb
 		"alt_pitch":
 			## Force of Will: exile a card of that color from your hand (and pay life) instead of the mana cost (CR 118.9).
 			if not kw.has("alt_pitch"):
@@ -453,13 +523,19 @@ func _alt_cost(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, m
 func _additional_costs(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary, extra: Dictionary, base: ManaCost, out: Dictionary) -> void:
 	for key in ["buyback", "entwine", "offspring"]:
 		if bool(extra.get(key, false)) and kw.has(key):
-			base.absorb(_cost(str(kw[key])))
+			base.absorb(_kcost(pid, obj, key, str(kw[key])))
+			_pay_key(pid, obj, kw, key, extra, base, out)
+			if not bool(out.ok):
+				return
 			out[key] = true
 	for key2 in ["replicate", "squad"]:
 		var n := int(extra.get(key2, 0))
 		if n > 0 and kw.has(key2):
 			for _i in n:
 				base.absorb(_cost(str(kw[key2])))
+			_pay_key(pid, obj, kw, key2, extra, base, out, n)
+			if not bool(out.ok):
+				return
 			out[key2] = n
 	## Spree (CR 702.172) and tiered (CR 702.183): each chosen mode's extra cost.
 	var picked: Array = extra.get("modes", [])
@@ -479,32 +555,22 @@ func _additional_costs(pid: int, obj: GameObject, def: CardDefinition, kw: Dicti
 		out["tap_ids"] = taps
 		out["conspire"] = true
 	if bool(extra.get("casualty", false)) and kw.has("casualty"):
-		var victim := int(extra.get("casualty_id", 0))
-		if victim == 0:
-			for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
-				var o := _obj(int(oid))
-				if o != null and o.controller_id == pid and _is_creature(o) and engine.power_of(o) >= int(kw.casualty) and (victim == 0 or _value_of(int(oid)) < _value_of(victim)):
-					victim = int(oid)
-		if victim == 0:
+		var victims := _creatures_of(pid).filter(func(c): return engine.power_of(c) >= int(kw.casualty)).map(func(c): return c.object_id)
+		if victims.is_empty():
 			_fail(out, "casualty needs a creature with power %d or more" % int(kw.casualty))
 			return
-		out["sac_ids"] = (out.get("sac_ids", []) as Array) + [victim]
+		victims.sort_custom(func(a, b) -> bool: return CastCosts.price(self, int(a), "sacrifice") < CastCosts.price(self, int(b), "sacrifice"))
+		out["sac_ids"] = (out.get("sac_ids", []) as Array) + choose_for(out, extra, "casualty", victims, 1, "sacrifice for casualty")
 		out["casualty"] = true
 	if bool(extra.get("bargain", false)) and kw.has("bargain"):
-		var bv := int(extra.get("bargain_id", 0))
-		if bv == 0:
-			for oid2 in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
-				var o2 := _obj(int(oid2))
-				if o2 != null and o2.controller_id == pid and _def(o2) != null and (o2.is_token or _def(o2).type_line.contains("Artifact") or _def(o2).type_line.contains("Enchantment")) \
-						and (bv == 0 or _value_of(int(oid2)) < _value_of(bv)):
-					bv = int(oid2)
-		if bv == 0:
+		var bait := CastCosts.pool(self, pid, obj, {"kind": "sacrifice", "query": {"any": [{"type": "artifact"}, {"type": "enchantment"}, {"token": true}]}}, out)
+		if bait.is_empty():
 			_fail(out, "bargain needs an artifact, enchantment or token to sacrifice")
 			return
-		out["sac_ids"] = (out.get("sac_ids", []) as Array) + [bv]
+		out["sac_ids"] = (out.get("sac_ids", []) as Array) + choose_for(out, extra, "bargain", bait, 1, "sacrifice for bargain")
 		out["bargain"] = true
 	if bool(extra.get("teamwork", false)) and kw.has("teamwork"):
-		var team := crew_creatures(pid, obj, int(kw.teamwork))
+		var team := crew_creatures(pid, obj, int(kw.teamwork), "teamwork")
 		if team.is_empty():
 			_fail(out, "teamwork needs creatures with total power %d" % int(kw.teamwork))
 			return
@@ -522,9 +588,12 @@ func _additional_costs(pid: int, obj: GameObject, def: CardDefinition, kw: Dicti
 		var sc := _obj(int(sid))
 		if sc == null or sc.zone != EngineEnums.ZoneId.HAND or _def(sc) == null or not _def(sc).kw().has("splice"):
 			continue
-		if not def.type_line.to_lower().contains(str(_def(sc).kw().splice.onto)):
+		if not _splice_fits(def, _def(sc)):
 			continue
 		base.absorb(_cost(str(_def(sc).kw().splice.cost)))
+		_pay_key(pid, sc, _def(sc).kw(), "splice", extra, base, out)
+		if not bool(out.ok):
+			return
 		out["splice"] = (out.get("splice", []) as Array) + [int(sid)]
 	## Waterbend (CR 701.67): "as an additional cost, [you may] waterbend {N}" adds N generic; artifacts and
 	## creatures can be tapped for up to N of it (see cover()).
@@ -533,114 +602,25 @@ func _additional_costs(pid: int, obj: GameObject, def: CardDefinition, kw: Dicti
 		if not bool(wbc.optional) or bool(extra.get("waterbend", false)):
 			base.generic += int(wbc.n)
 			out["waterbend"] = int(wbc.n)
-	## "Sacrifice a creature or pay {3}{B}" / "Discard a card or pay {1}" (CR 118.8): the mana unless this cast option sacrifices /
-	## discards instead (extra.or_pay_alt; see cast_options).
-	for opk in ["or_pay_sacrifice", "or_pay_discard"]:
-		if not kw.has(opk):
-			continue
-		var opd: Dictionary = kw[opk]
-		if not bool(extra.get("or_pay_alt", false)):
-			base.absorb(_cost(str(opd.cost)))
-			continue
-		if opk == "or_pay_sacrifice":
-			var spool: Array = []
-			for soid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
-				var so := _obj(int(soid))
-				for sw in str(opd.what).split(" or "):
-					if so != null and so.controller_id == pid and _def(so) != null and _matches_word(so, str(sw).strip_edges()) and not spool.has(int(soid)):
-						spool.append(int(soid))
-			spool.sort_custom(func(a, b) -> bool: return _value_of(int(a)) < _value_of(int(b)))
-			if spool.is_empty():
-				_fail(out, "needs a %s to sacrifice" % str(opd.what))
-				return
-			out["sac_ids"] = (out.get("sac_ids", []) as Array) + [spool[0]]
-		else:
-			var dd0 := _worst_in_hand(pid, obj.object_id, out.get("discard_ids", []))
-			if dd0 == 0:
-				_fail(out, "needs a card to discard")
-				return
-			out["discard_ids"] = (out.get("discard_ids", []) as Array) + [dd0]
-	## Printed additional costs.
-	if kw.has("additional_sacrifice"):
-		var what := str(kw.additional_sacrifice.what)
-		var need := int(kw.additional_sacrifice.n)
-		var pool: Array = []
-		for oid3 in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
-			var o3 := _obj(int(oid3))
-			if o3 != null and o3.controller_id == pid and _def(o3) != null and _matches_word(o3, what):
-				pool.append(int(oid3))
-		pool.sort_custom(func(a, b) -> bool: return _value_of(int(a)) < _value_of(int(b)))
-		if pool.size() < need:
-			_fail(out, "needs %s %s to sacrifice" % [str(need), what])
-			return
-		out["sac_ids"] = (out.get("sac_ids", []) as Array) + pool.slice(0, need)
-	if kw.has("additional_discard"):
-		var ds: Array = []
-		for _j in int(kw.additional_discard.n):
-			var dd := _worst_in_hand(pid, obj.object_id, ds)
-			if dd == 0:
-				_fail(out, "needs a card to discard")
-				return
-			ds.append(dd)
-		out["discard_ids"] = ds
-	if kw.has("additional_life"):
-		if engine.state.players[pid].life < int(kw.additional_life):
-			_fail(out, "not enough life")
-			return
-		out.life = int(out.life) + int(kw.additional_life)
-	## "pay X life" / "discard X cards" as an additional cost: X named by the caster (extra.x), CR 107.3a / 119.4.
-	if kw.has("additional_life_x"):
-		var lx := maxi(0, int(extra.get("x", 0)))
-		if engine.state.players[pid].life < lx:
-			_fail(out, "not enough life to pay %d" % lx)
-			return
-		out.life = int(out.life) + lx
-		out["x"] = lx
-	if kw.has("additional_discard_x"):
-		var dx := maxi(0, int(extra.get("x", 0)))
-		var dxs: Array = (out.get("discard_ids", []) as Array).duplicate()
-		var hand_ids: Array = _zone_ids(EngineEnums.ZoneId.HAND, pid).filter(func(h): return int(h) != obj.object_id and not dxs.has(int(h)))
-		if hand_ids.size() < dx:
-			_fail(out, "needs %d other cards in your hand to discard" % dx)
-			return
-		if bool(kw.additional_discard_x.random):
-			engine.state.rng.shuffle(hand_ids)
-			dxs.append_array(hand_ids.slice(0, dx))
-		else:
-			for _dj in dx:
-				var dd2 := _worst_in_hand(pid, obj.object_id, dxs)
-				if dd2 == 0:
-					break
-				dxs.append(dd2)
-		out["discard_ids"] = dxs
-		out["x"] = dx
-	## "As an additional cost to cast this spell, exile a creature card from your graveyard." (CR 118.8): the least valuable match.
-	if kw.has("additional_exile_gy"):
-		var gwhat := str(kw.additional_exile_gy.what)
-		var gneed := int(kw.additional_exile_gy.n)
-		var gpool: Array = []
-		for gid in _zone_ids(EngineEnums.ZoneId.GRAVEYARD, pid):
-			var go := _obj(int(gid))
-			## (a card in a graveyard: its printed types)
-			if go != null and int(gid) != obj.object_id and _def(go) != null and (gwhat == "" or _def(go).type_line.to_lower().contains(gwhat) or _matches_word(go, gwhat)):
-				gpool.append(int(gid))
-		gpool.sort_custom(func(a, b) -> bool: return _value_of(int(a)) < _value_of(int(b)))
-		if gpool.size() < gneed:
-			_fail(out, "needs %d %scard%s in your graveyard to exile" % [gneed, (gwhat + " ") if gwhat != "" else "", "" if gneed == 1 else "s"])
-			return
-		out.exile_ids = (out.exile_ids as Array) + gpool.slice(0, gneed)
+	## "As an additional cost to cast this spell, sacrifice a creature or pay {3}{B}." and the like (CR 118.8): CastCosts.
+	if kw.has("add_cost"):
+		CastCosts.plan_costs(self, pid, obj, kw.add_cost, extra, base, out)
 
 
-func _matches_word(o: GameObject, what: String) -> bool:
-	var d := _def(o)
-	var w := what.to_lower().strip_edges()
-	if w == "creature":
-		return _is_creature(o)
-	if w == "permanent":
-		return true
-	if w in ["artifact", "enchantment", "land", "planeswalker"]:
-		return d.type_line.to_lower().contains(w)
-	return Query._subtype_words(d.type_line).has(w.capitalize().trim_suffix("s"))
+## The cards that pay a cost with a choice: the caster's picks (extra.cost_picks[key], ids from `pool`), else the first ones. What
+## there was to choose is noted in out.choosing, so the table can ask before the spell is cast (GameSession.cast_auto).
+func choose_for(out: Dictionary, extra: Dictionary, key: String, pool: Array, need: int, verb: String) -> Array:
+	var raw: Variant = extra.get("cost_picks", {})
+	var want: Array = (raw as Dictionary).get(key, []) if raw is Dictionary else (raw if raw is Array else [])
+	var ids: Array = []
+	for w in want:
+		if pool.has(int(w)) and not ids.has(int(w)):
+			ids.append(int(w))
+	if ids.size() == need:
+		return ids
+	if need > 0 and pool.size() > need:
+		out["choosing"] = (out.get("choosing", []) as Array) + [{"index": key, "need": need, "candidates": pool, "verb": verb}]
+	return pool.slice(0, need)
 
 
 ## The cheapest card in hand to throw away (lands beyond what's needed first), or 0.
@@ -720,12 +700,27 @@ func _value_of(oid: int) -> int:
 	return d.cmc * 2 + (0 if d.is_land() else 3)
 
 
-func _best_emerge_sac(pid: int) -> int:
+## "Splice onto Arcane" / "Splice onto instant or sorcery" (CR 702.47): the spell has one of those types.
+func _splice_fits(spell: CardDefinition, card: CardDefinition) -> bool:
+	for w in str(card.kw().splice.onto).split(" or "):
+		if spell.type_line.to_lower().contains(str(w).strip_edges()):
+			return true
+	return false
+
+
+## What emerge can sacrifice: a creature, or an artifact with "emerge from artifact" (CR 702.119b).
+func _emerge_ok(o: GameObject, kw: Dictionary) -> bool:
+	if kw.has("emerge_from"):
+		return Query._matches(o, o, {"type": str(kw.emerge_from)})
+	return _is_creature(o)
+
+
+func _best_emerge_sac(pid: int, kw: Dictionary) -> int:
 	var best := 0
 	var best_cmc := -1
 	for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 		var o := _obj(int(oid))
-		if o == null or o.controller_id != pid or not _is_creature(o) or _def(o) == null:
+		if o == null or o.controller_id != pid or not _emerge_ok(o, kw) or _def(o) == null:
 			continue
 		if _def(o).cmc > best_cmc:
 			best_cmc = _def(o).cmc
@@ -908,14 +903,19 @@ func _improvise_rank(oid: int) -> int:
 
 
 ## True if `cost` can be paid for `obj` with mana, convoke and delve (what the gold border asks).
-func afford(pid: int, obj: GameObject, cost: ManaCost) -> bool:
+## `locked`: permanents this cast taps for something else (plan's tap_ids), so not for mana.
+func afford(pid: int, obj: GameObject, cost: ManaCost, locked: Array = []) -> bool:
 	var saved := engine._afford_ctx
 	var saved_ab := engine._afford_is_ability
+	var saved_locked := engine.mana_locked
+	if not locked.is_empty():
+		engine.mana_locked = locked
 	engine._afford_ctx = obj
 	engine._afford_is_ability = false
 	var ok := _afford_inner(pid, obj, cost)
 	engine._afford_ctx = saved
 	engine._afford_is_ability = saved_ab
+	engine.mana_locked = saved_locked
 	return ok
 
 
@@ -935,35 +935,76 @@ func _afford_inner(pid: int, obj: GameObject, cost: ManaCost) -> bool:
 
 # --- Special cast options for the table -----------------------------------------------------------
 
-## Every way the player could cast `obj` from where it is now: [{label, detail, extra}]. The first is the plain cast.
+## The values of X the player can pay for right now, largest first (up to 20 of them, and 0).
+func x_choices(pid: int, obj: GameObject) -> Array:
+	var out: Array = []
+	var sp := _def(obj).spell_ability() if _def(obj) != null else null
+	var cap := TargetingManager.TargetGroups.x_cap(engine, sp.targets, obj.object_id) if sp != null else -1
+	for x in 41:
+		if cap >= 0 and x > cap:
+			break
+		var pl := plan(pid, obj, {"x": x})
+		if not bool(pl.ok) or not afford(pid, obj, pl.cost, pl.get("tap_ids", [])):
+			break
+		out.push_front(x)
+	if out.size() > 21:
+		out = out.slice(0, 20) + [0]
+	return out
+
+
+## Every way the player could cast `obj` from where it is now: [{label, detail, extra}]. The first is the plain cast. A modal
+## double-faced card lists the ways to cast each face (CR 712.11b); a land face is played, not cast.
 func cast_options(pid: int, obj: GameObject) -> Array:
+	var front := _def(obj)
+	var out: Array = [] if front != null and front.modal_dfc and front.is_land() else face_options(pid, obj)
+	if engine.show_back(obj):
+		var back := _def(obj)
+		if not back.is_land():
+			for o in face_options(pid, obj):
+				var od: Dictionary = o
+				od["label"] = "%s: %s" % [back.name, str(od.label)]
+				od.extra["face"] = "back"
+				out.append(od)
+		engine.show_front(obj)
+	return out
+
+
+## The ways to cast the face that is showing.
+func face_options(pid: int, obj: GameObject) -> Array:
 	var out: Array = []
 	var def := _def(obj)
 	if def == null:
 		return out
-	var kw := def.kw()
+	var kw := kw_of(obj)
 	var zone := obj.zone
-	if zone == EngineEnums.ZoneId.HAND or zone == EngineEnums.ZoneId.COMMAND:
-		out.append(_opt("Cast", def.mana_cost, {}))
+	var pm := PlayEffects.allowed(engine, pid, obj)
+	## (a card you may cast from exile is cast like one in hand: X, kicker and other costs included)
+	var from_exile := zone == EngineEnums.ZoneId.EXILE and obj.exile_cast == "" and not obj.marks.has("prepared_by") and engine.can_play_from_exile(pid, obj)
+	if from_exile and bool(pm.get("free", false)):
+		out.append(_opt(PlayEffects.label(pm, def), PlayEffects.detail(pm), {}))
+		if kw.has("kicker"):
+			for i in (kw.kicker as Array).size():
+				out.append(_opt("Cast for free with kicker %s" % str(kw.kicker[i]), "Pay the extra cost", {"kicks": 1, "kick_idx": i}))
+			if (kw.kicker as Array).size() > 1:
+				out.append(_opt("Cast for free with both kickers", "Pay both extra costs", {"kicks": 2, "kick_idx": -1}))
+	elif zone == EngineEnums.ZoneId.HAND or zone == EngineEnums.ZoneId.COMMAND or from_exile:
+		var xs: Array = x_choices(pid, obj) if def.mana_cost.contains("{X}") else []
+		out.append(_opt("Cast", def.mana_cost if xs.is_empty() else "%s, with the largest X you can pay (%d)" % [def.mana_cost, int(xs[0])], {}))
+		## {X} in the mana cost (CR 601.2b): the caster names X before anything else. "Cast" takes the largest that can be paid.
+		if def.mana_cost.contains("{X}"):
+			for cx in xs:
+				out.append(_opt("Cast with X = %d" % cx, "X is %d" % cx, {"x": cx}))
 		if flash_for(def) != "" and not def.is_instant():
 			out.append(_opt("Cast as though it had flash (+%s)" % flash_for(def), "Any time you could cast an instant", {"mode": "flash_paid"}))
-		## "As an additional cost, pay X life" / "discard X cards": one option per X.
-		if kw.has("additional_life_x"):
-			for lx in range(1, mini(engine.state.players[pid].life - 1, 15) + 1):
-				out.append(_opt("Cast with X = %d (pay %d life)" % [lx, lx], "X is %d" % lx, {"x": lx}))
-		if kw.has("additional_discard_x"):
-			var hand_n := _zone_ids(EngineEnums.ZoneId.HAND, pid).size() - (1 if zone == EngineEnums.ZoneId.HAND else 0)
-			for dx in range(1, mini(hand_n, 10) + 1):
-				out.append(_opt("Cast with X = %d (discard %d)" % [dx, dx], "X is %d" % dx, {"x": dx}))
-		## "Sacrifice a creature or pay {3}{B}": "Cast" pays the mana; this option sacrifices (or discards) instead.
-		if kw.has("or_pay_sacrifice"):
-			out.append(_opt("Cast, sacrificing a %s" % str(kw.or_pay_sacrifice.what), "Instead of paying %s more" % str(kw.or_pay_sacrifice.cost), {"or_pay_alt": true}))
-		if kw.has("or_pay_discard"):
-			out.append(_opt("Cast, discarding a %s" % str(kw.or_pay_discard.what), "Instead of paying %s more" % str(kw.or_pay_discard.cost), {"or_pay_alt": true}))
+		## "As an additional cost, sacrifice a creature or pay {3}{B}" / "pay X life" / "you may sacrifice any number of creatures".
+		if kw.has("add_cost"):
+			out.append_array(CastCosts.options(self, pid, obj, kw.add_cost, def.mana_cost.contains("{X}")))
 		if kw.has("kicker"):
 			var kl: Array = kw.kicker
 			for i in kl.size():
-				out.append(_opt("Cast with kicker %s" % str(kl[i]), "Pay the extra cost", {"kicks": 1, "kick_idx": i}))
+				out.append(_opt("Cast with kicker %s" % (str(kl[i]) if str(kl[i]) != "" else _ct(kw, "kicker")), "Pay the extra cost", {"kicks": 1, "kick_idx": i}))
+			if kl.size() > 1:
+				out.append(_opt("Cast with both kickers", "Pay both extra costs", {"kicks": 2, "kick_idx": -1}))
 		if kw.has("multikicker"):
 			for n in [1, 2, 3]:
 				out.append(_opt("Cast kicked %d time%s" % [n, "" if n == 1 else "s"], "Multikicker %s each" % str(kw.multikicker), {"kicks": n}))
@@ -976,11 +1017,11 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 		if kw.has("emerge"):
 			for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 				var o := _obj(int(oid))
-				if o != null and o.controller_id == pid and _is_creature(o) and out.size() < 12:
+				if o != null and o.controller_id == pid and _emerge_ok(o, kw) and out.size() < 12:
 					out.append(_opt("Emerge %s, sacrifice %s" % [str(kw.emerge), _label(o)], "Cost is reduced by its mana value", {"mode": "emerge", "sac_id": int(oid)}))
 		for key in ["morph", "megamorph", "disguise"]:
 			if kw.has(key):
-				out.append(_opt("Cast face down {3}", "A 2/2 creature; turn up for %s" % str(kw[key]), {"mode": "morph"}))
+				out.append(_opt("Cast face down {3}", "A 2/2 creature; turn up for %s" % _ct(kw, key).trim_prefix("— "), {"mode": "morph"}))
 				break
 		if kw.has("impending"):
 			out.append(_opt("Impending %d — %s" % [int(kw.impending.n), str(kw.impending.cost)],
@@ -989,7 +1030,7 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 		if kw.has("escalate"):
 			var n_modes := _mode_count(def)
 			for k in range(1, n_modes):
-				out.append(_opt("Cast with %d modes" % (k + 1), "Escalate %s × %d" % [str(kw.escalate), k], {"escalate": k}))
+				out.append(_opt("Cast with %d modes" % (k + 1), "Escalate %s × %d" % [_ct(kw, "escalate"), k], {"escalate": k}))
 		## Gift: promise the gift (the opponent gets it) for the "if the gift was promised" bonus.
 		if kw.has("gift"):
 			var plain := out.duplicate()
@@ -999,14 +1040,18 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 				ex2["gift"] = true
 				out.append(_opt("%s — promise the gift" % str(od.label), "Your opponent gets the gift (%s); the gift bonus happens" % _gift_text(str(kw.gift)), ex2))
 		_more_hand_options(pid, obj, def, kw, out)
+		if from_exile and not pm.is_empty() and not out.is_empty() and str((out[0] as Dictionary).label).begins_with("Cast"):
+			(out[0] as Dictionary)["label"] = PlayEffects.label(pm, def)
+			(out[0] as Dictionary)["detail"] = PlayEffects.detail(pm)
 	elif zone == EngineEnums.ZoneId.EXILE:
 		## "You may play it this turn" (impulse draw and similar): a plain cast from exile for its controller.
 		if engine.can_play_from_exile(pid, obj) and obj.exile_cast == "":
-			out.append(_opt("Cast %s" % def.mana_cost, "You may play it from exile until the end of the turn", {}))
+			var prep: GameObject = _obj(int(obj.marks.get("prepared_by", 0)))
+			out.append(_opt("Cast %s" % def.mana_cost, "%s is prepared: cast a copy of its spell" % _label(prep) if prep != null else "You may play it from exile until the end of the turn", {}))
 		match obj.exile_cast:
 			"foretell":
 				if obj.foretold_turn < engine.state.turn_number:
-					out.append(_opt("Cast foretold %s" % str(kw.get("foretell", def.mana_cost)), "Foretold on an earlier turn", {"mode": "foretold"}))
+					out.append(_opt("Cast foretold %s" % str(obj.marks.get("foretell_cost", kw.get("foretell", def.mana_cost))), "Foretold on an earlier turn", {"mode": "foretold"}))
 			"plot":
 				if obj.plotted_turn < engine.state.turn_number:
 					out.append(_opt("Cast plotted (free)", "Without paying its mana cost, as a sorcery", {"mode": "plotted"}))
@@ -1016,6 +1061,10 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 			"airbend":
 				out.append(_opt("Cast for {2}", "Airbent: {2} instead of its mana cost", {"mode": "airbent"}))
 	elif zone == EngineEnums.ZoneId.GRAVEYARD:
+		if not pm.is_empty():
+			out.append(_opt(PlayEffects.label(pm, def), PlayEffects.detail(pm), {}))
+		if obj.owner_id != pid:
+			return out
 		if _may_cast_from_graveyard(obj, def):
 			out.append(_opt("Cast %s" % def.mana_cost, "Allowed from your graveyard right now", {"mode": "graveyard_perm"}))
 		if kw.has("jump_start"):
@@ -1029,9 +1078,8 @@ func cast_options(pid: int, obj: GameObject) -> Array:
 		if def.other_half != null and def.other_half.oracle_text.to_lower().contains("aftermath"):
 			out.append(_opt("Cast %s (aftermath) %s" % [def.other_half.name, def.other_half.mana_cost], "Exiled afterwards", {"mode": "aftermath"}))
 		if kw.has("flashback"):
-			out.append(_opt("Flashback %s" % str(kw.flashback), "Exiled afterwards", {"mode": "flashback"}))
-		elif int(obj.marks.get("flashback_turn", -1)) == engine.state.turn_number:
-			out.append(_opt("Flashback %s" % def.mana_cost, "Given flashback this turn; exiled afterwards", {"mode": "flashback"}))
+			out.append(_opt("Flashback %s" % _ct(kw, "flashback"), "Exiled afterwards", {"mode": "flashback"}))
+
 		if kw.has("escape"):
 			out.append(_opt("Escape %s" % str(kw.escape.cost), "Exile %d other cards from your graveyard" % int(kw.escape.n), {"mode": "escape"}))
 		if kw.has("retrace"):
@@ -1086,7 +1134,7 @@ func _more_hand_options(pid: int, obj: GameObject, def: CardDefinition, kw: Dict
 	}
 	for key in simple.keys():
 		if kw.has(key):
-			var cost_text := str((kw[key] as Dictionary).cost if kw[key] is Dictionary else kw[key])
+			var cost_text := str((kw[key] as Dictionary).cost if kw[key] is Dictionary else _ct(kw, key))
 			out.append(_opt(str(simple[key][0]) % cost_text, str(simple[key][1]), {"mode": key}))
 	if kw.has("prototype"):
 		out.append(_opt("Prototype %s (%s/%s)" % [str(kw.prototype.cost), str(kw.prototype.p), str(kw.prototype.t)], "The smaller version", {"mode": "prototype"}))
@@ -1098,6 +1146,12 @@ func _more_hand_options(pid: int, obj: GameObject, def: CardDefinition, kw: Dict
 		out.append(_opt("Cast without paying its mana cost", "You control a commander", {"mode": "free_commander"}))
 	if kw.has("alt_tap"):
 		out.append(_opt("Pay %s and tap %d creatures with %s" % [str(kw.alt_tap.cost), int(kw.alt_tap.n), str(kw.alt_tap.keyword)], "Instead of its mana cost", {"mode": "alt_tap"}))
+	var alts: Array = kw.get("alt_cost", [])
+	for ai in alts.size():
+		var aex := {"mode": "alt_cost", "alt_idx": ai}
+		if bool(plan(pid, obj, aex).ok):
+			var atext := str((alts[ai] as Dictionary).text)
+			out.append(_opt("Cast without paying its mana cost" if atext == "nothing" else "Cast: %s" % atext, "Instead of its mana cost", aex))
 	## Force of Will: one option per card that could be exiled, so the player picks which.
 	if kw.has("alt_pitch") and not (bool(kw.alt_pitch.not_your_turn) and engine.state.active_player_id == pid):
 		for pid_card in _pitchable(pid, obj, str(kw.alt_pitch.color)):
@@ -1122,14 +1176,14 @@ func _more_hand_options(pid: int, obj: GameObject, def: CardDefinition, kw: Dict
 	}
 	for key2 in adds.keys():
 		if kw.has(key2):
-			var v := str(kw[key2])
+			var v := _ct(kw, key2)
 			var ex := (plain.extra as Dictionary).duplicate()
 			ex["evidence" if key2 == "collect_evidence" else key2] = true
 			out.append(_opt("Cast %s" % (str(adds[key2][0]).replace("%s", v)), str(adds[key2][1]).replace("%s", v), ex))
 	for key3 in ["replicate", "squad"]:
 		if kw.has(key3):
 			for n in [1, 2, 3]:
-				out.append(_opt("Cast with %s ×%d" % [key3, n], "%s each" % str(kw[key3]), {key3: n}))
+				out.append(_opt("Cast with %s ×%d" % [key3, n], "%s each" % _ct(kw, key3).trim_prefix("— "), {key3: n}))
 	## Spree / tiered: the modes chosen now, each paying its extra cost.
 	if kw.has("spree") or kw.has("tiered"):
 		var costs := _mode_costs(def)
@@ -1149,12 +1203,13 @@ func _more_hand_options(pid: int, obj: GameObject, def: CardDefinition, kw: Dict
 						parts.append(str(costs[j]))
 				out.append(_opt("Spree: modes %s" % ", ".join(PackedStringArray(picks.map(func(x): return str(int(x) + 1)))), "+" + " +".join(parts), {"modes": picks}))
 	## Splice onto Arcane: each splice card in hand that fits adds an option.
-	if def.type_line.to_lower().contains("arcane"):
+	if def.is_instant() or def.is_sorcery():
 		for hid in _zone_ids(EngineEnums.ZoneId.HAND, pid):
 			var h := _obj(int(hid))
-			if h == null or h.object_id == obj.object_id or _def(h) == null or not _def(h).kw().has("splice"):
+			if h == null or h.object_id == obj.object_id or _def(h) == null or not _def(h).kw().has("splice") or not _splice_fits(def, _def(h)):
 				continue
-			out.append(_opt("Cast and splice %s %s" % [_def(h).name, str(_def(h).kw().splice.cost)], "Adds its effects", {"splice": [int(hid)]}))
+			var stext := str(_def(h).kw().splice.cost)
+			out.append(_opt("Cast and splice %s %s" % [_def(h).name, stext if stext != "" else _ct(_def(h).kw(), "splice")], "Adds its effects", {"splice": [int(hid)]}))
 
 
 func _mode_texts(def: CardDefinition) -> Array:
@@ -1198,6 +1253,8 @@ func timing_ok(pid: int, obj: GameObject, mode: String) -> bool:
 		return false
 	if split_second_active():
 		return false
+	if bool(PlayEffects.allowed(engine, pid, obj).get("flash", false)):
+		return true
 	return engine._timing_ok_to_cast(pid, obj)
 
 
@@ -1224,11 +1281,12 @@ func affordable_options(pid: int, obj: GameObject) -> Array:
 	var out: Array = []
 	for o in cast_options(pid, obj):
 		var od: Dictionary = o
+		var turned: bool = str((od.extra as Dictionary).get("face", "")) == "back" and engine.show_back(obj)
 		var pl := plan(pid, obj, od.extra)
-		if not bool(pl.ok):
-			continue
-		if afford(pid, obj, pl.cost):
+		if bool(pl.ok) and afford(pid, obj, pl.cost, pl.get("tap_ids", [])):
 			out.append(od)
+		if turned:
+			engine.show_front(obj)
 	return out
 
 
@@ -1282,13 +1340,25 @@ func pay_extras(pid: int, plan_dict: Dictionary, covered: Dictionary) -> void:
 	for eid in covered.get("exile_ids", []):
 		if _obj(int(eid)) != null:
 			engine.state.zones.move(int(eid), EngineEnums.ZoneId.EXILE, pid)
+	_note_cost(plan_dict)
 	for xid in plan_dict.get("exile_ids", []):
-		if _obj(int(xid)) != null:
-			engine.state.zones.move(int(xid), EngineEnums.ZoneId.EXILE, pid)
+		var xo := _obj(int(xid))
+		if xo == null:
+			continue
+		var paid_with := (plan_dict.get("cost_exiles", []) as Array).has(int(xid))
+		if paid_with:
+			_note_paid(plan_dict, int(xid))
+		var gone: GameObject = engine.state.zones.move(int(xid), EngineEnums.ZoneId.EXILE, xo.owner_id)
+		if gone != null and paid_with:
+			plan_dict["cost_exiled"] = (plan_dict.get("cost_exiled", []) as Array) + [gone.object_id]
+	## "put a -1/-1 counter on a creature you control" / blight N as a cost.
+	for ci in plan_dict.get("counter_ids", []):
+		var co := _obj(int(ci[0]))
+		if co != null and not engine.counters_prevented(co, "-1/-1"):
+			engine.add_counters(co, "-1/-1", int(ci[1]))
 	var sac := int(plan_dict.get("sac_id", 0))
 	if sac != 0 and _obj(sac) != null:
-		var v := _obj(sac)
-		engine.state.zones.move(sac, EngineEnums.ZoneId.GRAVEYARD, v.owner_id)
+		engine.state.zones.sacrifice(sac)
 	var disc := int(plan_dict.get("discard_id", 0))
 	if disc != 0 and _obj(disc) != null:
 		_note_paid(plan_dict, disc)
@@ -1308,18 +1378,25 @@ func pay_extras(pid: int, plan_dict: Dictionary, covered: Dictionary) -> void:
 			plan_dict["sacrificed_power"] = int(plan_dict.get("sacrificed_power", 0)) + engine.power_of(so)
 			plan_dict["sacrificed_toughness"] = int(plan_dict.get("sacrificed_toughness", 0)) + engine.toughness_of(so)
 			plan_dict["sacrificed_mv"] = int(plan_dict.get("sacrificed_mv", 0)) + ((so.definition as CardDefinition).cmc if so.definition is CardDefinition else 0)
-			engine.state.zones.move(so.object_id, EngineEnums.ZoneId.GRAVEYARD, so.owner_id)
+			engine.state.zones.sacrifice(so.object_id)
 	for rid in plan_dict.get("return_ids", []):
 		var ro := _obj(int(rid))
 		if ro != null:
 			if engine.state.combat is CombatState:
 				(engine.state.combat as CombatState).attacker_ids.erase(ro.object_id)
 			engine.state.zones.move(ro.object_id, EngineEnums.ZoneId.HAND, ro.owner_id)
+	engine.state.players[pid].spend_energy(int(plan_dict.get("energy", 0)))
+	## "you may have an opponent gain 3 life"
+	if int(plan_dict.get("opp_gain", 0)) > 0:
+		for og in engine.state.players:
+			if og.player_id != pid and not og.lost:
+				engine.gain_life(og.player_id, int(plan_dict["opp_gain"]))
 	## Life paid as an additional cost ("As an additional cost to cast this spell, pay 3 life / pay X life"): it's lost (CR 119.4).
 	var life_cost := int(plan_dict.get("life", 0))
 	if life_cost > 0:
 		engine.state.players[pid].life -= life_cost
 		engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, pid, {to_player = pid, amount = life_cost, gain = false})
+		Events.tell(engine, "EV_PAID_LIFE", {"player": pid, "n": life_cost})
 
 
 ## What was discarded or sacrificed as an additional cost, by type line, so "if the discarded card wasn't a land" can be
@@ -1334,12 +1411,47 @@ func _note_paid(plan_dict: Dictionary, object_id: int) -> void:
 	plan_dict["paid_types"] = paid
 
 
+## What a printed additional cost used, as it was right before it was paid (CR 608.2h): how many cards, and their total power, toughness
+## and mana value ("the revealed card's mana value", "the total power of the sacrificed creatures"). Kept on the spell as marks.cost.
+func _note_cost(plan_dict: Dictionary) -> void:
+	if not bool(plan_dict.get("cost_paid", false)):
+		return
+	var info := {"kind": str(plan_dict.get("cost_kind", "")), "n": int(plan_dict.get("cost_n", 0)), "power": 0, "toughness": 0, "mv": 0}
+	for id in plan_dict.get("cost_ids", []):
+		var o := _obj(int(id))
+		if o == null or _def(o) == null:
+			continue
+		info.power += engine.power_of(o)
+		info.toughness += engine.toughness_of(o)
+		info.mv += _def(o).cmc
+		if info.kind in ["reveal", "behold", "return", "tap"]:
+			_note_paid(plan_dict, int(id))
+		if info.kind in ["reveal", "behold"] and o.zone == EngineEnums.ZoneId.HAND:
+			engine.state.log.append(EngineEnums.EventType.NOTE, o.owner_id, {text = "Reveals %s to pay for the spell." % _def(o).name})
+	plan_dict["cost_info"] = info
+
+
 ## Marks the spell object with how it was cast (kicked, flashback, ...). The permanent keeps these.
 func mark_cast(spell: GameObject, plan_dict: Dictionary) -> void:
 	if spell == null:
 		return
 	spell.kicked = int(plan_dict.get("kicks", 0))
+	if plan_dict.has("kick_paid"):
+		spell.marks["kick_paid"] = plan_dict["kick_paid"]
+	PlayEffects.used(plan_dict.get("permit", {}), spell)
 	spell.marks["paid_types"] = plan_dict.get("paid_types", [])
+	if plan_dict.has("cost_info"):
+		spell.marks["cost"] = plan_dict["cost_info"]
+	if plan_dict.has("cost_exiled"):
+		spell.marks["cost_exiled"] = plan_dict["cost_exiled"]
+	## "If you revealed a Dragon card or controlled a Dragon as you cast ~": what was on the battlefield counts too.
+	if _def(spell) != null and _def(spell).kw().has("add_cost"):
+		var shown: Dictionary = _def(spell).kw().add_cost.parts[0][0]
+		if str(shown.kind) == "reveal":
+			for rid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
+				var ro := _obj(int(rid))
+				if ro != null and ro.controller_id == spell.controller_id and Query._matches(ro, spell, shown.query):
+					spell.marks["cost_had"] = true
 	spell.cast_from = int(plan_dict.get("from_zone", -1))
 	spell.cast_mode = str(plan_dict.get("mode", ""))
 	spell.face_down = bool(plan_dict.get("face_down", false))
@@ -1355,6 +1467,13 @@ func mark_cast(spell: GameObject, plan_dict: Dictionary) -> void:
 		if bool(plan_dict.get(k, false)):
 			spell.marks[{"buyback": "buyback", "entwine": "entwined", "offspring": "offspring paid", "conspire": "conspired",
 				"casualty": "casualty", "bargain": "bargained", "teamwork": "teamwork", "evidence": "evidence collected"}[k]] = true
+			if k == "evidence":
+				Events.did(engine, spell.controller_id, "evidence")
+	if m in ["prowl", "surge", "spectacle", "madness", "freerunning", "sneak", "dash", "evoke", "blitz", "escape", "foretold"]:
+		spell.marks["paid_mode"] = m
+	## ("if you cast this spell during your main phase": addendum)
+	if engine.state.active_player_id == spell.controller_id and engine.state.phase in [EngineEnums.Phase.MAIN_1, EngineEnums.Phase.MAIN_2]:
+		spell.marks["main_phase_cast"] = true
 	if int(plan_dict.get("squad", 0)) > 0:
 		spell.marks["squad"] = int(plan_dict.squad)
 	if int(plan_dict.get("replicate", 0)) > 0:
@@ -1436,13 +1555,7 @@ func after_permanent_landed(o: GameObject) -> void:
 		if best > 0:
 			o.bestowed = true
 			o.attached_to = best
-	## Spells with copies to make once a permanent spell resolves (casualty on a creature spell copies it).
-	var copies := int(o.marks.get("copies_on_resolve", 0))
-	if copies > 0:
-		var cfx := AbilityEffect.new()
-		cfx.kind = &"SQUAD_COPIES"
-		cfx.params = {"n": copies}
-		engine.put_synthetic(o, pid, [cfx], {"n": copies})
+
 
 
 ## Mutate (CR 702.140): a mutating creature spell whose target is still a non-Human creature its owner owns merges
@@ -1531,8 +1644,10 @@ func resolved_destination(obj: GameObject) -> int:
 func after_spell_resolved(obj_before: GameObject, moved: GameObject) -> void:
 	if moved == null or obj_before == null:
 		return
-	var d := _def(obj_before)
-	if d == null or not d.kw().has("rebound"):
+	if moved.zone == EngineEnums.ZoneId.GRAVEYARD and engine.triggers != null:
+		engine.triggers.on_spell_to_graveyard(engine, moved)
+	## (CR 702.88a: only a spell cast from its owner's hand)
+	if _def(obj_before) == null or obj_before.cast_from != EngineEnums.ZoneId.HAND or not kw_of(obj_before).has("rebound"):
 		return
 	if obj_before.cast_mode != "" and obj_before.cast_mode != "rebound_none":
 		return
@@ -1546,25 +1661,67 @@ func after_spell_resolved(obj_before: GameObject, moved: GameObject) -> void:
 
 ## Casts `object_id` for `pid`, paying its plan cost with auto-tapped mana (or nothing when `free`).
 ## Targets are picked automatically. False when it can't be cast or paid; the card stays where it was.
+## `extra.targets`: the targets, already chosen (PlayEffects.cast_asking); without them a person chooses as the spell resolves.
 func cast_now(pid: int, object_id: int, extra: Dictionary, free: bool = false) -> bool:
+	var obj := _obj(object_id)
+	if obj == null:
+		return false
+	## (a card another player owns: "target creature you control" is about who casts it)
+	var was := obj.controller_id
+	obj.controller_id = pid
+	var cast := not engine._cast_forbidden(obj) and _cast_now(pid, object_id, extra, free)
+	if not cast and _obj(object_id) == obj:
+		obj.controller_id = was
+	return cast
+
+
+func _cast_now(pid: int, object_id: int, extra: Dictionary, free: bool) -> bool:
 	var obj := _obj(object_id)
 	var def := _def(obj)
 	if def == null:
 		return false
+	var base := (engine.state.stack as MagicStack).size()
+	## (epic, CR 702.50b: no spells at all for the rest of the game)
+	if pid >= 0 and pid < engine.state.players.size() and engine.state.players[pid].epic_locked:
+		return false
+	## (without paying its mana cost, X is 0: CR 107.3b)
+	if free and def.mana_cost.contains("{X}") and not extra.has("x"):
+		extra = extra.duplicate()
+		extra["x"] = 0
 	var pl := plan(pid, obj, extra)
 	if not bool(pl.ok):
 		return false
+	## CR 118.9d: additional costs are still paid for a spell cast without paying its mana cost. Without the mana for one that offers
+	## something else ("sacrifice a creature or pay {3}{B}"), the something else.
+	if free and pl.has("cost_mana"):
+		if engine._can_afford_plain(pid, pl.cost_mana):
+			engine.pay_now(pid, pl.cost_mana)
+		else:
+			var other := extra.duplicate()
+			other["or_pay_alt"] = true
+			pl = plan(pid, obj, other)
+			if not bool(pl.ok) or pl.has("cost_mana"):
+				return false
 	var variant := variant_def(def, str(pl.get("mode", "")))
 	if variant != null:
 		pl["variant_def"] = variant
 		def = variant
-	var chosen: Array = []
+	var chosen: Array = extra.get("targets", [])
+	var to_pick: Array = []
 	var sp: Ability = def.spell_ability()
-	if sp != null and not sp.targets.is_empty() and engine.targeting != null and str(pl.get("mode", "")) != "overload":
+	if sp != null and not sp.targets.is_empty() and engine.targeting != null and str(pl.get("mode", "")) != "overload" and not extra.has("targets"):
 		var hostile := TargetingManager.effects_hostile(sp.effects)
-		for slot in sp.targets:
+		## (with no cost paid X is 0, CR 107.3b)
+		var number := func(n: Variant) -> int:
+			return int(pl.get("x", 0)) if n is Dictionary and str((n as Dictionary).get("expr", "")) == "X" else engine.amount_now(obj, n)
+		for slot in TargetingManager.TargetGroups.open(sp.targets, number, int(pl.get("kicks", 0))):
+			## (nobody to ask right now: a person's choice is made as the spell resolves, like a trigger's)
+			if engine.interactive_seats.has(pid) and (bool((slot as Dictionary).get("optional", false)) or engine.targeting.legal_ids(engine, slot, object_id).size() > 1):
+				to_pick.append({"slot": slot, "at": chosen.size()})
+				chosen.append(TargetingManager.NO_TARGET)
+				continue
 			var tid := engine.targeting.auto_pick(engine, slot, object_id, pid, TargetingManager.slot_hostile(slot, hostile), chosen)
-			if tid < 0:
+			if tid < 0 and not bool((slot as Dictionary).get("optional", false)):
 				return false
 			chosen.append(tid)
 	var covered := {}
@@ -1584,21 +1741,26 @@ func cast_now(pid: int, object_id: int, extra: Dictionary, free: bool = false) -
 			cost = covered.cost
 		if not engine.pay_now(pid, cost):
 			return false
-		if life > 0:
-			engine.state.players[pid].life -= life
+		engine.pay_life(pid, life)
 	pay_extras(pid, pl, covered)
-	var moved: GameObject = engine.state.zones.move(object_id, EngineEnums.ZoneId.STACK)
+	var moved: GameObject = engine.state.zones.move(object_id, EngineEnums.ZoneId.STACK, pid)
 	if moved == null:
 		return false
 	mark_cast(moved, pl)
 	var entry: StackEntry = (engine.state.stack as MagicStack).push_spell(moved, pid, chosen, engine.state.next_stack_id, object_id)
 	engine.state.next_stack_id += 1
 	entry.ctx = {"kicked": moved.kicked, "mode": moved.cast_mode}
+	if not to_pick.is_empty():
+		entry.ctx["pick_slots"] = to_pick
+	if sp != null and not (moved.cast_mode in ["bestow", "mutate", "overload"]):
+		entry.target_slots = sp.targets.duplicate()
 	engine._spell_extras(entry, moved, pl)
 	engine.state.log.append(EngineEnums.EventType.SPELL_CAST, pid, {object_id = moved.object_id, stack_id = entry.stack_id})
 	engine.state.passed_since_action.clear()
+	engine._mark_uncounterable(pid, moved)
 	if engine.triggers != null:
 		engine.triggers.on_spell_cast(engine, moved, pid)
+	(engine.state.stack as MagicStack).place_at(entry, base)
 	return true
 
 
@@ -1624,14 +1786,27 @@ func special_actions(pid: int) -> Array:
 		var def := _def(obj)
 		if def == null:
 			continue
-		var kw := def.kw()
-		if kw.has("cycling") and engine.can_afford(pid, _cost(str(kw.cycling.cost))):
+		var kw := kw_of(obj)
+		if kw.has("cycling"):
 			var ty := str(kw.cycling.type)
 			var nm := "Cycling" if ty == "" else ("%scycling" % ty.capitalize())
-			out.append(_special(pid, obj, "cycle", "%s %s" % [nm, str(kw.cycling.cost)], "Discard this card: " + ("draw a card" if ty == "" else "search for a %s card" % ty)))
-		if kw.has("suspend") and engine._timing_ok_to_cast(pid, obj) and engine.can_afford(pid, _cost(str(kw.suspend.cost))):
-			out.append(_special(pid, obj, "suspend", "Suspend %d — %s" % [int(kw.suspend.n), str(kw.suspend.cost)], "Exile with time counters; cast free when the last is removed"))
-		if kw.has("ninjutsu") and engine.can_afford(pid, _cost(str(kw.ninjutsu))):
+			for way in CastCosts.ways(self, pid, obj, kw, "cycling", str(kw.cycling.cost)):
+				out.append(_special(pid, obj, "cycle", "%s %s" % [nm, str(way.text)], "Discard this card: " + ("draw a card" if ty == "" else "search for a %s card" % ty), way.extra))
+		if kw.has("suspend") and engine._timing_ok_to_cast(pid, obj):
+			for sx in ([-1] if kw.suspend.n is int else range(1, _most_x(pid, str(kw.suspend.cost)) + 1)):
+				if int(sx) > 0 or engine.can_afford(pid, _cost(str(kw.suspend.cost))):
+					out.append(_special(pid, obj, "suspend", "Suspend %d — %s" % [int(kw.suspend.n) if int(sx) < 0 else int(sx), str(kw.suspend.cost)],
+						"Exile with time counters; cast free when the last is removed", {"x": int(sx)}))
+		## Reinforce (CR 702.77): discard this card to put counters on a creature, any time you could cast an instant.
+		if kw.has("reinforce"):
+			var rx := -1 if kw.reinforce.n is int else _most_x(pid, str(kw.reinforce.cost))
+			if rx != 0 and engine.can_afford(pid, _x_cost(str(kw.reinforce.cost), rx)):
+				var rn := int(kw.reinforce.n) if rx < 0 else rx
+				for rid in engine.targeting.legal_ids(engine, CREATURE_SLOT, obj.object_id):
+					if _obj(int(rid)) != null and out.size() < 60:
+						out.append(_special(pid, obj, "reinforce", "Reinforce %d — %s" % [rn, _label(_obj(int(rid)))], "Discard this card, pay %s: %d +1/+1 counter%s" % [str(kw.reinforce.cost),
+							rn, "" if rn == 1 else "s"], {"target_id": int(rid), "x": rx}))
+		if kw.has("ninjutsu") and engine.can_afford(pid, _kcost(pid, obj, "ninjutsu", str(kw.ninjutsu))):
 			for aid in _unblocked_attackers(pid):
 				out.append(_special(pid, obj, "ninjutsu", "Ninjutsu %s (return %s)" % [str(kw.ninjutsu), _label(_obj(int(aid)))], "Put it onto the battlefield attacking", {"attacker_id": int(aid)}))
 	var sorcery_ok: bool = pid == engine.state.active_player_id and engine._is_main_phase() and engine._stack_empty()
@@ -1643,21 +1818,26 @@ func special_actions(pid: int) -> Array:
 			var gd := _def(g)
 			if gd == null:
 				continue
-			var gk := gd.kw()
-			if gk.has("encore") and engine.can_afford(pid, _cost(str(gk.encore))):
+			var gk := kw_of(g)
+			if gk.has("encore") and engine.can_afford(pid, _kcost(pid, g, "encore", str(gk.encore))):
 				out.append(_special(pid, g, "encore", "Encore %s" % str(gk.encore), "Exile it: a token copy with haste attacks each opponent this turn, then is sacrificed"))
-			if gk.has("eternalize") and engine.can_afford(pid, _cost(str(gk.eternalize))):
+			if gk.has("eternalize") and engine.can_afford(pid, _kcost(pid, g, "eternalize", str(gk.eternalize))):
 				out.append(_special(pid, g, "eternalize", "Eternalize %s" % str(gk.eternalize), "Exile it: a 4/4 black Zombie token copy with no mana cost"))
-			if gk.has("embalm") and engine.can_afford(pid, _cost(str(gk.embalm))):
+			if gk.has("embalm") and engine.can_afford(pid, _kcost(pid, g, "embalm", str(gk.embalm))):
 				out.append(_special(pid, g, "embalm", "Embalm %s" % str(gk.embalm), "Exile it: a white Zombie token copy with no mana cost"))
 	for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 		var o := _obj(int(oid))
 		if o == null or o.controller_id != pid:
 			continue
-		var cost_text := turn_up_cost(o)
-		if o.face_down and cost_text != "" and engine.can_afford(pid, _cost(cost_text)):
-			out.append(_special(pid, o, "turn_up", "Turn face up %s" % cost_text, "Pay the morph or mana cost; a special action"))
+		## "You may pay {G} to end this effect" (CR 116.2d): the Licid is a creature again, on nothing.
+		if str(o.marks.get("as_aura", "")) != "" and engine.can_afford(pid, _cost(str(o.marks["as_aura"]))):
+			out.append(_special(pid, o, "end_aura", "Stop being an Aura %s" % str(o.marks["as_aura"]), "It becomes a creature again"))
+		if can_turn_up(o):
+			for tway in CastCosts.ways(self, pid, o, _def(o).kw(), _morph_key(o), turn_up_cost(o)):
+				out.append(_special(pid, o, "turn_up", "Turn face up %s" % str(tway.text), "Pay the morph or mana cost; a special action", tway.extra))
 		var k2 := kw_of(o)
+		if k2.has("crew") and bool(k2.get("crew_once", false)) and int(o.marks.get("crewed_turn", -1)) == engine.state.turn_number:
+			continue
 		if k2.has("crew") and not o.face_down and crew_creatures(pid, o, int(k2.crew)).size() > 0:
 			out.append(_special(pid, o, "crew", "Crew %d" % int(k2.crew), "Tap untapped creatures with total power %d or more" % int(k2.crew)))
 	return out
@@ -1680,6 +1860,53 @@ func _unblocked_attackers(pid: int) -> Array:
 	return out
 
 
+## {X} in a cost paid outside casting, with X named. x < 0: the cost has no X.
+func _x_cost(text: String, x: int) -> ManaCost:
+	var c := _cost(text)
+	if x >= 0:
+		c.generic += c.x * x
+		c.x = 0
+	return c
+
+
+## The largest X the player can pay in such a cost (at most 10 choices are offered).
+func _most_x(pid: int, text: String) -> int:
+	var x := 0
+	while x < 10 and engine.can_afford(pid, _x_cost(text, x + 1)):
+		x += 1
+	return x
+
+
+## Which keyword turns a face-down permanent up ("" when it's its mana cost, or when nothing does).
+func _morph_key(o: GameObject) -> String:
+	for key in ["morph", "megamorph", "disguise"]:
+		if _def(o) != null and _def(o).kw().has(key):
+			return key
+	return ""
+
+
+## Turns a permanent face up, whatever does it (CR 708.7): "When ~ is turned face up" goes off (CR 708.8). A manifested card that isn't a
+## permanent card stays face down (CR 701.40g).
+func turn_up_now(obj: GameObject) -> void:
+	if obj == null or not obj.face_down or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+		return
+	var line := (obj.definition as CardDefinition).type_line if obj.definition is CardDefinition else ""
+	if line.contains("Instant") or line.contains("Sorcery"):
+		return
+	obj.face_down = false
+	obj.ward_extra = ""
+	obj.marks["turned_up_turn"] = engine.state.turn_number
+	if engine.triggers != null:
+		var up_ctx := engine.triggers._ctx_for(engine, obj)
+		var by := Events.acting(engine)
+		up_ctx["doer"] = by if by >= 0 else obj.controller_id
+		engine.triggers._fire(engine, "TURNED_FACE_UP", obj, obj, up_ctx)
+
+
+func can_turn_up(o: GameObject) -> bool:
+	return o != null and o.face_down and (turn_up_cost(o) != "" or _morph_key(o) != "")
+
+
 ## The cost to turn a face-down permanent up: its morph cost, or its mana cost if it was manifested/cloaked as a creature.
 func turn_up_cost(o: GameObject) -> String:
 	var d := _def(o)
@@ -1694,26 +1921,47 @@ func turn_up_cost(o: GameObject) -> String:
 	return ""
 
 
+## A creature's power for crewing, saddling or stationing: "~ crews Vehicles as though its power were 2 greater." on itself, or
+## "Each creature you control crews ..." on something its controller has.
+func crew_power(o: GameObject, act: String) -> int:
+	var p := engine.power_of(o)
+	for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
+		var src := _obj(int(oid))
+		if src == null or src.controller_id != o.controller_id or _def(src) == null or not _def(src).oracle_text.contains("as though its power were"):
+			continue
+		if engine.layers != null and engine.layers.loses_abilities(engine.state, src):
+			continue
+		for a in _def(src).abilities:
+			var ab := a as Ability
+			if ab == null or ab.kind != &"STATIC" or not ab.speaks(src, "crew_plus"):
+				continue
+			var plus: Dictionary = ab.static_spec["crew_plus"]
+			if (plus["for"] as Array).has(act) and (bool(plus["each"]) or src.object_id == o.object_id):
+				p += int(plus["n"])
+	return p
+
+
 ## Untapped creatures to tap for crewing, or [] if the power isn't there. Chosen to waste as little power as possible.
-func crew_creatures(pid: int, vehicle: GameObject, n: int) -> Array:
+func crew_creatures(pid: int, vehicle: GameObject, n: int, act: String = "crew") -> Array:
 	var cands: Array = []
 	for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 		var o := _obj(int(oid))
-		if o != null and o.controller_id == pid and not o.tapped and o.object_id != vehicle.object_id and _is_creature(o):
+		if o != null and o.controller_id == pid and not o.tapped and o.object_id != vehicle.object_id and _is_creature(o) \
+				and not (act == "crew" and engine.CombatRules.has(engine, o, "no_crew")):
 			cands.append(int(oid))
-	cands.sort_custom(func(a, b) -> bool: return engine.power_of(_obj(int(a))) > engine.power_of(_obj(int(b))))
+	cands.sort_custom(func(a, b) -> bool: return crew_power(_obj(int(a)), act) > crew_power(_obj(int(b)), act))
 	var picked: Array = []
 	var total := 0
 	for cid in cands:
 		if total >= n:
 			break
 		picked.append(cid)
-		total += engine.power_of(_obj(int(cid)))
+		total += crew_power(_obj(int(cid)), act)
 	if total < n:
 		return []
 	var i := picked.size() - 1
 	while i >= 0:
-		var p := engine.power_of(_obj(int(picked[i])))
+		var p := crew_power(_obj(int(picked[i])), act)
 		if total - p >= n:
 			total -= p
 			picked.remove_at(i)
@@ -1733,13 +1981,15 @@ func submit_special(action: GameAction) -> SubmitResult:
 	if def == null or obj.controller_id != pid:
 		r.error = "illegal source"
 		return r
-	var kw := def.kw()
+	var kw := kw_of(obj)
+	var stack := engine.state.stack as MagicStack
+	var base := stack.size()
 	match str(action.extra.get("special", "")):
 		"cycle":
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("cycling"):
 				r.error = "can't cycle that"
 				return r
-			if not engine.pay_now(pid, _cost(str(kw.cycling.cost))):
+			if not CastCosts.pay_outside(self, pid, obj, kw, "cycling", str(kw.cycling.cost), action.extra):
 				r.error = "can't pay"
 				return r
 			var ty := str(kw.cycling.type)
@@ -1751,7 +2001,7 @@ func submit_special(action: GameAction) -> SubmitResult:
 			else:
 				fx.kind = &"SEARCH_LIBRARY"
 				fx.params = {"filter": _cycling_filter(ty), "n": 1, "to": "HAND"}
-			engine.put_synthetic(null, pid, [fx], {}, obj.object_id)
+			stack.place_at(engine.put_synthetic(null, pid, [fx], {}, obj.object_id), base)
 			## "When you cycle ~" goes on the stack above the cycling ability itself.
 			if engine.triggers != null:
 				engine.triggers.on_cycled(engine, obj, pid)
@@ -1762,40 +2012,65 @@ func submit_special(action: GameAction) -> SubmitResult:
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("suspend") or not engine._timing_ok_to_cast(pid, obj):
 				r.error = "can't suspend that"
 				return r
-			if not engine.pay_now(pid, _cost(str(kw.suspend.cost))):
+			var sux := -1 if kw.suspend.n is int else int(action.extra.get("x", 0))
+			if sux == 0 or not engine.pay_now(pid, _x_cost(str(kw.suspend.cost), sux)):
 				r.error = "can't pay"
 				return r
 			var ex: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, pid)
 			if ex != null:
-				ex.counters["time"] = int(kw.suspend.n)
+				ex.counters["time"] = int(kw.suspend.n) if sux < 0 else sux
 				ex.cast_mode = "suspend"
+		"reinforce":
+			var rfx := -1 if not kw.has("reinforce") or kw.reinforce.n is int else int(action.extra.get("x", 0))
+			var rto := int(action.extra.get("target_id", 0))
+			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("reinforce") or not engine.targeting.is_legal(engine, CREATURE_SLOT, rto, obj.object_id):
+				r.error = "can't reinforce that"
+				return r
+			if rfx == 0 or not engine.pay_now(pid, _x_cost(str(kw.reinforce.cost), rfx)):
+				r.error = "can't pay"
+				return r
+			engine.discard_card(pid, obj.object_id)
+			var rf := AbilityEffect.new()
+			rf.kind = &"PUT_COUNTER"
+			rf.params = {"target": 0, "name": "+1/+1", "n": int(kw.reinforce.n) if rfx < 0 else rfx}
+			var re := engine.put_synthetic(null, pid, [rf], {}, obj.object_id)
+			if re != null:
+				re.targets = [rto]
+				check_ward(re)
+				stack.place_at(re, base)
 		"ninjutsu":
 			return _ninjutsu(action, obj, kw)
 		"turn_up":
-			var ct := turn_up_cost(obj)
-			if not obj.face_down or ct == "":
+			if not can_turn_up(obj):
 				r.error = "not face down"
 				return r
-			if not engine.pay_now(pid, _cost(ct)):
+			if not CastCosts.pay_outside(self, pid, obj, kw, _morph_key(obj), turn_up_cost(obj), action.extra):
 				r.error = "can't pay"
 				return r
-			obj.face_down = false
-			obj.ward_extra = ""
 			if kw.has("megamorph"):
-				obj.counters["+1/+1"] = int(obj.counters.get("+1/+1", 0)) + 1
-			## "When ~ is turned face up" (CR 708.8): a special action, so its triggers go on the stack right away.
-			if engine.triggers != null:
-				engine.triggers._fire(engine, "TURNED_FACE_UP", obj, obj, engine.triggers._ctx_for(engine, obj))
+				engine.add_counters(obj, "+1/+1", 1)
+			turn_up_now(obj)
+		"end_aura":
+			if str(obj.marks.get("as_aura", "")) == "" or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+				r.error = "it isn't an Aura"
+				return r
+			if not engine.pay_now(pid, _cost(str(obj.marks["as_aura"]))):
+				r.error = "can't pay"
+				return r
+			obj.marks.erase("as_aura")
+			obj.marks.erase("enchant")
+			obj.attached_to = 0
 		"encore", "eternalize", "embalm":
 			var sp := str(action.extra.get("special", ""))
 			var sorcery_now: bool = pid == engine.state.active_player_id and engine._is_main_phase() and engine._stack_empty()
 			if obj.zone != EngineEnums.ZoneId.GRAVEYARD or not kw.has(sp) or not sorcery_now:
 				r.error = "can't %s that" % sp
 				return r
-			if not engine.pay_now(pid, _cost(str(kw[sp]))):
+			if not engine.pay_now(pid, _kcost(pid, obj, sp, str(kw[sp]))):
 				r.error = "can't pay"
 				return r
 			var card_def := def
+			engine.triggers.on_ability_activated(engine, obj, pid, null, null, sp)
 			engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
 			if sp == "encore":
 				_encore_tokens(pid, card_def)
@@ -1807,9 +2082,15 @@ func submit_special(action: GameAction) -> SubmitResult:
 			if need <= 0 or pick.is_empty():
 				r.error = "not enough power to crew"
 				return r
+			if bool(kw.get("crew_once", false)) and int(obj.marks.get("crewed_turn", -1)) == engine.state.turn_number:
+				r.error = "crewed already this turn"
+				return r
+			obj.marks["crewed_turn"] = engine.state.turn_number
+			obj.marks["crewed_by"] = pick.duplicate()
 			for cid in pick:
 				_obj(int(cid)).tapped = true
 			engine.animate_until_eot(obj, ["Artifact", "Creature"])
+			_crewed(obj, pick, "CREWED", "CREWS")
 		_:
 			var err := _submit_more(pid, obj, def, kw, action.extra)
 			if err != "":
@@ -1834,35 +2115,25 @@ func _more_specials(pid: int, sorcery_ok: bool) -> Array:
 		var def := _def(obj)
 		if def == null:
 			continue
-		var kw := def.kw()
-		if kw.has("plot") and sorcery_ok and engine.can_afford(pid, _cost(str(kw.plot))):
+		var kw := kw_of(obj)
+		if kw.has("plot") and sorcery_ok and engine.can_afford(pid, _kcost(pid, obj, "plot", str(kw.plot))):
 			out.append(_special(pid, obj, "plot", "Plot %s" % str(kw.plot), "Exile it; cast it free on a later turn as a sorcery"))
 		if kw.has("foretell") and my_turn and engine.can_afford(pid, _cost("{2}")):
 			out.append(_special(pid, obj, "foretell", "Foretell ({2})", "Exile it; cast it for %s on a later turn" % str(kw.foretell)))
-		if kw.has("transmute") and sorcery_ok and engine.can_afford(pid, _cost(str(kw.transmute))):
+		if kw.has("transmute") and sorcery_ok and engine.can_afford(pid, _kcost(pid, obj, "transmute", str(kw.transmute))):
 			out.append(_special(pid, obj, "transmute", "Transmute %s" % str(kw.transmute), "Discard it: find a card with mana value %d" % def.cmc))
-		for a in def.abilities:
-			var ab := a as Ability
-			if ab == null or not ab.is_activated():
-				continue
-			var hand_kind := ""
-			if ab.restrictions.has("CHANNEL"):
-				hand_kind = "Channel"
-			elif ab.restrictions.has("FORECAST") and my_turn and st.step == EngineEnums.Step.UPKEEP and int(obj.marks.get("forecast_turn", -1)) != st.turn_number:
-				hand_kind = "Forecast"
-			if hand_kind == "" or not engine.can_afford(pid, _ability_mana(ab)):
-				continue
-			out.append(_special(pid, obj, "hand_ability", "%s %s" % [hand_kind, _ability_mana_text(ab)], _short(ab.text), {"ability_id": str(ab.ability_id)}))
+
 	if sorcery_ok:
 		for gid in _zone_ids(EngineEnums.ZoneId.GRAVEYARD, pid):
 			var g := _obj(int(gid))
 			var gd := _def(g)
 			if gd == null:
 				continue
-			var gk := gd.kw()
-			if gk.has("unearth") and engine.can_afford(pid, _cost(str(gk.unearth))):
-				out.append(_special(pid, g, "unearth", "Unearth %s" % str(gk.unearth), "Return it with haste; exile it at end of turn or if it would leave"))
-			if gk.has("scavenge") and engine.can_afford(pid, _cost(str(gk.scavenge))) and not _creatures_of(pid).is_empty():
+			var gk := kw_of(g)
+			if gk.has("unearth"):
+				for uway in CastCosts.ways(self, pid, g, gk, "unearth", str(gk.unearth)):
+					out.append(_special(pid, g, "unearth", "Unearth %s" % str(uway.text), "Return it with haste; exile it at end of turn or if it would leave", uway.extra))
+			if gk.has("scavenge") and engine.can_afford(pid, _kcost(pid, g, "scavenge", str(gk.scavenge))) and not _creatures_of(pid).is_empty():
 				out.append(_special(pid, g, "scavenge", "Scavenge %s" % str(gk.scavenge), "Exile it: %s +1/+1 counters on a creature" % gd.power))
 	for oid in _zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 		var o := _obj(int(oid))
@@ -1870,25 +2141,25 @@ func _more_specials(pid: int, sorcery_ok: bool) -> Array:
 			continue
 		var k := kw_of(o)
 		## Aura swap (CR 702.65): any time you have priority; needs an Aura card in hand that fits what this one enchants.
-		if k.has("aura_swap") and o.owner_id == pid and o.attached_to != 0 and engine.can_afford(pid, _cost(str(k.aura_swap))) and _aura_swap_targets(pid, o) > 0:
+		if k.has("aura_swap") and o.owner_id == pid and o.attached_to != 0 and engine.can_afford(pid, _kcost(pid, o, "aura_swap", str(k.aura_swap))) and _aura_swap_targets(pid, o) > 0:
 			out.append(_special(pid, o, "aura_swap", "Aura swap %s" % str(k.aura_swap), "Exchange it with an Aura card in your hand"))
 		if not sorcery_ok:
 			continue
-		if k.has("transfigure") and _def(o) != null and engine.can_afford(pid, _cost(str(k.transfigure))):
+		if k.has("transfigure") and _def(o) != null and engine.can_afford(pid, _kcost(pid, o, "transfigure", str(k.transfigure))):
 			out.append(_special(pid, o, "transfigure", "Transfigure %s" % str(k.transfigure), "Sacrifice it: search for a creature with mana value %d" % _def(o).cmc))
-		if k.has("outlast") and not o.tapped and not o.summoned_this_turn and engine.can_afford(pid, _cost(str(k.outlast))):
+		if k.has("outlast") and not o.tapped and not o.summoned_this_turn and engine.can_afford(pid, _kcost(pid, o, "outlast", str(k.outlast))):
 			out.append(_special(pid, o, "outlast", "Outlast %s" % str(k.outlast), "Tap: a +1/+1 counter"))
-		if k.has("level_up") and engine.can_afford(pid, _cost(str(k.level_up))):
+		if k.has("level_up") and engine.can_afford(pid, _kcost(pid, o, "level_up", str(k.level_up))):
 			out.append(_special(pid, o, "level_up", "Level up %s" % str(k.level_up), "A level counter (level %d now)" % int(o.counters.get("level", 0))))
 		if k.has("station"):
 			var helper := _station_helper(pid, o)
 			if helper != null:
 				out.append(_special(pid, o, "station", "Station (tap %s)" % _label(helper), "Charge counters equal to its power (%d now)" % int(o.counters.get("charge", 0))))
-		if k.has("saddle") and int(o.marks.get("saddled_turn", -1)) != engine.state.turn_number and not crew_creatures(pid, o, int(k.saddle)).is_empty():
+		if k.has("saddle") and int(o.marks.get("saddled_turn", -1)) != engine.state.turn_number and not crew_creatures(pid, o, int(k.saddle), "saddle").is_empty():
 			out.append(_special(pid, o, "saddle", "Saddle %d" % int(k.saddle), "Tap creatures with total power %d: saddled this turn" % int(k.saddle)))
-		if k.has("fortify") and engine.can_afford(pid, _cost(str(k.fortify))) and _best_land(pid) != null:
+		if k.has("fortify") and engine.can_afford(pid, _kcost(pid, o, "fortify", str(k.fortify))) and _best_land(pid) != null:
 			out.append(_special(pid, o, "fortify", "Fortify %s" % str(k.fortify), "Attach to a land you control"))
-		if k.has("reconfigure") and engine.can_afford(pid, _cost(str(k.reconfigure))):
+		if k.has("reconfigure") and engine.can_afford(pid, _kcost(pid, o, "reconfigure", str(k.reconfigure))):
 			out.append(_special(pid, o, "reconfigure", "Reconfigure %s" % str(k.reconfigure), "Unattach" if o.attached_to != 0 else "Attach to a creature you control (it stops being a creature)"))
 	return out
 
@@ -1902,12 +2173,14 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 		"plot":
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("plot") or not sorcery_ok:
 				return "can't plot that"
-			if not engine.pay_now(pid, _cost(str(kw.plot))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "plot", str(kw.plot))):
 				return "can't pay"
 			var ex: GameObject = st.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, pid)
 			if ex != null:
 				ex.exile_cast = "plot"
 				ex.plotted_turn = st.turn_number
+				if engine.triggers != null:
+					engine.triggers.fire_object_event(engine, "PLOTTED", ex, {player_id = pid, object_id = ex.object_id})
 		"foretell":
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("foretell") or pid != st.active_player_id:
 				return "can't foretell that"
@@ -1915,12 +2188,15 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 				return "can't pay"
 			var fx: GameObject = st.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, pid)
 			if fx != null:
+				fx.marks["foretell_cost"] = str(kw.foretell)
 				fx.exile_cast = "foretell"
 				fx.foretold_turn = st.turn_number
+				if engine.triggers != null:
+					engine.triggers.on_you(engine, "YOU_FORETELL", pid, fx)
 		"transmute":
 			if obj.zone != EngineEnums.ZoneId.HAND or not kw.has("transmute") or not sorcery_ok:
 				return "can't transmute that"
-			if not engine.pay_now(pid, _cost(str(kw.transmute))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "transmute", str(kw.transmute))):
 				return "can't pay"
 			var mv := def.cmc
 			engine.discard_card(pid, obj.object_id)
@@ -1929,32 +2205,13 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 				if _def(lc) != null and _def(lc).cmc == mv:
 					st.zones.move(lc.object_id, EngineEnums.ZoneId.HAND, pid)
 					break
+			engine.searched(pid)
 			engine.shuffle_library(pid)
-		"hand_ability":
-			var ab: Ability = null
-			for a in def.abilities:
-				if str((a as Ability).ability_id) == str(extra.get("ability_id", "")):
-					ab = a
-			if ab == null or obj.zone != EngineEnums.ZoneId.HAND:
-				return "no such ability"
-			if not engine.pay_now(pid, _ability_mana(ab)):
-				return "can't pay"
-			if ab.restrictions.has("CHANNEL"):
-				engine.discard_card(pid, obj.object_id)
-			else:
-				obj.marks["forecast_turn"] = st.turn_number
-			var targets: Array = []
-			var hostile := TargetingManager.effects_hostile(ab.effects)
-			for slot in ab.targets:
-				var tid := engine.targeting.auto_pick(engine, slot, obj.object_id, pid, TargetingManager.slot_hostile(slot, hostile), targets) if engine.targeting != null else -1
-				targets.append(tid)
-			var e := engine.put_synthetic(obj, pid, ab.effects.duplicate(), {}, obj.object_id)
-			if e != null:
-				e.targets = targets
+
 		"unearth":
 			if obj.zone != EngineEnums.ZoneId.GRAVEYARD or not kw.has("unearth") or not sorcery_ok:
 				return "can't unearth that"
-			if not engine.pay_now(pid, _cost(str(kw.unearth))):
+			if not CastCosts.pay_outside(self, pid, obj, kw, "unearth", str(kw.unearth), extra):
 				return "can't pay"
 			var back: GameObject = st.zones.move(obj.object_id, EngineEnums.ZoneId.BATTLEFIELD, pid)
 			if back != null:
@@ -1966,19 +2223,19 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 			var who := _best_creature(pid)
 			if who == null:
 				return "no creature"
-			if not engine.pay_now(pid, _cost(str(kw.scavenge))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "scavenge", str(kw.scavenge))):
 				return "can't pay"
 			var n := int(def.power) if def.power.is_valid_int() else 0
 			st.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, pid)
-			who.counters["+1/+1"] = int(who.counters.get("+1/+1", 0)) + n
+			engine.add_counters(who, "+1/+1", n)
 		"transfigure":
 			if obj.zone != EngineEnums.ZoneId.BATTLEFIELD or not k.has("transfigure") or not sorcery_ok:
 				return "can't transfigure that"
-			if not engine.pay_now(pid, _cost(str(k.transfigure))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "transfigure", str(k.transfigure))):
 				return "can't pay"
 			## CR 702.71a: sacrifice it, then search for a creature card with the same mana value.
 			var mv := def.cmc
-			st.zones.move(obj.object_id, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
+			st.zones.sacrifice(obj.object_id)
 			var tfx := AbilityEffect.new()
 			tfx.kind = &"SEARCH_LIBRARY"
 			tfx.params = {"filter": {"type": "creature", "mv": mv}, "n": 1, "to": "BATTLEFIELD"}
@@ -1988,7 +2245,7 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 				return "can't aura swap that"
 			if _aura_swap_targets(pid, obj) <= 0:
 				return "no Aura in your hand fits"
-			if not engine.pay_now(pid, _cost(str(k.aura_swap))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "aura_swap", str(k.aura_swap))):
 				return "can't pay"
 			var sfx := AbilityEffect.new()
 			sfx.kind = &"AURA_SWAP"
@@ -1996,36 +2253,38 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 		"outlast":
 			if not k.has("outlast") or obj.tapped or not sorcery_ok:
 				return "can't outlast"
-			if not engine.pay_now(pid, _cost(str(k.outlast))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "outlast", str(k.outlast))):
 				return "can't pay"
 			obj.tapped = true
-			obj.counters["+1/+1"] = int(obj.counters.get("+1/+1", 0)) + 1
+			engine.add_counters(obj, "+1/+1", 1)
+			engine.triggers.on_ability_activated(engine, obj, pid, null, null, "outlast")
 		"level_up":
 			if not k.has("level_up") or not sorcery_ok:
 				return "can't level up"
-			if not engine.pay_now(pid, _cost(str(k.level_up))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "level_up", str(k.level_up))):
 				return "can't pay"
 			obj.counters["level"] = int(obj.counters.get("level", 0)) + 1
+			Events.counters_put(engine, obj, "level", 1, pid)
 		"station":
 			var helper := _station_helper(pid, obj)
 			if not k.has("station") or helper == null or not sorcery_ok:
 				return "can't station"
 			helper.tapped = true
-			obj.counters["charge"] = int(obj.counters.get("charge", 0)) + maxi(0, engine.power_of(helper))
+			obj.counters["charge"] = int(obj.counters.get("charge", 0)) + maxi(0, crew_power(helper, "station"))
+			Events.counters_put(engine, obj, "charge", maxi(0, crew_power(helper, "station")), pid)
 		"saddle":
-			var pick := crew_creatures(pid, obj, int(k.get("saddle", 0)))
+			var pick := crew_creatures(pid, obj, int(k.get("saddle", 0)), "saddle")
 			if not k.has("saddle") or pick.is_empty() or not sorcery_ok:
 				return "can't saddle"
 			for cid in pick:
 				_obj(int(cid)).tapped = true
 			obj.marks["saddled_turn"] = st.turn_number
-			if engine.triggers != null:
-				engine.triggers.fire_object_event(engine, "SADDLED", obj, {player_id = pid})
+			_crewed(obj, pick, "SADDLED", "SADDLES")
 		"fortify":
 			var land := _best_land(pid)
 			if not k.has("fortify") or land == null or not sorcery_ok:
 				return "can't fortify"
-			if not engine.pay_now(pid, _cost(str(k.fortify))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "fortify", str(k.fortify))):
 				return "can't pay"
 			obj.attached_to = land.object_id
 		"reconfigure":
@@ -2038,7 +2297,7 @@ func _submit_more(pid: int, obj: GameObject, def: CardDefinition, kw: Dictionary
 						host = c
 				if host == null:
 					return "no creature to attach to"
-			if not engine.pay_now(pid, _cost(str(k.reconfigure))):
+			if not engine.pay_now(pid, _kcost(pid, obj, "reconfigure", str(k.reconfigure))):
 				return "can't pay"
 			obj.attached_to = host.object_id if host != null else 0
 		_:
@@ -2058,20 +2317,6 @@ func _aura_swap_targets(pid: int, aura: GameObject) -> int:
 			n += 1
 	return n
 
-
-func _ability_mana(ab: Ability) -> ManaCost:
-	var c := ManaCost.new()
-	for cc in ab.costs:
-		if cc is AbilityCost and (cc as AbilityCost).kind == &"MANA":
-			c.absorb(_cost((cc as AbilityCost).mana))
-	return c
-
-
-func _ability_mana_text(ab: Ability) -> String:
-	for cc in ab.costs:
-		if cc is AbilityCost and (cc as AbilityCost).kind == &"MANA":
-			return (cc as AbilityCost).mana
-	return ""
 
 
 func _creatures_of(pid: int) -> Array:
@@ -2106,7 +2351,7 @@ func _station_helper(pid: int, ship: GameObject) -> GameObject:
 		var co := c as GameObject
 		if co.object_id == ship.object_id or co.tapped:
 			continue
-		if best == null or engine.power_of(co) > engine.power_of(best):
+		if best == null or crew_power(co, "station") > crew_power(best, "station"):
 			best = co
 	return best
 
@@ -2166,9 +2411,10 @@ func _ninjutsu(action: GameAction, ninja: GameObject, kw: Dictionary) -> SubmitR
 	if ninja.zone != EngineEnums.ZoneId.HAND or not kw.has("ninjutsu") or not _unblocked_attackers(pid).has(aid):
 		r.error = "no unblocked attacker"
 		return r
-	if not engine.pay_now(pid, _cost(str(kw.ninjutsu))):
+	if not engine.pay_now(pid, _kcost(pid, ninja, "ninjutsu", str(kw.ninjutsu))):
 		r.error = "can't pay"
 		return r
+	engine.triggers.on_ability_activated(engine, ninja, pid, null, null, "ninjutsu")
 	var cs := engine.state.combat as CombatState
 	var defender := int(cs.defenders.get(aid, cs.defending_player_id))
 	cs.attacker_ids.erase(aid)
@@ -2176,7 +2422,7 @@ func _ninjutsu(action: GameAction, ninja: GameObject, kw: Dictionary) -> SubmitR
 	var back: GameObject = engine.state.zones.move(aid, EngineEnums.ZoneId.HAND, _obj(aid).owner_id)
 	var landed: GameObject = engine.state.zones.move(ninja.object_id, EngineEnums.ZoneId.BATTLEFIELD, pid)
 	if landed != null:
-		landed.tapped = true
+		engine.land_tapped(landed)
 		cs.attacker_ids.append(landed.object_id)
 		cs.defenders[landed.object_id] = defender
 	r.ok = back != null
@@ -2197,11 +2443,33 @@ func ward_of(o: GameObject) -> Dictionary:
 	return {}
 
 
+## Every ward the permanent has: its own and the ones others give it ("Dragons you control have ward {1}"). Each triggers by itself
+## (CR 702.21b).
+func wards_of(o: GameObject) -> Array:
+	if o == null:
+		return []
+	var out: Array = []
+	if not (engine.layers != null and engine.layers.loses_abilities(engine.state, o)):
+		var own := ward_of(o)
+		if not own.is_empty():
+			out.append(own)
+	if engine.layers != null:
+		for k in engine.layers.snapshot(engine.state, o).get("keywords", PackedStringArray()):
+			if str(k).to_lower().begins_with("ward {"):
+				out.append({"cost": str(k).substr(5), "life": 0})
+			elif str(k).to_lower().begins_with("ward—"):
+				var given := {}
+				if KeywordLines._one(str(k).to_lower(), given) and given.has("ward"):
+					out.append(given.ward)
+	return out
+
+
 ## Called when a spell or ability goes on the stack: each of its targets with ward gets a ward trigger.
 func check_ward(entry: StackEntry) -> void:
 	if entry == null:
 		return
 	var seen := {}
+	Events.aimed(engine, entry)
 	for tid in entry.targets:
 		var t := _obj(int(tid))
 		## "When ~ becomes the target of a spell or ability, sacrifice it." / "... an opponent controls, ..." / "Whenever ~ becomes
@@ -2232,13 +2500,13 @@ func check_ward(entry: StackEntry) -> void:
 					engine.triggers._put_trigger(engine, att, aab as Ability, {"object_id": t.object_id, "player_id": entry.controller_id})
 		if t == null or t.zone != EngineEnums.ZoneId.BATTLEFIELD or t.controller_id == entry.controller_id:
 			continue
-		var w := ward_of(t)
-		if w.is_empty():
-			continue
-		var fx := AbilityEffect.new()
-		fx.kind = &"WARD"
-		fx.params = {"cost": str(w.get("cost", "")), "life": int(w.get("life", 0)), "target_stack_id": entry.stack_id}
-		engine.put_synthetic(t, t.controller_id, [fx], {})
+		for w in wards_of(t):
+			var fx := AbilityEffect.new()
+			fx.kind = &"WARD"
+			fx.params = {"cost": str(w.get("cost", "")), "life": int(w.get("life", 0)), "target_stack_id": entry.stack_id}
+			if w.has("costs"):
+				fx.params["costs"] = w["costs"]
+			engine.put_synthetic(t, t.controller_id, [fx], {})
 
 
 # --- Turn hooks -------------------------------------------------------------------------------------
@@ -2269,13 +2537,40 @@ func on_untap(pid: int) -> void:
 		if q != null and q.controller_id == pid and kw_of(q).has("phasing") and not q.phased_out and not came_in.has(q.object_id):
 			q.phased_out = true
 			bf.object_ids.erase(q.object_id)
+			engine.triggers.fire_object_event(engine, "PHASED_OUT", q, engine.triggers._ctx_for(engine, q))
+	for in_id in came_in:
+		engine.triggers.fire_object_event(engine, "PHASED_IN", _obj(int(in_id)), engine.triggers._ctx_for(engine, _obj(int(in_id))))
+
+
+## A Vehicle was crewed or a Mount saddled (CR 702.122, 702.171): triggers of the one, then of each creature tapped for it.
+func _crewed(obj: GameObject, by: Array, on: String, each_on: String) -> void:
+	if engine.triggers == null:
+		return
+	engine.triggers.fire_object_event(engine, on, obj, engine.triggers._ctx_for(engine, obj))
+	for cid in by:
+		var c := _obj(int(cid))
+		if c != null:
+			var ctx := engine.triggers._ctx_for(engine, c)
+			ctx["other_id"] = obj.object_id
+			engine.triggers.fire_object_event(engine, each_on, c, ctx)
 
 
 ## Upkeep and end step beginnings, called from the trigger manager.
 func on_step_begin(step: int, active: int) -> void:
+	if step == EngineEnums.Step.PRECOMBAT_MAIN and active >= 0 and active < engine.state.players.size() and engine.state.players[active].rad > 0:
+		var glow := AbilityEffect.new()
+		glow.kind = &"RAD_TURN"
+		engine.put_synthetic(null, active, [glow], {})
 	if step == EngineEnums.Step.UPKEEP:
 		_suspend_tick(active)
 		_rebound_tick(active)
+		## Epic (CR 702.50a): "At the beginning of each of your upkeeps, copy this spell except for its epic ability."
+		if active >= 0 and active < engine.state.players.size():
+			for ei in engine.state.players[active].epic_spells.size():
+				var again := AbilityEffect.new()
+				again.kind = &"EPIC_COPY"
+				again.params = {"i": ei}
+				engine.put_synthetic(null, active, [again], {}, int((engine.state.players[active].epic_spells[ei] as StackEntry).source_id))
 		## The initiative (CR 725.2): its holder ventures into Undercity at the beginning of their upkeep.
 		if engine.state.initiative_id == active:
 			var vfx := AbilityEffect.new()
@@ -2293,7 +2588,7 @@ func on_step_begin(step: int, active: int) -> void:
 			if o != null and o.sacrifice_at_end:
 				var blitzed := bool(o.marks.get("blitzed", false))
 				var who := o.controller_id
-				var gone: GameObject = engine.state.zones.move(o.object_id, EngineEnums.ZoneId.GRAVEYARD, o.owner_id)
+				var gone: GameObject = engine.state.zones.sacrifice(o.object_id)
 				if blitzed and gone != null and gone.zone == EngineEnums.ZoneId.GRAVEYARD:
 					engine.draw_card(who)
 				continue
@@ -2339,10 +2634,17 @@ func _rebound_tick(active: int) -> void:
 
 
 ## Damage dealt to a player (any source); combat damage also records which creature types connected (prowl).
-func note_player_damaged(pid: int, source: GameObject, combat: bool) -> void:
+func note_player_damaged(pid: int, source: GameObject, combat: bool, amount: int = 0) -> void:
 	if pid < 0 or pid >= engine.state.players.size():
 		return
 	engine.state.players[pid].damaged_this_turn = true
+	engine.state.players[pid].damage_this_turn += amount
+	if source != null:
+		source.marks["dealt damage"] = true
+	if source != null and engine.is_creature_now(source) and not engine.state.players[pid].hurt_by_turn.has(source.object_id):
+		engine.state.players[pid].hurt_by_turn.append(source.object_id)
+	if not combat:
+		engine.state.players[pid].noncombat_damaged_turn = engine.state.turn_number
 	## Combat damage to the player with the initiative takes it (CR 725.2).
 	if combat and source != null and engine.state.initiative_id == pid and source.controller_id != pid:
 		KeywordActions.take_initiative(engine, source.controller_id)
@@ -2361,6 +2663,14 @@ func note_player_damaged(pid: int, source: GameObject, combat: bool) -> void:
 func on_new_turn() -> void:
 	_day_night_turn()
 	engine.state.creatures_died_this_turn = 0
+	engine.state.deaths_this_turn = []
+	engine.state.goes_instead = []
+	engine.state.resolved_this_turn = {}
+	engine.state.died_this_turn = 0
+	engine.state.left_defs.clear()
+	engine.state.cast_entries.clear()
+	engine.state.attacks_this_turn = []
+	engine.state.entered_this_turn = []
 	if engine.state.active_player_id >= 0 and engine.state.active_player_id < engine.state.players.size():
 		engine.state.players[engine.state.active_player_id].turns_taken += 1
 	var cast_total := 0
@@ -2372,17 +2682,24 @@ func on_new_turn() -> void:
 	engine.state.spells_last_turn_most = cast_most
 	for p in engine.state.players:
 		p.damaged_this_turn = false
+		p.damage_this_turn = 0
 		p.combat_damagers_types = []
 		p.draws_this_turn = 0
+		p.drew_in_draw_step = false
 		p.nonland_entered_this_turn = 0
+		p.hurt_by_turn = []
+		p.graveyard_cards_turn = 0
 		p.attacked_this_turn = false
-		engine.state.prevention = []
+		RulesEngine.Shields.new_turn(engine)
 		p.life_gained_this_turn = 0
 		p.life_lost_this_turn = 0
+		p.turn_facts = {}
 		p.permanents_left_this_turn = 0
 		p.descended_this_turn = false
+		p.sacrificed_this_turn = []
 		p.mana_spent_spells_turn = 0
 		p.spells_this_turn = []
+		p.spells_cast = []
 
 
 ## Day and night (CR 726): it becomes day when a daybound permanent appears and it's neither; each turn, if it's
@@ -2399,15 +2716,22 @@ func _day_night_turn() -> void:
 		return
 	var prev := (st.active_player_id - 1 + n) % n
 	var cast := (st.players[prev].spells_this_turn as Array).size()
-	var was := st.day_night
 	if st.day_night == "day" and cast == 0:
-		st.day_night = "night"
+		make_it("night")
 	elif st.day_night == "night" and cast >= 2:
-		st.day_night = "day"
+		make_it("day")
+	else:
+		sync_day_night()
+
+
+## "It becomes day." / "It becomes night." (CR 726.2)
+func make_it(which: String) -> void:
+	var was := engine.state.day_night
+	engine.state.day_night = which
 	sync_day_night()
-	## "Whenever day becomes night or night becomes day" (CR 726.2): each player's permanents that watch it.
-	if st.day_night != was and engine.triggers != null:
-		for pid in n:
+	## "Whenever day becomes night or night becomes day": each player's permanents that watch it, not the first time it becomes day or night
+	if was != "" and which != was and engine.triggers != null:
+		for pid in engine.state.players.size():
 			engine.triggers.fire_player_event(engine, "DAY_NIGHT_CHANGED", pid, {})
 
 
@@ -2466,7 +2790,7 @@ func on_drawn(pid: int, card: GameObject) -> void:
 	if engine.state.players[pid].draws_this_turn != 1:
 		return
 	var d := _def(card)
-	if d == null or not d.kw().has("miracle"):
+	if d == null or not kw_of(card).has("miracle"):
 		return
 	var fx := AbilityEffect.new()
 	fx.kind = &"MIRACLE"
@@ -2481,6 +2805,16 @@ func with_goaded(pid: int, ids: Array, legal: Array) -> Array:
 		var o := _obj(int(oid))
 		## Goaded (CR 701.15b) by an effect, or by an Aura on it: "Enchanted creature gets +2/+2 and is goaded." (Psychic Impetus)
 		var by_aura := o != null and engine.layers != null and not engine.layers.attached_specs(engine.state, o, "goaded").is_empty()
-		if o != null and (not o.goaded_by.is_empty() or by_aura) and not out.has(int(oid)):
+		if o != null and (is_goaded(engine.state, o) or by_aura or engine.CombatRules.has(engine, o, "goaded")) and not out.has(int(oid)):
 			out.append(int(oid))
 	return out
+
+
+## Whether an effect goads the creature now: until that player's next turn, or while a longer one lasts.
+static func is_goaded(st: GameState, o: GameObject) -> bool:
+	if not o.goaded_by.is_empty():
+		return true
+	for live in o.marks.get("goaded_while", []):
+		if (live as Dictionary).is_empty() or not Lasting.over(st, live, o.object_id):
+			return true
+	return false

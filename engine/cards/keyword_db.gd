@@ -19,7 +19,7 @@ const KEYWORDS := {
 	"deathtouch": {"status": "ENFORCED", "cr": "702.2", "note": "Any damage it deals to a creature is lethal."},
 	"lifelink": {"status": "ENFORCED", "cr": "702.15", "note": "Damage dealt also gains you that much life."},
 	"indestructible": {"status": "ENFORCED", "cr": "702.12", "note": "Not destroyed by lethal damage or destroy effects."},
-	"hexproof": {"status": "ENFORCED", "cr": "702.11", "note": "Can't be the target of spells or abilities your opponents control."},
+	"hexproof": {"status": "ENFORCED", "cr": "702.11", "note": "Can't be the target of spells or abilities your opponents control. \"Hexproof from\" a quality stops only sources with it."},
 	"shroud": {"status": "ENFORCED", "cr": "702.18", "note": "Can't be the target of spells or abilities."},
 	"haste": {"status": "ENFORCED", "cr": "702.10", "note": "Can attack and use {T} abilities the turn it arrives."},
 	"defender": {"status": "ENFORCED", "cr": "702.3", "note": "Can't attack."},
@@ -29,8 +29,9 @@ const KEYWORDS := {
 	"prowess": {"status": "READ", "cr": "702.108", "note": "Gets +1/+1 until end of turn whenever you cast a noncreature spell."},
 	"devoid": {"status": "NONE", "cr": "702.114", "note": "Colorless."},
 	"partner": {"status": "NONE", "cr": "702.124", "note": "Deck building only."},
+	"prepared": {"status": "ENFORCED", "cr": "722.3", "note": "While it's prepared you may cast a copy of its spell from exile, paying that spell's cost at the usual time for it. Casting it unprepares the creature."},
 	"ascend": {"status": "ENFORCED", "cr": "702.131", "note": "The city's blessing is gained at ten permanents and kept for the rest of the game (PlayerState.citys_blessing)."},
-	"ward": {"status": "ENFORCED", "cr": "702.21", "note": "Counter a spell or ability that targets it unless its controller pays the ward cost (mana or life)."},
+	"ward": {"status": "ENFORCED", "cr": "702.21", "note": "Counter a spell or ability that targets it unless its controller pays the ward cost (mana, life, or a card: discard, sacrifice, ...)."},
 	"kicker": {"status": "ENFORCED", "cr": "702.33", "note": "Optional extra cost when casting; if it was kicked effects are read."},
 	"multikicker": {"status": "ENFORCED", "cr": "702.33c", "note": "Optional extra cost, paid 1 to 3 times from the cast menu."},
 	"cycling": {"status": "ENFORCED", "cr": "702.29", "note": "Pay the cost and discard this card from hand: draw a card (special action on the hand card)."},
@@ -265,7 +266,7 @@ const KEYWORDS := {
 	"casualty": {"status": "ENFORCED", "cr": "702.153", "note": "Sacrifice a creature with power N or more as you cast it to copy it."},
 	"ravenous": {"status": "READ", "cr": "702.156", "note": "Enters with X +1/+1 counters; draw a card if X is 5 or more."},
 	"squad": {"status": "ENFORCED", "cr": "702.157", "note": "Pay the squad cost any number of times for token copies as it enters."},
-	"space sculptor": {"status": "ENFORCED", "cr": "702.158", "note": "Creatures get sectors (alpha, beta, gamma)."},
+	"space sculptor": {"status": "PARTIAL", "cr": "702.158", "note": "Creatures get sectors (alpha, beta, gamma)."},
 	"visit": {"status": "NONE", "cr": "702.159", "note": "Attractions only."},
 	"prototype": {"status": "ENFORCED", "cr": "702.160", "note": "Cast it with the smaller cost and power/toughness."},
 	"living metal": {"status": "ENFORCED", "cr": "702.161", "note": "An artifact creature during your turn."},
@@ -304,7 +305,7 @@ const KEYWORDS := {
 
 ## Entries that are never a whole keyword line on their own: keyword actions are effect sentences ("Goad target
 ## creature.") and ability words label an ability whose text still has to be read ("Eminence — As long as ...").
-const NOT_LINES := ["goad", "suspect", "support", "manifest", "cloak", "connive", "adapt", "learn", "incubate", "fateseal",
+const NOT_LINES := ["goad", "scry", "surveil", "investigate", "discover", "the monarch", "mill", "suspect", "support", "manifest", "cloak", "connive", "adapt", "learn", "incubate", "fateseal",
 	"explore", "proliferate", "populate", "amass", "bolster", "behold", "clash", "empower", "double", "eminence",
 	"celebration", "corrupted", "imprint", "pack tactics", "probing telepathy", "lieutenant", "ferocious", "formidable",
 	"enrage", "landfall", "loyalty", "saga", "protection", "activate", "attach", "cast", "counter", "create", "destroy",
@@ -313,7 +314,7 @@ const NOT_LINES := ["goad", "suspect", "support", "manifest", "cloak", "connive"
 	"exert", "assemble", "venture into the dungeon", "open an attraction", "roll to visit your attractions",
 	"the ring tempts you", "face a villainous choice", "time travel", "collect evidence", "forage", "manifest dread",
 	"endure", "harness", "airbend", "earthbend", "waterbend", "blight", "heal", "recruit", "empower jace", "fight",
-	"landwalk", "solved", "exhaust", "max speed", "power-up", "infinity", "boast", "forecast", "visit"]
+	"solved", "exhaust", "max speed", "power-up", "infinity", "boast", "forecast", "visit"]
 
 
 ## "Ward {2}" -> {"name": "ward", ...entry}; {} when the line doesn't start with a known keyword.
@@ -347,6 +348,12 @@ static func _boundary(low: String, n: int) -> bool:
 
 ## Whether every comma-separated part of a line is a keyword the engine already handles (or needs none).
 static func line_is_handled(line: String) -> bool:
+	## "Partner with Trynn, Champion of Freedom": the partner's name may hold a comma.
+	if line.to_lower().begins_with("partner with "):
+		return true
+	## "Flashback—{1}{U}, Pay 3 life": the comma is inside the cost.
+	if line.contains("—") and line.contains(",") and KeywordLines.is_keyword_line(line):
+		return true
 	## "protection from white and from blue" may itself hold commas ("from white, from blue, and from black").
 	var low_all := line.to_lower()
 	var pi := low_all.find("protection from ")
@@ -365,11 +372,84 @@ static func line_is_handled(line: String) -> bool:
 			return false
 		if str(e.get("name")) == "protection from" and not _color_protection(str(part)):
 			return false
+		if not works(str(part), e):
+			return false
 	return true
 
 
+static var _works_memo := {}
+
+
+## A keyword with a cost, a number or a quality counts only in a form the engine plays: "Equip {2}" being handled doesn't make
+## "Equip—Discard a card" handled. Plain words the rules check by name need nothing more; every other form must be understood by
+## KeywordLines (costs, numbers, qualities) or turn into an ability (OracleIr.keyword_reads).
+static func works(part: String, e: Dictionary) -> bool:
+	var low := part.to_lower().strip_edges().trim_suffix(".")
+	for w in ["this creature", "this permanent", "this enchantment", "this artifact", "this equipment", "this land"]:
+		low = low.replace(str(w), "~")
+	## (the head of a station or level band: "STATION 8+", "LEVEL 2-6"; the lines under it are read by themselves)
+	if RegEx.create_from_string("^(?:station|level) \\d+(?:\\+|-\\d+)$").search(low) != null:
+		return true
+	var name := str(e.get("name"))
+	var status := str(e.get("status"))
+	if status == "NONE" or name in ["protection from", "protection"] or (low == name and status == "ENFORCED"):
+		return true
+	if not _works_memo.has(low):
+		_works_memo[low] = KeywordLines.is_keyword_line(low) or OracleIr.keyword_reads(low)
+	return bool(_works_memo[low])
+
+
 static func _color_protection(part: String) -> bool:
-	return not protection_colors(part).is_empty()
+	return not qualities(part).is_empty()
+
+
+static var _qualities_memo := {}
+const QUALITY_TYPES := {"artifact": "artifact", "creature": "creature", "enchantment": "enchantment", "land": "land", "planeswalker": "planeswalker", "battle": "battle",
+	"instant": "instant", "sorcery": "sorcery", "sorceries": "sorcery"}
+
+
+## What "protection from ..." or "hexproof from ..." names (CR 702.16a, 702.11d), as a list of qualities, any of which is enough:
+## {color: "R"} / {mono} / {multi} / {everything} / {mv_min: n} / {mv_max: n} / {query: {...}} (types, subtypes, "legendary creatures").
+## [] when a part of it isn't understood.
+static func qualities(line: String) -> Array:
+	var low := line.to_lower().strip_edges().trim_suffix(".")
+	if _qualities_memo.has(low):
+		return _qualities_memo[low]
+	var out := _read_qualities(low)
+	_qualities_memo[low] = out
+	return out
+
+
+static func _read_qualities(low: String) -> Array:
+	var rest := low.trim_prefix("protection from ").trim_prefix("hexproof from ")
+	if rest == low:
+		return []
+	if rest in ["each color", "all colors"]:
+		rest = "white, blue, black, red, green"
+	var out: Array = []
+	var letters := {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
+	for part in rest.replace(", and from ", ",").replace(" and from ", ",").replace(", from ", ",").replace(", and ", ",").replace(" and ", ",").split(","):
+		var w := str(part).strip_edges().trim_prefix("from ")
+		if letters.has(w):
+			out.append({"color": letters[w]})
+			continue
+		if w in ["monocolored", "multicolored", "everything"]:
+			out.append({{"monocolored": "mono", "multicolored": "multi", "everything": "everything"}[w]: true})
+			continue
+		var mv := RegEx.create_from_string("^mana value (\\d+) or (less|greater)$").search(w)
+		if mv != null:
+			out.append({"mv_min" if mv.get_string(2) == "greater" else "mv_max": int(mv.get_string(1))})
+			continue
+		var one := w.trim_suffix("s")
+		if QUALITY_TYPES.has(w) or QUALITY_TYPES.has(one):
+			out.append({"query": {"type": QUALITY_TYPES[w] if QUALITY_TYPES.has(w) else QUALITY_TYPES[one]}})
+			continue
+		## (a creature type: "Dragons", "Elves", "Phyrexians"; "legendary creatures", "non-Spirit creatures")
+		var q := OracleIr.quality_query(w)
+		if q.is_empty():
+			return []
+		out.append({"query": q})
+	return out
 
 
 ## "Protection from white and from blue" -> ["W", "U"]; "protection from each color" -> all five.

@@ -6,3 +6,5 @@ extends Resource
 var kind: StringName = &"MANA"
 var mana: String = ""
 var from: StringName = &""
+## A PART cost (engine/costs/ability_costs.gd): {"kind": "sacrifice", "n": "X", "query": {...}, "text": "sacrifice x lands"}.
+var part: Dictionary = {}
