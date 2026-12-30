@@ -10,6 +10,7 @@ extends RefCounted
 ##   once   "the next time": used up by one damage event
 ##   move   who is dealt it instead: a `to` side, plus "source" (its controller), "owner"
 ##   instead   the damage isn't prevented but replaced by what `then` does
+##   passes    the damage is dealt all the same, and `then` comes with it
 ##   then   what comes with it: [{"effects", "targets", "from": only for that source, "sure": even when nothing was prevented, "ability": a trigger}]
 ## Preload this file, it has no class name: const Shields := preload("res://engine/replacement/shields.gd").
 
@@ -20,7 +21,8 @@ static var _used: Array = []
 
 
 static func has_any(engine: RulesEngine) -> bool:
-	return not engine.state.prevention.is_empty() or not (engine.layers.board(engine.state)["shields"] as Array).is_empty()
+	return not engine.state.prevention.is_empty() or not (engine.layers.board(engine.state)["shields"] as Array).is_empty() \
+			or engine.layers.handed_statics(engine.state).any(func(h: Array) -> bool: return (h[1] as Ability).static_spec.has("shield"))
 
 
 ## What is left of `amount` for this player or permanent once every shield that applies did what it does.
@@ -37,11 +39,27 @@ static func left(engine: RulesEngine, target: GameObject, pid: int, amount: int,
 		if _used.has(key) or not _covers(engine, src, rule, dealer, target, pid, amount, combat):
 			continue
 		var moves := rule.has("move")
+		if moves and (engine.stuck_damage or (target != null and int(target.marks.get("sure_hurt", -1)) == engine.state.turn_number)):
+			continue
+		## ("instead that source deals that much damage to you and ~ deals that much damage to that source's controller": all of it still arrives)
+		if bool(rule.get("passes", false)):
+			_spend(engine, rule, amount)
+			_then(engine, hit, dealer, target, pid, amount)
+			continue
 		var stops := mini(amount, _how_much(engine, src, rule, amount))
+		## ("prevent X of that damage" from a creature that deals it to several at once: X in all)
+		if bool(rule.get("in_all", false)):
+			var tab := "%s:%d" % [key, source_id]
+			var spent := engine.state.shared_prevention
+			if int((spent.get(tab, [-1, 0]) as Array)[0]) == engine.state.damage_event:
+				stops = mini(amount, maxi(0, _how_much(engine, src, rule, amount) - int(spent[tab][1])))
+			else:
+				spent[tab] = [engine.state.damage_event, 0]
+			spent[tab][1] = int(spent[tab][1]) + stops
 		if stops <= 0:
 			continue
 		## (damage that can't be prevented is dealt, but what comes with the prevention still happens, CR 615.12)
-		if not moves and not bool(rule.get("instead", false)) and engine._unpreventable(source_id, combat):
+		if not moves and not bool(rule.get("instead", false)) and engine._unpreventable(source_id, combat, target):
 			_then(engine, hit, dealer, target, pid, 0)
 			continue
 		if moves:
@@ -57,6 +75,8 @@ static func left(engine: RulesEngine, target: GameObject, pid: int, amount: int,
 			continue
 		_spend(engine, rule, stops)
 		amount -= stops
+		if target == null and pid >= 0 and not bool(rule.get("instead", false)):
+			engine.told_spared(pid, stops)
 		_then(engine, hit, dealer, target, pid, stops)
 	return maxi(0, amount)
 
@@ -69,6 +89,9 @@ static func _rules(engine: RulesEngine) -> Array:
 		var src: GameObject = engine.state.objects.get(oid)
 		if src == null or src.face_down or src.phased_out or not (src.definition is CardDefinition) or engine.layers.loses_abilities(engine.state, src):
 			continue
+		## ("Until end of turn, ~ loses "Prevent all damage that would be dealt to ~."")
+		if int(src.marks.get("shield_off", -1)) == engine.state.turn_number:
+			continue
 		var i := 0
 		for a in (src.definition as CardDefinition).abilities:
 			var ab := a as Ability
@@ -77,6 +100,13 @@ static func _rules(engine: RulesEngine) -> Array:
 			for rule in ab.static_spec["shield"] if ab.static_spec["shield"] is Array else [ab.static_spec["shield"]]:
 				i += 1
 				(others if (rule as Dictionary).has("then") or (rule as Dictionary).has("move") else free).append({"src": src, "rule": rule, "key": "%d:%d" % [src.object_id, i]})
+	## (Until end of turn, target creature gains "If ~ would deal combat damage to a player, prevent that damage. ...")
+	for handed in engine.layers.handed_statics(engine.state):
+		var lent := handed[1] as Ability
+		if not lent.static_spec.has("shield"):
+			continue
+		for rule2 in lent.static_spec["shield"] if lent.static_spec["shield"] is Array else [lent.static_spec["shield"]]:
+			others.append({"src": handed[0], "rule": rule2, "key": "h%d:%d" % [(handed[0] as GameObject).object_id, others.size()]})
 	for s in engine.state.prevention:
 		if (s as Dictionary).has("shield"):
 			others.append({"src": s["src"], "rule": s["shield"], "key": "s%d" % int(s["id"]), "made": s})
@@ -91,6 +121,13 @@ static func _covers(engine: RulesEngine, src: GameObject, rule: Dictionary, deal
 	if rule.has("spent") and int(rule["spent"]) != engine.state.damage_event:
 		return false
 	if rule.has("cond") and not engine.layers.condition_met(engine.state, src, rule["cond"]):
+		return false
+	## ("if a spell or ability that targets that creature would cause a source to deal damage to that creature")
+	if bool(rule.get("aimed", false)) and (target == null or engine.state.acting.is_empty() or not (engine.state.acting.back() as StackEntry).targets.has(target.object_id)):
+		return false
+	## ("... by another creature if they share a color")
+	if bool((rule["from"] as Dictionary).get("share_color", false)) and (dealer == null or target == null or dealer == target \
+			or not Array(dealer.colors_now()).any(func(c: Variant) -> bool: return Array(target.colors_now()).has(c))):
 		return false
 	return DamageMods._to_ok(engine, src, rule["to"], target, pid) and DamageMods._from_ok(engine, src, rule["from"], dealer)
 
@@ -261,7 +298,7 @@ static func make(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, so
 	tidy(engine)
 	var p: Dictionary = fx.params
 	var rule := {"from": {}, "to": {}}
-	for k in ["combat", "instead", "once", "at_most", "at_least"]:
+	for k in ["combat", "instead", "once", "at_most", "at_least", "aimed", "passes"]:
 		if p.has(k):
 			rule[k] = p[k]
 	if p.has("then"):
@@ -411,7 +448,10 @@ static func _picked_source(ex: AbilityExecutor, engine: RulesEngine, entry: Stac
 		var o: GameObject = engine.state.objects.get(oid)
 		if o == null or seen.has(oid) or not (o.definition is CardDefinition):
 			continue
-		if side.get("q") is Dictionary and not engine._combat_q(o, ref, side["q"]):
+		if side.get("q") is Dictionary and not engine._combat_q(o, ref, side["q"].duplicate() if not (side["q"] as Dictionary).has("paid_hue") else {}):
+			continue
+		## ("a source of your choice that shares a color with the mana spent on this activation cost")
+		if side.get("q") is Dictionary and (side["q"] as Dictionary).has("paid_hue") and not Array(o.colors_now()).any(func(c: Variant) -> bool: return (entry.ctx.get("act_hues", []) as Array).has(str(c))):
 			continue
 		seen.append(oid)
 		options.append(ex._card_option(engine, oid))

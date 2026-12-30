@@ -211,8 +211,13 @@ func test_hickory_woodlot_is_sacrificed_when_empty() -> void:
 	assert_eq(int(lot.counters.get("depletion", 0)), 2, "it enters with two depletion counters")
 	lot.counters["depletion"] = 1
 	lot.tapped = false
-	assert_true(Play.activate(engine, 0, lot, Play.ability(lot)).ok, "tapped for {G}{G}")
-	Play.resolve(engine)
+	var tap := GameAction.new()
+	tap.kind = GameAction.Kind.ACTIVATE_MANA_ABILITY
+	tap.player_id = 0
+	tap.object_id = lot.object_id
+	tap.ability_id = Play.ability(lot, &"MANA").ability_id
+	assert_true(engine.submit(tap).ok, "tapped for {G}{G}")
+	assert_eq(engine.state.stack.entries.size(), 0, "a mana ability, whatever else it does (CR 605.1a)")
 	assert_eq(Play.count_in(engine, EngineEnums.ZoneId.GRAVEYARD, 0, "Hickory Woodlot"), 1, "no depletion counters left: sacrificed")
 
 

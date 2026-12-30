@@ -32,6 +32,8 @@ static func rule(text: String) -> Dictionary:
 			return {}
 		when = {"kind": "TRIGGERED", "trigger": {"on": "REFLEXIVE"}, "costs": [], "targets": r._targets, "effects": r._effects, "restrictions": []}
 		s = after.get_string(1)
+	var cycled := s.contains(" and it wasn't cycled, ")
+	s = s.replace(" and it wasn't cycled, ", ", ")
 	var m := _m("^if (.+?) would (die|be put into (an?|your|an opponent's|enchanted player's) graveyards?(?: from (anywhere|the battlefield))?)( this turn)?, ([^.]+)$", s)
 	if m == null:
 		return {}
@@ -50,6 +52,8 @@ static func rule(text: String) -> Dictionary:
 	out.merge(to)
 	if not when.is_empty():
 		out["when"] = when
+	if cycled:
+		out["not_cycled"] = true
 	return out
 
 
@@ -77,6 +81,8 @@ static func _what(words: String, dies: bool) -> Dictionary:
 		return out.merged({"query": {}, "from_play": w == "a permanent"})
 	if w == "a card":
 		return out.merged({"query": {}, "tokens": false}, true)
+	if w == "a card that has a cycling ability":
+		return out.merged({"query": {"keyword": "Cycling"}, "tokens": false}, true)
 	var colors := _m("^an? (white|blue|black|red|green) or (white|blue|black|red|green) permanent, spell, or card not on the battlefield$", w)
 	if colors != null:
 		const LETTER := {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}

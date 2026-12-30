@@ -10,7 +10,9 @@ extends RefCounted
 ##   MAX_OTHER     "... unless you control two or fewer other lands."
 ##   MIN_OTHER     "... unless you control two or more other lands."
 ##   MIN_BASIC     "~ enters tapped unless you control two or more basic lands."
+##   REVEAL_OR     "~ enters tapped unless you revealed a Dragon card this way or you control a Dragon."
 ##   PAY_LIFE      "As ~ enters, you may pay 2 life. If you don't, it enters tapped."
+##   NOT_MY_TURN   "~ enters tapped if it's not your turn."
 ## There is no prompt yet: revealing is free so it always happens when it can; paying life happens
 ## while you are at PAY_LIFE_FLOOR life or more.
 
@@ -26,6 +28,14 @@ static func parse(def: CardDefinition) -> Dictionary:
 	var m := _m("as ~ enters(?: the battlefield)?, you may reveal an? (.+?) cards? from your hand\\. if you don't, (?:~|it) enters(?: the battlefield)? tapped", text)
 	if m != null:
 		return {"kind": "REVEAL", "types": _types(m.get_string(1))}
+	## "As ~ enters, you may reveal a Dragon card from your hand. ~ enters tapped unless you revealed a Dragon card this way or you control a Dragon."
+	m = _m("as ~ enters, you may reveal an? ([a-z]+) card from your hand\\. ~ enters tapped unless you revealed an? \\1 card this way or you control an? \\1(?:\\.|$)", text)
+	if m != null:
+		return {"kind": "REVEAL_OR", "types": _types(m.get_string(1))}
+	## "As ~ enters, you may behold a Jace. If you don't, ~ enters tapped." (one you control or one in your hand)
+	m = _m("as ~ enters, you may behold an? ([a-z]+)\\. if you don't, (?:~|it) enters tapped", text)
+	if m != null:
+		return {"kind": "REVEAL_OR", "types": _types(m.get_string(1))}
 	m = _m("as ~ enters(?: the battlefield)?, you may pay (\\d+) life\\. if you don't, (?:~|it) enters(?: the battlefield)? tapped", text)
 	if m != null:
 		return {"kind": "PAY_LIFE", "n": int(m.get_string(1))}
@@ -56,6 +66,11 @@ static func parse(def: CardDefinition) -> Dictionary:
 	m = _m("~ enters(?: the battlefield)? tapped unless your opponents control (\\w+) or more lands", text)
 	if m != null and (NUMBERS.has(m.get_string(1)) or m.get_string(1).is_valid_int()):
 		return {"kind": "OPP_LANDS_MIN", "n": int(NUMBERS.get(m.get_string(1), int(m.get_string(1))))}
+	if _m("~ enters(?: the battlefield)? tapped (?:if it's not|unless it's) your turn", text) != null:
+		return {"kind": "NOT_MY_TURN"}
+	## "~ enters tapped unless it's your first, second, or third turn of the game." (Starting Town)
+	if _m("~ enters(?: the battlefield)? tapped unless it's your first, second, or third turn of the game", text) != null:
+		return {"kind": "EARLY_TURN", "n": 3}
 	m = _m("~ enters(?: the battlefield)? tapped unless you control an? (.+?)(?:\\.|$)", text)
 	if m != null:
 		return {"kind": "CONTROL", "types": _types(m.get_string(1))}
@@ -67,6 +82,10 @@ static func parse(def: CardDefinition) -> Dictionary:
 ## in the game), opponent_lands (lands the controller's opponents control).
 static func tapped_on_entry(rule: Dictionary, hand: Array, battlefield: Array, life: int, opponents: int = 1, world: Dictionary = {}) -> bool:
 	match str(rule.get("kind", "")):
+		"NOT_MY_TURN":
+			return not bool(world.get("my_turn", true))
+		"EARLY_TURN":
+			return not bool(world.get("my_turn", true)) or int(world.get("turns_taken", 1)) > int(rule.get("n", 3))
 		"ANY_LIFE_MAX":
 			return int(world.get("lowest_life", life)) > int(rule.get("n", 0))
 		"OPP_LANDS_MIN":
@@ -82,6 +101,8 @@ static func tapped_on_entry(rule: Dictionary, hand: Array, battlefield: Array, l
 			return opponents < int(rule.get("n", 0))
 		"REVEAL":
 			return not _any_has(hand, rule.get("types", []))
+		"REVEAL_OR":
+			return not _any_has(hand, rule.get("types", [])) and not _any_has(battlefield, rule.get("types", []))
 		"CONTROL":
 			return not _any_has(battlefield, rule.get("types", []))
 		"MAX_OTHER":

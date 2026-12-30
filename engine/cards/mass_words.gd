@@ -80,7 +80,20 @@ static func _mass_return(r: OracleIr, s: String) -> bool:
 static func _same_name(r: OracleIr, s: String) -> bool:
 	var t0 := r._targets.size()
 	var e0 := r._effects.size()
-	const ALIKE := " and all other ([a-z ]+?)( its controller controls| that player controls| your opponents control)? with the same name as that [a-z]+"
+	const ALIKE := " and all (?:other )?([a-z ]+?)( its controller controls| that player controls| your opponents control)? with the same name as that [a-z]+"
+	## "Return target creature card and all other cards with the same name as that card from your graveyard to your hand."
+	var yard := _m("^return (target (?:[a-z]+ )*card) and all other cards with the same name as that card from your graveyard to (your hand|the battlefield)( tapped)?$", s)
+	if yard != null:
+		var card: int = OracleIr.CopyWords.card_slot(r, yard.get_string(1) + " from your graveyard")
+		if card < 0:
+			return false
+		var back := {"query": {"same_name_as": "TARGET_%d" % card}}
+		if yard.get_string(2).to_lower() == "your hand":
+			back["to"] = "HAND"
+		elif yard.get_string(3) != "":
+			back["tapped"] = true
+		r._effects.append({"kind": "RETURN_ALL_GY", "params": back})
+		return true
 	var pump := _m("^(target [^.\"]+?)%s (get .+ until end of turn)$" % ALIKE, s)
 	var m := _m("^(destroy|exile|return|tap|untap) (target [^.\"]+?)%s( to their owners' hands)?( until ~ leaves the battlefield)?$" % ALIKE, s)
 	if pump == null and m == null:
@@ -124,6 +137,11 @@ static func just_put_many(r: OracleIr) -> bool:
 			return str(p.get("to", "BATTLEFIELD")) == "BATTLEFIELD"
 		if str(fx["kind"]) == "TAKE_CARDS":
 			return str(p.get("to", "")) == "BATTLEFIELD" and str(p.get("n", 1)) != "1"
+		## ("Put each creature card exiled with ~ onto the battlefield", "Return up to one ..., up to one ..., and up to one ... card")
+		if str(fx["kind"]) == "EXILED_REST":
+			return str(p.get("to", "")) == "BATTLEFIELD"
+		if str(fx["kind"]) == "RETURN_FROM_GRAVEYARD":
+			return str(p.get("to", "BATTLEFIELD")) == "BATTLEFIELD" and i > 0 and str(r._effects[i - 1]["kind"]) == "RETURN_FROM_GRAVEYARD"
 		if not str(fx["kind"]) in ["PUMP", "PUT_COUNTER"]:
 			return false
 	return false

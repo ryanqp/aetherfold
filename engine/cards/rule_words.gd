@@ -132,13 +132,13 @@ static func rule(s: String) -> Array:
 		var q := _shared_side(who)
 		return [] if q.is_empty() else _st({"scope": "NONE", "group_enters": {"query": q, "tapped": m.get_string(2) == "tapped"}})
 	## "You may cast spells as though they had flash.", "Any player may cast Sliver spells as though they had flash."
-	m = _m("^(You|Any player) may cast ([^.\"]*?)spells as though they had flash\\.$", s)
+	m = _m("^(You|Any player) may cast ([^.\"]*?)spells( with [^.\"]+?)? as though they had flash\\.$", s)
 	if m != null:
 		var spec := {"scope": "NONE", "flash_for": {}}
 		if m.get_string(1) != "You":
 			spec["flash_anyone"] = true
 		if m.get_string(2).strip_edges() != "":
-			var said := OracleIr.new()._spell_subject(m.get_string(2) + "spells")
+			var said := OracleIr.new()._spell_subject(m.get_string(2) + "spells" + m.get_string(3))
 			if said.is_empty() or not (said.get("filter") is Dictionary) or (said["filter"] as Dictionary).is_empty() or not OracleIr.words_known(said) \
 					or not said.keys().all(func(k: Variant) -> bool: return str(k) in ["who", "filter"]):
 				return []
@@ -147,12 +147,28 @@ static func rule(s: String) -> Array:
 	## "You may cast ~ as though it had flash if you control a Human." (the condition is read by IfWords)
 	if s in ["You may cast ~ as though it had flash.", "~ has flash."]:
 		return _st({"scope": "NONE", "self_flash": true})
-	m = _m("^All creatures able to block (~|enchanted creature|equipped creature|~ or enchanted creature) do so\\.$", s)
-	if m != null:
+	m = _m("^All (.+?) able to block (~|enchanted creature|equipped creature|~ or enchanted creature) do so\\.$", s)
+	if m != null and (m.get_string(1) == "creatures" or not CombatWords.group(m.get_string(1)).is_empty()):
 		var lures: Array = []
-		for who in m.get_string(1).split(" or "):
-			lures.append_array(_st({"scope": {"~": "SELF", "enchanted creature": "ENCHANTED", "equipped creature": "EQUIPPED"}[who], "keywords": ["Must be blocked by all"]}))
+		for who in m.get_string(2).split(" or "):
+			lures.append_array(_st({"scope": {"~": "SELF", "enchanted creature": "ENCHANTED", "equipped creature": "EQUIPPED"}[who],
+				"keywords": ["Must be blocked by all" + ("" if m.get_string(1) == "creatures" else " " + m.get_string(1))]}))
 		return lures
+	## "If ~ attacks, all creatures you control attack if able.", "If a creature you control attacks, ~ also attacks if able."
+	m = _m("^If (.+?) attacks, (?:all )?(.+?) (?:also )?attacks? if able\\.$", s)
+	if m != null:
+		var ends: Array = []
+		for who2 in [m.get_string(1), m.get_string(2).replace("creatures that opponent controls", "creatures your opponents control").replace(" counters on them", " counter on it")]:
+			if who2 == "~":
+				ends.append("SELF")
+			else:
+				var them := OracleIr.new()._event_subject(str(who2).trim_prefix("a ").trim_prefix("an "), false)
+				if them.is_empty() or not OracleIr.words_known(them):
+					return []
+				ends.append(them)
+		return _st({"scope": "NONE", "attack_along": {"if": ends[0], "then": ends[1]}})
+	if s == "Each opponent must attack with at least one creature each combat if able.":
+		return _st({"scope": "NONE", "one_attacks": true})
 	m = _m("^Damage that would reduce your life total to less than (\\d+) reduces it to (\\d+) instead\\.$", s)
 	if m != null and m.get_string(1) == m.get_string(2):
 		return _st({"scope": "NONE", "life_floor": int(m.get_string(1))})
@@ -195,6 +211,9 @@ static func standing(state: GameState, key: String) -> Array:
 			var ab := a as Ability
 			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has(key) and ab.speaks(src, key) and not state.layers.loses_abilities(state, src):
 				out.append([src, ab.static_spec])
+	for pair in state.layers.handed_statics(state):
+		if (pair[1] as Ability).static_spec.has(key) and (pair[1] as Ability).speaks(pair[0], key):
+			out.append([pair[0], (pair[1] as Ability).static_spec])
 	return out
 
 
@@ -212,6 +231,19 @@ static func enters_how(state: GameState, obj: GameObject) -> int:
 
 
 ## Life lost to `n` damage dealt to a player without infect (CR 120.3a), and the poison counters it gives instead.
+## Who controlled the last spell fitting `query` that dealt damage to that player this turn (Suffocation); -1: none did.
+static func burner(state: GameState, pid: int, query: Dictionary) -> int:
+	var last := -1
+	for e in state.log.since(state.turn_seq):
+		var pay: Dictionary = (e as GameEvent).payload
+		if (e as GameEvent).type != EngineEnums.EventType.DAMAGE or int(pay.get("to_player", -1)) != pid or int(pay.get("amount", 0)) <= 0 or not pay.get("by") is GameObject:
+			continue
+		var by: GameObject = pay["by"]
+		if by.definition is CardDefinition and ((by.definition as CardDefinition).is_instant() or (by.definition as CardDefinition).is_sorcery()) and Query._matches(by, by, query):
+			last = int(pay.get("seat", by.controller_id))
+	return last
+
+
 static func hurt(engine: RulesEngine, pid: int, n: int) -> void:
 	var p: PlayerState = engine.state.players[pid]
 	var loss := n
@@ -227,4 +259,4 @@ static func hurt(engine: RulesEngine, pid: int, n: int) -> void:
 	for f in floors:
 		if p.life >= int(f):
 			loss = mini(loss, p.life - int(f))
-	p.life -= loss
+	p.life -= engine.life_to_lose(pid, loss)

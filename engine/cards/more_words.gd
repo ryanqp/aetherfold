@@ -110,9 +110,66 @@ static func _which_counter(r: OracleIr, s: String) -> bool:
 
 ## [what is printed, what it says]. Each pattern is the whole sentence.
 const SAME := [
+	## (he, she, him and her are always the card itself)
+	["^((?:then )?put .+ counters? on) (?:him|her)$", "$1 ~"],
+	["^(.*\\b(?:that would be dealt|damage equal to its power)) to (?:him|her)\\b(.*)$", "$1 to ~$2"],
+	["^create (.+? tokens?) with ([a-z, ]+?) named (.+?) (that's [a-z ]+)$", "create $1 named $3 with $2 $4"],
+	["^(its controller|that player|that spell's controller) may draw up to (\\w+) cards at the beginning of the next turn's upkeep$", "$1 draws up to $2 cards at the beginning of the next turn's upkeep"],
+	["^(it|that (?:creature|permanent|card|land|artifact)) gains \"if ~ would leave the battlefield, exile it instead of putting it anywhere else\\.?\"$", "if $1 would leave the battlefield, exile it instead of putting it anywhere else"],
+	["^(?:then )?if (?:there are|~ has|it has) (\\w+) or more (\\w+) counters on (?:~|it|her|him), remove (?:them|those counters)(.*)$", "if ~ has $1 or more $2 counters on it, remove all $2 counters from ~$3"],
+	["^draw another card( if .+)?$", "draw a card$1"],
+	["^~ and (?:each other (.+?)|other (.+?)s) with the same name as it (get|gain) (.+)$", "each $1$2 with the same name as ~ $3s $4"],
+	["^return to your hand (all .+)$", "return $1 to your hand"],
+	["^return all (.+? cards) that were put into your graveyard from the battlefield this turn to your hand$", "return all $1 in your graveyard that were put there from the battlefield this turn to your hand"],
+	["^return to (the battlefield|your hand) ((?:up to one |another )?target .+? card) (?:in|from) your graveyard( with .+)?$", "return $2$3 from your graveyard to $1"],
+	["^return ((?:up to one |another )?target .+? card) in your graveyard( with .+?) to (the battlefield|your hand)$", "return $1$2 from your graveyard to $3"],
+	["^each of your opponents (.+)$", "each opponent $1"],
+	["^sacrifice (~|it) unless any player pays (\\{.+?\\}+|\\d+ life)$", "any player may pay $2. If no player does, sacrifice $1"],
+	["^(~ gets [+-]\\d+/[+-]\\d+) and (.+? (?:gains?|gets?) .+ until end of turn)$", "$1 until end of turn. $2"],
+	["^(~ gets [^,]+ until end of turn) and deals (\\w+) damage to the player or (?:planeswalker|permanent) it's attacking$", "$1. ~ deals $2 damage to the player or planeswalker it's attacking"],
+	["^~ deals (\\w+) damage to the player or permanent it's attacking$", "~ deals $1 damage to the player or planeswalker it's attacking"],
+	["^(that player|target player|target opponent|you|each opponent|each player|they) (draw|discard|mill|exile)(s?) cards equal to the damage(?: dealt)?$", "$1 $2$3 that many cards"],
+	["^(draw|discard|mill) cards equal to the damage(?: dealt)?$", "$1 that many cards"],
+	["^that player exiles (that many|\\w+) cards from the top of their library$", "exile $1 cards from the top of that player's library"],
+	["^return each (\\w+) with an (odd|even) (power|toughness|mana value) to its owner's hand$", "return all $1s with $2 $3 to their owners' hands"],
+	["^you (untap up to .+|add (?:\\{[WUBRGC]\\})+)$", "$1"],
+	["^you (recruit|proliferate|investigate|learn|manifest dread|populate|venture into the dungeon|(?:discover|amass|incubate) .+)$", "$1"],
+	["^untap the (creature|permanent|land|artifact)$", "untap that $1"],
+	["^(target player|target opponent|that player) (loses \\d+ life) and (reveals their hand)$", "$1 $2. $1 $3"],
+	["^(.* )two times x( .+)$", "$1twice x$2"],
+	["^the player (sacrifices|discards|draws|loses|creates|exiles|reveals|mills|puts|returns|gains|taps|untaps)( .+)$", "that player $1$2"],
+	["^they (create|draw|discard|mill|sacrifice|reveal|exile)( .+)$", "that player $1s$2"],
+	["^they lose (half .+|\\d+ life|x life.*)$", "that player loses $1"],
+	["^that opponent (.+)$", "that player $1"],
+	["^destroy all creatures except for ~$", "destroy all other creatures"],
+	["^(untap|tap|transform) all ([a-z ]+?) and all ([a-z ]+)$", "$1 all $2. $1 all $3"],
+	["^exile all creatures and graveyards$", "exile all creatures. exile all graveyards"],
+	["^exile your hand$", "exile all cards from your hand"],
+	["^destroy ~ and target creature it's blocking$", "destroy target creature blocked by ~. destroy ~"],
+	["^untap and goad (that creature|it)$", "untap $1. goad $1"],
+	["^sacrifice (an? [a-z ]+?) and (an? [a-z ]+?)$", "sacrifice $1. sacrifice $2"],
+	["^investigate an additional time$", "investigate"],
+	["^(investigate) once (for each .+)$", "$1 $2"],
+	["^you (scry|surveil) (.+)$", "$1 $2"],
+	["^(create .+? tokens?) with ([a-z, ]+?) named ([a-z' -]+)$", "$1 named $3 with $2"],
+	["^(.+ among (?:creatures|permanents)) that player controls$", "$1 they control"],
+	["^(.*?(?:, )?)(counter|copy) the spell$", "$1$2 that spell"],
+	["^(~ deals .+ each) creature not chosen this way$", "$1 other creature"],
+	["^(.*\\b)you put (.+)$", "$1put $2"],
+	["^discard all the cards in your hand$", "discard your hand"],
+	["^until end of turn, you may have ~ become (.+)$", "you may have ~ become $1 until end of turn"],
+	["^return (all .+? cards) in your graveyard that were (put there .+? this turn) to your hand$", "return to your hand $1 in your graveyard that were $2"],
+	["^return (all .+? cards) in your graveyard that were (put there .+? this turn) to the battlefield$", "return to the battlefield $1 in your graveyard that were $2"],
+	["^then if equipped creature (has .+)$", "if equipped creature $1"],
+	["^the owner of each card exiled with ~ puts that card on the bottom of their library$", "put all cards exiled with ~ on the bottom of their owners' libraries"],
 	## "You search your library for a card" is you doing it anyway
 	["^you (search|destroy|exile|return|create|put|tap|untap|counter|goad|shuffle|look|reveal) (.+)$", "$1 $2"],
 	["^(.+), and (after this phase, there is an additional combat phase.*)$", "$1. $2"],
+	["^(.+?),? and (there is an additional (?:combat|beginning) phase after this phase.*)$", "$1. $2"],
+	["^(.+?),? and (you skip your next [a-z ]+)$", "$1. $2"],
+	["^(tap|untap) (it|~|that creature) and ((?:all|each|up to one target|target) .+)$", "$1 $2. $1 $3"],
+	["^(.+?),? and (it|~|he|she|that (?:creature|permanent|land)) doesn't untap during (.+)$", "$1. $2 doesn't untap during $3"],
+	["^~ (.+) and doesn't untap during your next untap step$", "~ $1. ~ doesn't untap during your next untap step"],
 	["^exile cards from the top of (your) library equal to (.+)$", "Exile the top X cards of $1 library, where X is $2"],
 	["^(.+?) also (gains?|gets?|deals?|has) (.+)$", "$1 $2 $3"],
 	["^remove an? ([+-]\\d/[+-]\\d|[a-z]+) counter from (.+?) for each ([^,]+)$", "remove X $1 counters from $2, where X is the number of $3"],
@@ -152,6 +209,22 @@ const SAME := [
 	["^(.+? deals?) damage equal to (.+?) to (any target|any other target|target [^.]+|each [^.]+|you|that player|it|that creature|that permanent)$", "$1 X damage to $3, where X is $2"],
 	["^(.+? deals?) damage to ([^.]+?) equal to (.+)$", "$1 X damage to $2, where X is $3"],
 	["^((?:target creature|~|it|that creature) gets .+?) until end of turn for each (.+? this way)$", "$1 until end of turn for each $2"],
+	["^(exile|destroy|tap|untap) ((?:up to one )?target [^,.]+?) and ((?:up to one )?target [^,.]+)$", "$1 $2. $1 $3"],
+	["^return ((?:up to one )?target [^,.]+?) and ((?:up to one )?target [^,.]+?) to their owners' hands$", "return $1 to its owner's hand. Return $2 to its owner's hand"],
+	["^return ((?:all|target|any number of target) [^,.]*?) (you own|target player owns) to (?:your|their) hands?$", "return $1 $2 to its owner's hand"],
+	["^create (.+? tokens?) and ((?:an?|one|two|three|x) [^,.\"]+? tokens?)$", "create $1. Create $2"],
+
+	["^put one back and the rest into that player's graveyard$", "put one of them on top of that library and the rest into that player's graveyard"],
+	["^(return all .+ you control) to their owner's hand$", "$1 to their owners' hands"],
+	["^(destroy target .+?) ~ is blocking$", "$1 blocked by ~"],
+	["^until end of turn, ~ (gains|loses) ([a-z ]+?) and (gains|loses) ([a-z ]+?)$", "~ $1 $2 until end of turn. ~ $3 $4 until end of turn"],
+	["^~ (gains|loses) ([a-z ]+?) and (gains|loses) ([a-z ]+?) until end of turn$", "~ $1 $2 until end of turn. ~ $3 $4 until end of turn"],
+	["^proliferate, then proliferate again$", "proliferate twice"],
+	["^manifest the top (two|three) cards of your library$", "manifest the top card of your library. Manifest the top card of your library"],
+	["^sacrifice any number of lands, then add that much (\\{[wubrgc]\\})$", "sacrifice any number of lands. Add $1 for each land sacrificed this way"],
+	["^(green|white|blue|black|red) creatures and (green|white|blue|black|red) creatures can't block this turn$", "$1 creatures can't block this turn. $2 creatures can't block this turn"],
+	["^exile all creatures and (spacecraft)$", "exile all creatures. Exile all $1"],
+	["^exile all other spells and counter all abilities$", "exile all other spells. Counter all abilities"],
 ]
 
 
@@ -418,11 +491,18 @@ static func _each_done(r: OracleIr, s: String) -> bool:
 	var theirs := _m("^(?:its|that (?:creature|permanent|land|artifact|enchantment|card|token)'s) (?:controller|owner) (.+)$", body)
 	if theirs == null:
 		var mine := _m("^(?:you )?(create|draw|put|gain|lose|scry|surveil|investigate|amass|mill|discard)\\b(.*)$", body)
-		return mine != null and r._clause("%s%s for each %s" % [mine.get_string(1), mine.get_string(2), m.get_string(1)])
+		if mine != null:
+			return r._clause("%s%s for each %s" % [mine.get_string(1), mine.get_string(2), m.get_string(1)])
+		## ("Destroy all creatures target player controls. For each creature that died this way, that player creates ...")
+		theirs = _m("^that player ((?:creates|draws|gains|loses|mills|discards)\\b.+)$", body)
+		if theirs == null or r.AboutWords._whose(r) == "":
+			return false
+	var that := body.to_lower().begins_with("that player ")
 	var much: Variant = this_way(r, m.get_string(1))
 	if not (much is Dictionary):
 		return false
-	(much as Dictionary)["mine"] = true
+	if not that:
+		(much as Dictionary)["mine"] = true
 	var may := body.to_lower().contains(" may ")
 	var list: Array = r._seat_part(theirs.get_string(1).trim_prefix("may "), true)
 	if list.size() != 1:
@@ -434,11 +514,11 @@ static func _each_done(r: OracleIr, s: String) -> bool:
 		return false
 	(much as Dictionary)["mult"] = int(fp.get(key, 1))
 	fp[key] = much
-	var p := {"who": "EACH_PLAYER", "link": "seat_%d" % (r._effects.size() + 1), "do": list}
+	var p := {"who": r.AboutWords._whose(r) if that else "EACH_PLAYER", "link": "seat_%d" % (r._effects.size() + 1), "do": list}
 	if may:
 		p["may"] = true
 		p["bot"] = true
-		p["prompt"] = theirs.get_string(1).trim_prefix("may ").capitalize() + " (for each %s)?" % m.get_string(1)
+		p["prompt"] = OracleIr._cap(theirs.get_string(1).trim_prefix("may ")) + " (for each %s)?" % m.get_string(1)
 	r._effects.append({"kind": "AS_PLAYERS", "params": p})
 	return true
 
@@ -501,7 +581,7 @@ static func _chosen(r: OracleIr, s: String) -> bool:
 			if str(slot.get("kind", "")) != "PERMANENT" or slot.has("times") or slot.has("chosen"):
 				fine = false
 				break
-			asks.append({"kind": "PICK_OBJECT", "params": {"slot": t0 + nth + k, "query": (slot.get("query", {}) as Dictionary).duplicate(true), "optional": bool(slot.get("optional", false))}})
+			asks.append({"kind": "PICK_OBJECT", "params": {"slot": t0 + nth + k, "query": (slot.get("query", {}) as Dictionary).duplicate(true), "optional": bool(slot.get("optional", false)) or before.to_lower().ends_with("you may choose ")}})
 			slot["chosen"] = true
 			slot["optional"] = true
 		if not fine:
@@ -681,6 +761,15 @@ static func _special(r: OracleIr, s: String) -> bool:
 			return false
 		r._effects.append({"kind": "TURN_UP", "params": {"target": ft}})
 		return true
+	## "You may turn a permanent you control face up."
+	m = _m("^turn an? (?:face-down )?(creature|permanent) you control face up$", s)
+	if m != null:
+		var down := {"face_down": true, "controller": "SOURCE_CONTROLLER"}
+		down.merge({"type": "creature"} if m.get_string(1) == "creature" else {"permanent": true})
+		r._targets.append({"kind": "PERMANENT", "query": down, "chosen": true, "optional": true})
+		r._effects.append({"kind": "PICK_OBJECT", "params": {"slot": r._targets.size() - 1, "query": down, "who": "CONTROLLER"}})
+		r._effects.append({"kind": "TURN_UP", "params": {"target": r._targets.size() - 1}})
+		return true
 	## "Put any number of cards from your hand on the bottom of your library, then draw that many cards [plus one]."
 	## "Until end of turn, spells ...", "Your opponents can't gain life this turn.", "Players can't gain life this turn."
 	m = _m("^(players|your opponents|each opponent|target player|target opponent|that player|you) can't gain life (?:this turn|(for the rest of the game))$", s)
@@ -728,8 +817,73 @@ static func most(r: OracleIr, s: String) -> String:
 
 ## Whole lines in other words; "" when there's nothing to change.
 const LINE_SAME := [
+	["(?i)^(whenever a creature an opponent controls attacks, (?:if you're the defending player, )?)((?:create|draw|you) .+?) unless that creature's controller pays (\\{[^ ]+\\})\\.?$",
+		"$1that creature's controller may pay $3. If they don't, $2."],
+	["(?i)^as long as enchanted creature is face down, it can't be turned face up\\.?$", "Enchanted creature can't be turned face up."],
+	["(?i)^at the beginning of the monarch's end step, that player ", "At the beginning of each player's end step, if that player is the monarch, that player "],
+	["(?i)^(.*)\\b(?:put|return) (all|each) ((?:permanent |creature )?cards?) exiled with (?:it|~) (?:onto|to) the battlefield under the control of that card's owner\\.?$", "$1return $2 $3 exiled with ~ to the battlefield under its owner's control."],
+	["(?i)^(.*)\\b(?:put|return) (all|each) ((?:permanent |creature )?cards?) exiled with it (?:onto|to) the battlefield( under [a-z' ]+)?\\.?$", "$1return $2 $3 exiled with ~ to the battlefield$4."],
+	["(?i)^(.*)\\breturn (all|each) ((?:permanent |creature )?cards?) exiled with ~ to the battlefield\\.?$", "$1return $2 $3 exiled with ~ to the battlefield under your control."],
+	["(?i)^~ has flash as long as (.+)$", "You may cast ~ as though it had flash if $1"],
+	["(?i)^(\\{.+: )~ loses (defender) and becomes (an? [a-z]+) until end of turn\\.?$", "$1~ loses $2 until end of turn. ~ becomes $3 until end of turn."],
+	["(?i)^exile any number of target creatures that have ([-+]1/[-+]1) counters on them\\.?$", "Exile any number of target creatures with a $1 counter on them."],
+	["(?i)\\bput target permanent you own on the bottom of your library\\.?$", "Put target permanent you own on the bottom of its owner's library."],
+	["(?i)^for (every (?:two|three|four|five|six|seven|eight|nine|ten) [^,]+|each [^,]+), ([^,.]+? gets? \\+\\d+/\\+\\d+)\\.?$", "$2 for $1."],
+	["(?i)^(.*) activate only if ([^.]+?) and only once\\.?$", "$1 Activate only if $2. Activate only once."],
+	["(?i)^(.*)\\blook at its controller's hand\\.?$", "$1Look at that player's hand."],
+	["(?i)^(.*: )turn target face-down attacking creature you control face up\\.?$", "$1Turn target attacking face-down creature you control face up."],
+	["(?i)^target player discards their hand unless they pay 7 life\\.?$", "Target player may pay 7 life. If they don't, they discard their hand."],
+	["(?i)^when you cast your next (instant or sorcery|instant|sorcery|creature) spell this turn, (.+)$", "When you next cast an $1 spell this turn, $2"],
+	["(?i)^creatures with power greater than ~'s power can't block it\\.?$", "~ can't be blocked by creatures with greater power."],
+	["(?i)^(\\{.+: )creatures without defender can't block ~ this turn\\.?$", "$1~ can't be blocked this turn except by creatures with defender."],
+	["(?i)^you may have ~ assign (?:his|her|their) combat damage as though (?:he|she|they) weren't blocked\\.?$", "You may have ~ assign its combat damage as though it weren't blocked."],
+	["(?i)^when(?:ever)? ~ blocks a creature, destroy both creatures\\.?$", "Whenever ~ blocks a creature, destroy that creature and ~."],
+	["(?i)\\b(create an? \\d+/\\d+) ([A-Z][a-z]+ creature token) that's ([a-z]+, [a-z]+, and [a-z]+)\\b", "$1 $3 $2"],
+	["(?i)^each player may play an additional land during each of their turns\\.?$", "Each player may play an additional land on each of their turns."],
+	["(?i)^whenever you attack with ~ and another (legendary creature|[a-z]+), ", "Whenever ~ and at least one other $1 attack, "],
+	["(?i)^(.+: )until end of turn, ~ has base power (\\d+) and gains ([a-z ]+?)\\.?$", "$1~ has base power $2 until end of turn. ~ gains $3 until end of turn."],
+	["(?i)\\buntap up to two target creatures and up to two target lands\\.?$", "Untap up to two target creatures. Untap up to two target lands."],
+	["(?i)\\b(target opponent|target player) exiles a creature they control and their graveyard\\.?$", "$1 exiles a creature they control. Exile that player's graveyard."],
+	["(?i)\\btarget creatures that have ([^.]+? counters) on them\\.?$", "target creatures with $1 on them."],
+	["(?i)^~ enters with two \\+1/\\+1 counters on it for each time it was kicked\\.?$", "~ enters with a number of +1/+1 counters on it equal to twice the number of times it was kicked."],
+	["(?i)^~ enters with two \\+1/\\+1 counters on it for each creature that convoked it\\.?$", "~ enters with a number of +1/+1 counters on it equal to twice the number of creatures that convoked it."],
+	["(?i)^(if ~ was kicked, it enters with (?:two|three|four)) additional ", "$1 "],
+	["(?i)^(whenever you cast an? )([a-z]+), ([a-z]+), or ([a-z]+) (spell, )", "$1$2 or $3 or $4 $5"],
+	["(?i)\\btap enchanted creature and remove it from combat\\.?$", "tap enchanted creature. Remove enchanted creature from combat."],
+	["(?i)^(at the beginning of your upkeep, )sacrifice ~ unless any player pays (\\{\\d\\})\\.?$", "$1any player may pay $2. If no player does, sacrifice ~."],
+	["(?i)^(\\{.+: )(.+?) unless any player pays (\\{\\d\\})\\.?$", "$1Any player may pay $3. If no player does, $2."],
+	["(?i)^unless any player pays (\\{\\d\\}), (.+)$", "Any player may pay $1. If no player does, $2"],
+	["(?i)^(.+?\\. )then if any player pays (\\{\\d\\}), (.+)$", "$1Any player may pay $2. If a player does, $3"],
+	["(?i)^creatures you control get \\+0/\\+1 until end of turn\\. they get an additional \\+0/\\+2 until end of turn unless any player pays \\{2\\}\\.?$",
+		"Creatures you control get +0/+1 until end of turn. Any player may pay {2}. If no player does, creatures you control get +0/+2 until end of turn."],
+	["(?i)^target creature gets \\+1/\\+1 until end of turn\\. that creature gets an additional \\+4/\\+4 until end of turn unless any player pays \\{2\\}\\.?$",
+		"Target creature gets +1/+1 until end of turn. Any player may pay {2}. If no player does, that creature gets +4/+4 until end of turn."],
+	["(?i)^as long as you've discarded a card this turn, you may pay (\\{.+?\\}) to cast ~\\.?$", "If you've discarded a card this turn, you may pay $1 rather than pay ~'s mana cost."],
+	["(?i)^you can't sacrifice ([a-z]+) tokens\\.?$", "$1 tokens you control can't be sacrificed."],
+	["(?i)^equip—pay (\\{\\d\\}) or remove a counter from ~\\.?$", "Equip—$1 or Remove a counter from ~."],
+	["(?i)^whenever you create or sacrifice a token, ", "Whenever a token you control enters or you sacrifice a token, "],
+	["(?i)^whenever you create a token, ", "Whenever a token you control enters, "],
+	["(?i)^whenever you create one or more tokens, ", "Whenever one or more tokens you control enter, "],
+	["(?i)\\breturn each other (creature|permanent|artifact) you control to its owner's hand\\.?$", "return all other $1s you control to their owners' hands."],
+	["(?i)^return each creature that dealt damage this turn to its owner's hand\\.?$", "Return all creatures that dealt damage this turn to their owners' hands."],
+	["(?i)^(at the beginning of the next end step, destroy all non-wall creatures) that player controls (that didn't attack this turn)\\. ignore this effect for each creature the player didn't control continuously since the beginning of the turn\\.?$",
+		"$1 the active player has controlled continuously since the beginning of the turn $2."],
+	["(?i)^(whenever a player attacks with one or more creatures, destroy all untapped non-wall creatures) that player controls that didn't attack, except for creatures the player hasn't controlled continuously since the beginning of the turn\\.?$",
+		"$1 the active player has controlled continuously since the beginning of the turn that aren't attacking."],
+	["(?i)^(as long as [^,]+, )?for (each [^,]+?), you may have that creature assign its combat damage as though it weren't blocked\\.?$", "$1$2 can assign its combat damage as though it weren't blocked."],
+	["(?i)^(.+?) (?:have|has|gains?) \"you may have ~ assign its combat damage as though it weren't blocked\\.?\"$", "$1 can assign their combat damage as though they weren't blocked."],
 	["(?i)\\btarget ((?:[a-z]+ )?)(creature|permanent) that's (attacking or blocking|blocking or attacking|attacking|blocking)(?=[.,])", "target $1$3 $2"],
 	["(?i)\\bflip it\\b(?=\\.$)", "flip ~"],
+	["(?i)\\bsupport x\\b", "put a +1/+1 counter on each of up to X target creatures"],
+	["(?i)^you can spend mana of any type to cast (.+)$", "You may spend mana as though it were mana of any type to cast $1"],
+	["(?i)^each (vehicle|land)( you control)? gets (.+?) as long as it's a creature\\.?$", "Each $1 creature$2 gets $3."],
+	["(?i)^(.+?) can't be the targets of (spells\\b.*)$", "$1 can't be the target of $2"],
+
+	["(?i)\\b(you may exile (?:~|it|him|her))\\. If you do, return (it|him|her) to the battlefield transformed ", "$1, then return $2 to the battlefield transformed "],
+	["(?i)\\bthat player chooses draw step, main phase, or combat phase\\. The player skips each instance of the chosen step or phase this turn\\.?$",
+		"that player skips their draw step, main phases, or combat phases this turn."],
+	["(?i)^you draw a card during each opponent's draw step\\.?$", "At the beginning of each opponent's draw step, draw a card."],
+	["(?i)^if ([^.\"]+?), you may cast ~ as though it had flash\\.$", "You may cast ~ as though it had flash if $1."],
 	["(?i)\\b(?<!each )(other )?(creature|permanent|artifact)s (you control|your opponents control) with counters on them (have|get|gain|can't)\\b", "each $1$2 $3 with a counter on it $4"],
 	["(?i)\\bcreatures (you control |your opponents control )?with (no counters on them|power or toughness \\d+ or (?:less|greater)) (have|get|gain|can't)\\b", "each creature $1with $2 $3"],
 	## "a creature other than ~" is another creature
@@ -739,6 +893,18 @@ const LINE_SAME := [
 	["(?i)\\b(each|all|for each|number of|control no) " + _THING + " other than ~(?!')", "$1 other $2"],
 	["\\b(?<!such )an? " + _THING + " other than ~(?!')", "another $1"],
 	["(?i)^" + _THING + " other than ~(?= (?:get|have|gain|can't|become))", "Other $1"],
+	## a permanent's rule said the short way
+	["(?i)^((?!spells |players |you |your |creature spells of |nontoken ).+?) spells( with [^,.]+)? can't be cast\\.?$", "Players can't cast $1 spells$2."],
+	["(?i)^double all damage (~|equipped creature|enchanted creature) would deal\\.?$", "If $1 would deal damage to a permanent or player, it deals double that damage instead."],
+	["(?i)^double all damage that creature sources you control would deal\\.?$", "If a creature you control would deal damage to a permanent or player, it deals double that damage instead."],
+	["(?i)^double all damage that creatures you control with counters on them would deal\\.?$", "If a creature you control with a counter on it would deal damage to a permanent or player, it deals double that damage instead."],
+	["(?i)^double all damage that sources you control of the chosen type would deal\\.?$", "If a source you control of the chosen type would deal damage to a permanent or player, it deals double that damage instead."],
+	["(?i)^each other ([a-z]+) you control gets (.+?) and has (.+)$", "Other $1s you control get $2 and have $3"],
+	["(?i)^each ([a-z ]+?) you control has (ward .+)$", "$1s you control have $2"],
+	["(?i)^as long as (~ is on the battlefield), players can't cycle cards\\.?$", "Players can't cycle cards."],
+	["(?i)^(~ has flash) as long as (.+?)\\.?$", "As long as $2, $1."],
+	["(?i)^(~ gets [^.]+?) as long as it isn't (attacking or blocking)\\.?$", "As long as ~ isn't $2, $1."],
+	["(?i)^~ has hexproof unless it's (attacking(?: or blocking)?)\\.?$", "As long as ~ isn't $1, ~ has hexproof."],
 ]
 const _THING := "((?:[a-z-]+ )*?(?:creature|permanent|artifact|land|enchantment|planeswalker|Thopter|artifacts and creature)s?(?: you control| you don't control| an opponent controls)?)"
 
@@ -836,7 +1002,14 @@ static func _some(r: OracleIr, s: String) -> bool:
 		eq["controller"] = "SOURCE_CONTROLLER"
 		r._effects.append({"kind": "MOVE_ALL", "params": {"to": "GRAVEYARD", "query": eq}})
 		return true
-	var m := _m("^(?:(you|each player|each opponent|that player|target player|target opponent) )?(?:may )?(sacrifice|discard|tap|untap|reveal|exile|return|put)s? (any number of|one or more|up to (one|two|three|four|five|x|\\d+)) (.+)$", s)
+	## "Reveal a creature card in your hand." (the one kept in mind for "that card")
+	var one := _m("^(?:you )?reveal (an?) ((?:[a-z]+ )*?card(?: with [^.]+)?) ((?:from|in) your hand)$", s)
+	if one != null:
+		if not _some(r, "reveal up to one %s %s" % [one.get_string(2), one.get_string(3)]):
+			return false
+		((r._effects[-1] as Dictionary)["params"] as Dictionary)["must"] = true
+		return true
+	var m := _m("^(?:(you|each player|each opponent|that player|target player|target opponent) )?(?:may )?(sacrifice|discard|tap|untap|reveal|exile|return|put)s? (any number of|one or more|up to (one|two|three|four|five|six|seven|eight|nine|ten|x|\\d+)) (.+)$", s)
 	if m == null or s.contains("\"") or _m("\\btarget\\b", m.get_string(5)) != null:
 		return false
 	var act := str(ACTS[m.get_string(2).to_lower()])
@@ -877,8 +1050,15 @@ static func _some(r: OracleIr, s: String) -> bool:
 	if p.has("zone"):
 		var kind := _m("^(.*?) ?cards?$", what)
 		if kind == null:
-			return false
-		if kind.get_string(1) != "":
+			## ("creature cards with power 5 or greater", "cards with {X} in their mana cost")
+			kind = _m("^(.*?) ?cards?( with .+)$", what)
+			if kind == null:
+				return false
+			var wf: Dictionary = r._search_kind("a %scard%s" % [kind.get_string(1) + (" " if kind.get_string(1) != "" else ""), kind.get_string(2).to_lower().replace(" in their mana cost", " in its mana cost")], r._x_override)
+			if not (wf.get("filter") is Dictionary) or (wf["filter"] as Dictionary).is_empty() or not OracleIr.words_known(wf["filter"]):
+				return false
+			p["query"] = wf["filter"]
+		elif kind.get_string(1) != "":
 			var f: Variant = r._card_filter(kind.get_string(1))
 			if not (f is Dictionary) or (f as Dictionary).is_empty():
 				return false
@@ -904,9 +1084,9 @@ static func _some(r: OracleIr, s: String) -> bool:
 
 ## What an effect has to be for "<verb> this way" to be about it.
 const DONE_BY := {
-	"sacrificed": ["SACRIFICE", "SACRIFICE_GREATEST"], "discarded": ["DISCARD", "DISCARD_CHOSEN"], "destroyed": ["DESTROY", "DESTROY_ALL", "DESTROY_ALL_POWER"],
+	"sacrificed": ["SACRIFICE", "SACRIFICE_GREATEST"], "discarded": ["DISCARD", "DISCARD_CHOSEN", "DISCARD_SOME_RANDOM"], "destroyed": ["DESTROY", "DESTROY_ALL", "DESTROY_ALL_POWER"],
 	"exiled": ["SWEEP", "EXILE_ALL", "MOVE_ZONE", "EXILE_GRAVEYARD", "EXILE_CARD"], "returned": ["MOVE_ALL", "MOVE_ZONE", "RETURN_FROM_GRAVEYARD", "RETURN_ALL_GY", "BOUNCE_ANY"],
-	"milled": ["MILL"], "tapped": [], "untapped": [], "revealed": [], "put": []}
+	"milled": ["MILL"], "tapped": [], "untapped": [], "revealed": [], "put": ["EXILED_REST"]}
 
 
 ## The effects before a "When you do, ..." while that is being read: what it counts was done by them.
@@ -916,7 +1096,21 @@ static var outer: Array = []
 ## The tally key of the last effects that did `verb` ("" = whatever took things from someone), given to them now; "" when nothing before this did.
 static func tally_key(r: OracleIr, verb: String) -> String:
 	var key := _key_in(r._effects, verb, "t" if outer.is_empty() else "u")
-	return key if key != "" or outer.is_empty() else _key_in(outer, verb, "t")
+	if key == "" and not outer.is_empty():
+		key = _key_in(outer, verb, "t")
+	return key if key != "" or not _cost_does(r, verb) else "cost"
+
+
+## Whether the ability's or spell's own cost is what did it: "{1}, Sacrifice another creature: ... If a Saproling was sacrificed this way, ..."
+static func _cost_does(r: OracleIr, verb: String) -> bool:
+	if verb == "":
+		return false
+	if r._is_spell:
+		return OracleIr.cost_kind in ({"sacrificed": ["sacrifice"], "discarded": ["discard"], "exiled": ["exile", "exile_gy", "exile_hand"], "returned": ["return"], "tapped": ["tap"]}.get(verb, []) as Array)
+	if not verb in ["sacrificed", "discarded", "exiled", "returned", "tapped"]:
+		return false
+	var cost := _m("^([^\":.]+): ", OracleIr._full_line)
+	return cost != null and _m("(?:^|, )%s (?!~)" % {"sacrificed": "sacrifice", "discarded": "discard", "exiled": "exile", "returned": "return", "tapped": "tap"}.get(verb, "\\1"), cost.get_string(1)) != null
 
 
 ## "that many" inside a "When you do, ...": what was just done
@@ -962,6 +1156,9 @@ static func _key_in(effects: Array, verb: String, letter: String) -> String:
 				"PLAY": "put", "BOTTOM": "put"}.get(act, "")) == verb
 		elif kind == "MOVE_ZONE":
 			fits = fits and (str(p.get("to", "")) == "EXILE") == (verb == "exiled")
+		elif kind == "SACRIFICE" and p.has("to"):
+			## ("return a land you control to its owner's hand")
+			fits = verb == "" or verb == ("returned" if str(p["to"]) == "HAND" else "exiled")
 		if not fits:
 			if key != "":
 				break
@@ -978,6 +1175,12 @@ static func _key_in(effects: Array, verb: String, letter: String) -> String:
 ## power" -> {"expr": "TALLY", ...}; null when no effect before this did that.
 static func this_way(r: OracleIr, phrase: String) -> Variant:
 	var p := phrase.strip_edges().to_lower()
+	## ("for each creature that died this way": destroyed, and not exiled instead)
+	if p.ends_with(" that died this way"):
+		var dead: Variant = this_way(r, p.trim_suffix(" that died this way") + " destroyed this way")
+		if dead is Dictionary and str((dead as Dictionary)["expr"]) == "TALLY":
+			(dead as Dictionary)["died"] = true
+		return dead
 	if p.contains("dealt damage this way") or p.contains("excess damage"):
 		return OracleIr.HurtWords.amount(r, p)
 	if OracleIr.PileWords.on:
@@ -1011,6 +1214,9 @@ static func this_way(r: OracleIr, phrase: String) -> Variant:
 	if not noun in ["card", "cards", "permanent", "permanents", "one"]:
 		var bare := _m("^(.+?) cards?$", noun)
 		var got: Variant = r._card_filter(bare.get_string(1)) if bare != null else r._event_subject(singular(noun), false)
+		## ("a card with the chosen name")
+		if _m("^cards? with the chosen name$", noun) != null:
+			got = {"named_now": true} if r._named_now() else {}
 		if not (got is Dictionary) or (got as Dictionary).is_empty():
 			return null
 		q = got
@@ -1058,6 +1264,33 @@ static func _when_done(r: OracleIr, s: String) -> bool:
 
 ## "a creature was sacrificed this way", "you discarded a nonland card this way", "no cards were exiled this way" as a condition; {} when it isn't.
 static func done_cond(r: OracleIr, text: String) -> Dictionary:
+	var out := _done_cond(r, text)
+	## ("if another Desert was returned this way": not ~ itself)
+	if _m("^(?:(?:you|that player|they|the player|that opponent) \\w+ )?another (?!card)", text) != null:
+		for d in [out, out.get("not", {})]:
+			if (d as Dictionary).get("done") is Dictionary:
+				(((d as Dictionary)["done"] as Dictionary).get_or_add("query", {}) as Dictionary)["other"] = true
+	return out
+
+
+static func _done_cond(r: OracleIr, text: String) -> Dictionary:
+	## ("two cards that share a color were milled this way": the most of them that have a color in common)
+	var alike := _m("^two (.*?)cards that share a (color|card type) (?:was|were|are) (milled|discarded|exiled|revealed) this way$", text)
+	if alike != null:
+		var those: Variant = this_way(r, "%scards %s this way" % [alike.get_string(1), alike.get_string(3)])
+		if not (those is Dictionary) or str((those as Dictionary)["expr"]) != "TALLY":
+			return {}
+		(those as Dictionary)["stat"] = "same " + alike.get_string(2).to_lower()
+		return {"done": those, "min": 2}
+	## ("that creature dies this way", "a white creature died this way", "that artifact is put into a graveyard this way": destroyed, and not exiled instead)
+	var dead := _m("^(an?|one or more|two or more|no|that) (.+?) (?:dies|died|die|(?:is|are|was|were) put into (?:a|your|their|its owner's) graveyards?) this way$", text)
+	if dead != null and tally_key(r, "destroyed") != "":
+		var died := _done(r, "a" if dead.get_string(1).to_lower() == "that" else dead.get_string(1), dead.get_string(2), "destroyed", false)
+		for d in [died, died.get("not", {})]:
+			if (d as Dictionary).get("done") is Dictionary:
+				((d as Dictionary)["done"] as Dictionary)["died"] = true
+		return died
+	text = _in_past(text)
 	var m := _m("^(an?|one or more|at least one|two or more|three or more|no|the) (.+?) (?:was|were|is|are) (sacrificed|discarded|destroyed|exiled|returned|milled|tapped|revealed)(?: this way)$", text)
 	if m == null:
 		m = _m("^(?:you )()(an?|one or more|at least one|two or more|no) (.+?) this way$", RegEx.create_from_string("(?i)^you (sacrificed|discarded|exiled|tapped|revealed) (an?|one or more|at least one|two or more|no) (.+?) this way$").sub(text, "you $2 $3 $1 this way"))
@@ -1070,6 +1303,19 @@ static func done_cond(r: OracleIr, text: String) -> Dictionary:
 	return _done(r, m.get_string(1), m.get_string(2), m.get_string(3), false)
 
 
+## "you sacrifice an Island this way" -> "you sacrificed an Island this way"; "that player discards an artifact card this way" -> "an artifact card was
+## discarded this way"; "you return a nonland card to your hand this way" -> "a nonland card was returned this way"; "another Desert was ..." -> "a Desert".
+static func _in_past(text: String) -> String:
+	var m := _m("^(you|that player|they|the player|that opponent) (sacrifice|discard|exile|return|tap|reveal|mill)(?:s|d|ed)? (an?|another|one or more|at least one|two or more|no) (.+?)(?: to (?:your|their|its owner's) hand)? this way$", text)
+	if m == null:
+		return RegEx.create_from_string("(?i)^another\\b").sub(text, "a")
+	var verb := m.get_string(2).to_lower()
+	var how := "a" if m.get_string(3).to_lower() == "another" else m.get_string(3)
+	if m.get_string(1).to_lower() == "you" and verb in ["sacrifice", "discard", "exile", "tap", "reveal"]:
+		return "you %s %s %s this way" % [verb + ("d" if verb.ends_with("e") else ("ped" if verb == "tap" else "ed")), how, m.get_string(4)]
+	return "%s %s was %s this way" % [how, m.get_string(4), {"sacrifice": "sacrificed", "discard": "discarded", "exile": "exiled", "return": "returned", "tap": "tapped", "reveal": "revealed", "mill": "milled"}[verb]]
+
+
 static func _done(r: OracleIr, how: String, noun: String, verb: String, mine: bool) -> Dictionary:
 	var much: Variant = this_way(r, "%s %s this way" % [noun, verb])
 	if not (much is Dictionary):
@@ -1079,6 +1325,11 @@ static func _done(r: OracleIr, how: String, noun: String, verb: String, mine: bo
 	if how.to_lower() == "no":
 		return {"not": {"done": much, "min": 1}}
 	return {"done": much, "min": {"two or more": 2, "three or more": 3}.get(how.to_lower(), 1)}
+
+
+## "counter removed this way" -> "counters removed this way".
+static func plural_head(phrase: String) -> String:
+	return RegEx.create_from_string("^((?:[a-z0-9+/{}-]+ )*?)(card|counter|creature|permanent|land|artifact|token)\\b").sub(phrase, "$1$2s")
 
 
 ## "nontoken artifacts and/or creatures you control" -> "nontoken artifact or creature you control".

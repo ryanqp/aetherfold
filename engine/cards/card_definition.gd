@@ -12,6 +12,10 @@ var oracle_text: String = ""
 var power: String = ""
 var toughness: String = ""
 var loyalty: String = ""
+## A battle's printed defense (CR 310.4).
+var defense: String = ""
+## An Attraction's lit numbers (CR 717.2).
+var lights: PackedInt32Array = PackedInt32Array()
 var colors: PackedStringArray = PackedStringArray()
 var color_identity: PackedStringArray = PackedStringArray()
 var keywords: PackedStringArray = PackedStringArray()
@@ -29,6 +33,12 @@ var flips: bool = false
 var modal_dfc := false
 ## A split card's second half or an adventure / aftermath half, castable on its own; null if none.
 var other_half: CardDefinition = null
+## A card with two halves printed side by side (CR 709), as opposed to an adventure or an omen.
+var is_split: bool = false
+var _first_half: CardDefinition = null
+## A Room (engine/keywords/rooms.gd): how it looks with each way its doors can be, and - on such a look - the whole card.
+var room_views: Dictionary = {}
+var room_of: WeakRef = null
 ## A preparation card's prepare spell (CR 722): never cast from the card itself; while the creature is prepared its controller
 ## may cast the copy of this in exile. null if none.
 var prepare_spell: CardDefinition = null
@@ -51,10 +61,14 @@ static func from_catalog_row(row: Dictionary) -> CardDefinition:
 	d.mana_cost = str(row.get("mana_cost", ""))
 	d.cmc = int(row.get("cmc", 0))
 	d.type_line = str(row.get("type_line", ""))
-	d.oracle_text = str(row.get("oracle_text", ""))
+	d.oracle_text = KeywordDb.tidy(str(row.get("oracle_text", "")))
 	d.power = _str_or_empty(row.get("power", ""))
 	d.toughness = _str_or_empty(row.get("toughness", ""))
 	d.loyalty = _str_or_empty(row.get("loyalty", ""))
+	d.defense = _str_or_empty(row.get("defense", ""))
+	if row.get("attraction_lights") is Array:
+		for lit in row["attraction_lights"]:
+			d.lights.append(int(lit))
 	d.colors = _string_array(row.get("colors", []))
 	d.color_identity = _string_array(row.get("color_identity", []))
 	d.keywords = _string_array(row.get("keywords", []))
@@ -69,16 +83,21 @@ static func from_catalog_row(row: Dictionary) -> CardDefinition:
 		other.mana_cost = str(f1.get("mana_cost", ""))
 		other.cmc = ManaCost.parse(other.mana_cost).cmc()
 		other.type_line = str(f1.get("type_line", ""))
-		other.oracle_text = str(f1.get("oracle_text", ""))
+		other.oracle_text = KeywordDb.tidy(str(f1.get("oracle_text", "")))
 		other.power = _str_or_empty(f1.get("power", ""))
 		other.toughness = _str_or_empty(f1.get("toughness", ""))
 		other.loyalty = _str_or_empty(f1.get("loyalty", ""))
+		other.defense = _str_or_empty(f1.get("defense", ""))
+		## A transforming card's back face has the mana value of its front (CR 202.3b).
+		if str(row.get("layout", "")) == "transform":
+			other.cmc = d.cmc
 		other.colors = _string_array(f1.get("colors", row.get("colors", [])))
 		other.color_identity = d.color_identity.duplicate()
 		other.commander_legal = d.commander_legal
 		var layout := str(row.get("layout", ""))
 		if layout in ["split", "adventure", "aftermath"]:
 			d.other_half = other
+			d.is_split = layout in ["split", "aftermath"]
 		elif layout == "prepare":
 			d.prepare_spell = other
 		else:
@@ -93,13 +112,47 @@ static func from_catalog_row(row: Dictionary) -> CardDefinition:
 		## A split card's front half keeps its own name for casting; the whole card's name stays on `d`.
 		var f0: Variant = (faces as Array)[0]
 		if f0 is Dictionary and layout in ["split", "aftermath"] and str(d.oracle_text) == "":
-			d.oracle_text = str((f0 as Dictionary).get("oracle_text", ""))
+			d.oracle_text = KeywordDb.tidy(str((f0 as Dictionary).get("oracle_text", "")))
 		## The catalog lists the keywords of both faces together: each face has its own (CR 712.8).
 		other.keywords = own_keywords(d.keywords, other.oracle_text)
 		d.keywords = own_keywords(d.keywords, d.oracle_text)
 	elif d.keywords.has("Hexproof from"):
 		d.keywords = own_keywords(d.keywords, d.oracle_text)
+	else:
+		d.keywords = _plainly(d.keywords, d.oracle_text)
 	return d
+
+
+## The ones that always stand alone or in a list of keywords, on a line without a full stop.
+const BARE := ["flying", "reach", "menace", "first strike", "double strike", "trample", "deathtouch", "lifelink", "indestructible", "hexproof", "shroud", "haste",
+	"defender", "vigilance", "flash", "fear", "intimidate", "skulk", "shadow", "infect", "wither", "prowess", "banding"]
+
+
+## The catalog also lists a keyword a card only speaks of ("Choose flying or lifelink", "the number of abilities from among ..."): that isn't
+## one it has.
+static func _plainly(listed: PackedStringArray, text: String) -> PackedStringArray:
+	var asked := false
+	for k in listed:
+		asked = asked or str(k).to_lower() in BARE
+	if not asked:
+		return listed
+	var has := _bare_parts(RegEx.create_from_string("\\([^)]*\\)").sub(text, "", true).to_lower())
+	var out := PackedStringArray()
+	for k in listed:
+		if not str(k).to_lower() in BARE or has.has(str(k).to_lower()):
+			out.append(str(k))
+	return out
+
+
+## What the lines without a full stop list.
+static func _bare_parts(plain: String) -> Dictionary:
+	var out := {}
+	for line in plain.split("\n"):
+		if str(line).contains("."):
+			continue
+		for p in str(line).replace(";", ",").split(","):
+			out[str(p).strip_edges()] = true
+	return out
 
 
 ## Keywords the rules look up by name on a permanent or a spell: a face has one only when a line of its own says so.
@@ -121,9 +174,14 @@ static func own_keywords(listed: PackedStringArray, text: String) -> PackedStrin
 	for line in plain.split("\n"):
 		for p in str(line).replace(";", ",").split(","):
 			parts.append(str(p).strip_edges())
+	var bare := _bare_parts(plain)
 	var out := PackedStringArray()
 	for k in listed:
 		var low := str(k).to_lower()
+		if low in BARE:
+			if bare.has(low):
+				out.append(str(k))
+			continue
 		if low == "hexproof from":
 			for p2 in parts:
 				if str(p2).begins_with("hexproof from ") and not str(p2).contains("."):
@@ -165,6 +223,26 @@ func all_faces() -> Array:
 	return [self] + other_faces()
 
 
+## The first half of a split card alone: what a spell cast from that half is (CR 709.3b), and the left door of a Room.
+func first_half() -> CardDefinition:
+	if other_half == null or not is_split:
+		return self
+	if _first_half == null:
+		var h := copy_def()
+		h.other_half = null
+		h.is_split = false
+		h.name = name.get_slice(" // ", 0)
+		h.type_line = type_line.get_slice(" // ", 0)
+		h.mana_cost = mana_cost.get_slice(" // ", 0)
+		h.cmc = ManaCost.parse(h.mana_cost).cmc()
+		h.colors = PackedStringArray()
+		for c in ["W", "U", "B", "R", "G"]:
+			if h.mana_cost.contains(c):
+				h.colors.append(c)
+		_first_half = h
+	return _first_half
+
+
 ## A copy of the printed card (token copies: encore, eternalize, embalm). Abilities are shared, not re-read.
 func copy_def() -> CardDefinition:
 	var d := CardDefinition.new()
@@ -177,12 +255,37 @@ func copy_def() -> CardDefinition:
 	d.power = power
 	d.toughness = toughness
 	d.loyalty = loyalty
+	d.defense = defense
+	d.lights = lights.duplicate()
 	d.colors = colors.duplicate()
 	d.color_identity = color_identity.duplicate()
 	d.keywords = keywords.duplicate()
 	d.commander_legal = commander_legal
 	d.abilities = abilities.duplicate()
+	d.prototype_of = prototype_of
 	d.prepare_spell = prepare_spell  ## (CR 722.4: the prepare spell is copiable, being prepared isn't)
+	if is_split and type_line.contains("Room"):
+		d.other_half = other_half  ## (both halves of a Room are copiable, CR 709.5b)
+		d.is_split = true
+	return d
+
+
+## The whole card this is the prototyped version of (CR 718.4: that's what it is anywhere but on the stack and the battlefield).
+var prototype_of: CardDefinition = null
+
+
+## The card cast prototyped: that mana cost, color, power and toughness instead of its own (CR 702.160a, 718.3).
+func as_prototype() -> CardDefinition:
+	var how: Dictionary = kw().get("prototype", {})
+	if how.is_empty():
+		return self
+	var d := copy_def()
+	d.prototype_of = self
+	d.mana_cost = str(how["cost"])
+	d.cmc = ManaCost.parse(d.mana_cost).cmc()
+	d.colors = PackedStringArray(["W", "U", "B", "R", "G"].filter(func(c: String) -> bool: return d.mana_cost.contains(c)))
+	d.power = str(how["p"])
+	d.toughness = str(how["t"])
 	return d
 
 
@@ -198,20 +301,20 @@ func is_basic_land() -> bool:
 	return type_line.begins_with("Basic Land")
 
 
+var _tap_text: String = ""
+var _tap_said: bool = false
+
+
+## "~ enters tapped." as a sentence about the card itself, outside quotes and reminder text (CR 614.1c). Not "The token enters tapped and
+## attacking.", "Whenever a land you control enters tapped, ..." or the reminder of sneak; "unless ..." and "if you control ..." are EtbRules'.
 func enters_tapped() -> bool:
-	## One line says it ("This land enters tapped."); another line may be about something else entirely (Rupture Spire's
-	## "When this land enters, sacrifice it unless you pay {1}."), so each line is judged on its own.
-	for line in oracle_text.to_lower().split("\n"):
-		var l := str(line)
-		if l.find("enters the battlefield tapped") < 0 and l.find("enters tapped") < 0:
-			continue
-		if l.find("unless") >= 0 or l.find("if you don't") >= 0:
-			continue
-		## "If you control two or more other lands, this land enters tapped." (conditional: EtbRules)
-		if l.begins_with("if you control"):
-			continue
-		return true
-	return false
+	if not oracle_text.contains("tapped"):
+		return false
+	if _tap_text != oracle_text:
+		_tap_text = oracle_text
+		var text := RegEx.create_from_string("\"[^\"]*\"").sub(OracleIr.normalize(self).to_lower(), "", true)
+		_tap_said = RegEx.create_from_string("(?m)(?:^|\\. |if you were the starting player, )~ enters(?: the battlefield)? tapped\\b(?! unless\\b| if you control\\b| if it's not your turn\\b)").search(text) != null
+	return _tap_said
 
 
 func is_instant() -> bool:
@@ -229,6 +332,7 @@ func is_permanent_type() -> bool:
 		or type_line.contains("Artifact")
 		or type_line.contains("Enchantment")
 		or type_line.contains("Planeswalker")
+		or type_line.contains("Battle")
 	)
 
 

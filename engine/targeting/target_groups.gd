@@ -25,13 +25,39 @@ extends RefCounted
 const MOST := 60
 
 
+## The slots or effects of a spell's second part (the other half of a fused card, a card spliced onto it), told to look past the `by`
+## target slots of what comes before it. `apart` keeps the names its effects remember things under from meeting the first part's.
+static func behind(v: Variant, by: int, apart: String = "") -> Variant:
+	if v is Array:
+		return (v as Array).map(func(x: Variant) -> Variant: return behind(x, by, apart))
+	if not (v is Dictionary):
+		return v
+	var out := {}
+	for k in v:
+		var was: Variant = v[k]
+		if str(k) in ["target", "each_target", "of_slot", "but_target", "slot", "seat_slot", "again"] and (was is int or was is float):
+			out[k] = int(was) + by
+		elif apart != "" and str(k) in ["link", "if_link", "if_not_link", "did_link", "tally", "key", "once"] and was is String:
+			out[k] = apart + str(was)
+		elif was is String and RegEx.create_from_string("^(?:CONTROLLER_OF_|OWNER_OF_)?TARGET_\\d+$").search(was) != null:
+			var cut := str(was).rfind("_") + 1
+			out[k] = str(was).left(cut) + str(int(str(was).substr(cut)) + by)
+		else:
+			out[k] = behind(was, by, apart)
+	return out
+
+
 ## The slots with every group opened up. `amount` turns the group's number into an int.
-static func open(slots: Array, amount: Callable, kicked: int = 0) -> Array:
+static func open(slots: Array, amount: Callable, kicked: int = 0, paid: Dictionary = {}) -> Array:
 	var out: Array = []
 	for raw in slots:
 		var slot: Variant = raw
 		if slot is Dictionary and (slot as Dictionary).has("only_if"):
-			if bool((slot as Dictionary)["only_if"].get("kicked", true)) != (kicked > 0):
+			## (kicked, or cast with the gift promised or using teamwork: `paid` is the plan it's cast by)
+			var only: Dictionary = (slot as Dictionary)["only_if"]
+			var way := str(only.keys()[0])
+			## ({"done": amount}: only when there's at least one as it's cast, "for each opponent who has three or more poison counters")
+			if bool(only[way]) != ((kicked > 0) if way == "kicked" else bool(paid.get(way, false))) if way != "done" else int(amount.call(only["done"])) < 1:
 				out.append({"id": int((slot as Dictionary).get("id", 0)), "kind": "NOTHING", "count": 1, "optional": true, "query": {}})
 				continue
 			slot = (slot as Dictionary).duplicate(true)
@@ -57,6 +83,18 @@ static func open(slots: Array, amount: Callable, kicked: int = 0) -> Array:
 			else:
 				one.erase("optional")
 			out.append(one)
+	return out
+
+
+## "For each player, choose target permanent that player controls" (`if_any`): where there's nothing to aim at there's no target, elsewhere there
+## must be one.
+static func where_any(engine: RulesEngine, slot: Variant, source_id: int) -> Variant:
+	if not (slot is Dictionary) or not (slot as Dictionary).has("if_any"):
+		return slot
+	var out: Dictionary = (slot as Dictionary).duplicate(true)
+	out.erase("if_any")
+	if engine.targeting != null and engine.targeting.legal_ids(engine, out, source_id).is_empty():
+		out["optional"] = true
 	return out
 
 
@@ -86,6 +124,9 @@ static func fits(engine: RulesEngine, slot: Dictionary, others: Array, card: Gam
 				return false
 		"NO_SHARED_SUBTYPE":
 			if others.any(func(o: GameObject) -> bool: return _share_creature_type(engine, o, card)):
+				return false
+		"SAME_TOUGHNESS":
+			if others.any(func(o: GameObject) -> bool: return engine.toughness_of(o) != engine.toughness_of(card)):
 				return false
 		"OTHER_NAME":
 			if others.any(func(o: GameObject) -> bool: return _name(o) == _name(card)):
@@ -117,8 +158,44 @@ static func _share_creature_type(engine: RulesEngine, a: GameObject, b: GameObje
 	return false
 
 
+## SPLIT_AMONG {n, name, among: query, with_self}: "Distribute X +1/+1 counters among any number of creatures you control" - nothing is targeted;
+## which ones get counters, and how many, is chosen now.
+static func _split_group(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	var total := ex._value(engine, entry, source, fx.params.get("n", 0))
+	var cname := str(fx.params.get("name", "+1/+1"))
+	var options: Array = []
+	var ids: Array = []
+	var group := ex._each(engine, entry, source, fx.params["among"])
+	if bool(fx.params.get("with_self", false)) and source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD and not group.has(source):
+		group = [source] + group
+	for o in group:
+		ids.append((o as GameObject).object_id)
+		options.append(ex._target_option(engine, (o as GameObject).object_id))
+	if total <= 0 or ids.is_empty():
+		return
+	var auto := {}
+	for i in total:
+		auto[ids[i % ids.size()]] = int(auto.get(ids[i % ids.size()], 0)) + 1
+	var share: Dictionary = {ids[0]: total}
+	if ids.size() > 1:
+		var ans: Dictionary = ex._ask_distribution(engine, entry, entry.controller_id, "split_%d" % entry.cursor,
+			"Distribute %d %s counter%s." % [total, cname, "" if total == 1 else "s"], total, options, 0, auto)
+		if ans.s == "paused":
+			return
+		share = ans.value if ans.s == "picked" else auto
+	for key in share:
+		var obj: GameObject = engine.state.objects.get(int(key))
+		if obj != null and ids.has(int(key)) and int(share[key]) > 0:
+			ex.put_counters_on(engine, obj, cname, int(share[key]))
+	if engine.sba != null:
+		engine.sba.check(engine)
+
+
 ## SPLIT_AMONG: every target gets one, then the rest is divided.
 static func split(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	if fx.params.has("among"):
+		_split_group(ex, engine, entry, source, fx)
+		return
 	var from := int(fx.params.get("from", 0))
 	var total := maxi(entry.targets.size(), entry.target_slots.size()) - from if bool(fx.params.get("as_chosen", false)) \
 		else ex._value(engine, entry, source, fx.params.get("n", 0))
@@ -131,7 +208,9 @@ static func split(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		return
 	var damage := bool(fx.params.get("damage", false))
 	var cname := str(fx.params.get("name", "+1/+1"))
-	var each := 1 if ids.size() > 1 else total
+	## ("distribute up to that many": some may be left out)
+	var fewer := bool(fx.params.get("up_to", false))
+	var each := 1 if ids.size() > 1 or fewer else total
 	var share := {}
 	var left := total
 	for tid in ids:
@@ -147,6 +226,8 @@ static func split(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				opt["lethal"] = maxi(0, engine.toughness_of(o) - o.damage_marked - 1)
 			opt["player"] = TargetingManager.decode_player(tid) >= 0
 			options.append(opt)
+		if fewer:
+			options.append({"value": 0, "label": "Leave these out"})
 		## (nobody to ask: damage where it kills first, counters one after another)
 		var auto := {}
 		var rest := left

@@ -18,7 +18,7 @@ const NUM := "(a|an|one|two|three|four|five|six|seven|eight|nine|ten|x|any numbe
 ## Costs that use cards, and where those cards are.
 const FROM_HAND := ["discard", "exile_hand", "reveal"]
 ## Costs that only show something: the default when there is something to show, since they cost nothing.
-const FREE := ["reveal", "behold"]
+const FREE := ["reveal", "behold", "choose"]
 
 
 static func _m(pattern: String, s: String) -> RegExMatch:
@@ -29,8 +29,10 @@ static func _m(pattern: String, s: String) -> RegExMatch:
 
 ## The additional cost a lower-cased line (without its last period) describes, or {} when any part of it isn't understood.
 static func read(low: String) -> Dictionary:
+	## ("blight X. X can't be greater than the greatest toughness among creatures you control": OracleIr.spell_rule has the limit)
+	low = RegEx.create_from_string("\\. x can't be greater than [^.]+\\.?$").sub(low, "")
 	var m := _m("^as an additional cost to cast (?:this spell|~), (you may )?(.+?)(?:\\. (?:this spell|~) costs " + MANA
-		+ " less to cast for each [a-z]+ (?:exiled|sacrificed|tapped|returned|discarded) this way)?(\\. when you do, copy (?:this spell|~) for each [a-z]+ sacrificed this way)?$", low)
+		+ " less to cast for each [a-z]+ (?:exiled|sacrificed|tapped|returned|discarded|removed) this way)?(\\. when you do, copy (?:this spell|~) for each [a-z]+ sacrificed this way)?$", low)
 	if m == null or m.get_string(2).contains(". "):
 		return {}
 	var parts := _parts(m.get_string(2))
@@ -94,9 +96,13 @@ static func _count(word: String) -> Variant:
 
 ## The permanents (or cards) a noun is about, null when it isn't understood ("creature that dealt damage this turn").
 static func _noun(text: String) -> Variant:
-	var t := text.strip_edges()
+	var t := text.strip_edges().replace(" and/or ", " or ")
 	if t in ["permanent", "permanents", "card", "cards", ""]:
 		return {}
+	## "sacrifice a creature that dealt damage this turn"
+	if t.ends_with(" that dealt damage this turn"):
+		var such: Variant = _noun(t.trim_suffix(" that dealt damage this turn"))
+		return (such as Dictionary).merged({"marked_turn": "dealt_turn"}) if such is Dictionary else null
 	if _m("\\b(discard|pay|sacrifice|reveal|exile|return|that|half)\\b", t) != null:
 		return null
 	var q := OracleIr.new()._event_subject(t, false)
@@ -139,7 +145,7 @@ static func read_alternative(low: String) -> Dictionary:
 			out = {"parts": [[{"kind": "opp_gain", "n": int(m.get_string(3)), "text": "%s gains %s life" % [m.get_string(2), m.get_string(3)]}]],
 				"text": "%s gains %s life" % [m.get_string(2), m.get_string(3)]}
 	if m == null:
-		m = _m("^if (.+?), you may cast (?:~|this spell) without paying its mana cost$", low)
+		m = _m("^if (.+?), you may cast (?:~|this spell|it) without paying its mana cost$", low)
 		if m == null:
 			return {}
 		cond = m.get_string(1)
@@ -156,6 +162,15 @@ static func read_alternative(low: String) -> Dictionary:
 static func _paid_part(text: String) -> Array:
 	if _m("^" + MANA + "$", text) != null:
 		return [{"kind": "mana", "cost": text.to_upper(), "text": "pay " + text.to_upper()}]
+	## ("Morph—Sacrifice another creature": what is being paid for never pays for itself)
+	text = RegEx.create_from_string("^(sacrifice|return|tap|exile) another ").sub(text, "$1 a ")
+	## "exile the top three black cards of your graveyard" (Spinning Darkness)
+	var top := _m("^exile the top (\\w+) (?:([a-z]+) )?cards of your graveyard$", text)
+	if top != null and OracleIr._num(top.get_string(1)) > 0:
+		var kind: Variant = OracleIr.new()._card_filter(top.get_string(2)) if top.get_string(2) != "" else {}
+		if not (kind is Dictionary) or not OracleIr.words_known(kind):
+			return []
+		return [{"kind": "exile_gy", "n": OracleIr._num(top.get_string(1)), "query": kind, "top": true, "text": text}]
 	return _alts(text)
 
 
@@ -184,6 +199,8 @@ static func _one(text: String) -> Array:
 	if p == "forage":
 		return [{"kind": "exile_gy", "n": 3, "query": {}, "text": "exile three cards from your graveyard"},
 			{"kind": "sacrifice", "n": 1, "query": {"subtype": "Food"}, "text": "sacrifice a Food"}]
+	if p == "put a card an opponent owns from exile into that player's graveyard":
+		return [{"kind": "process", "n": 1, "query": {"own": false}, "text": p}]
 	if p == "discard your hand":
 		return [{"kind": "discard", "n": "all", "query": {}, "text": p}]
 	if p == "reveal your hand":
@@ -195,15 +212,46 @@ static func _one(text: String) -> Array:
 	if m != null:
 		var sq: Variant = OracleIr.new()._card_filter(m.get_string(1))
 		return [{"kind": "exile_hand", "n": 1, "query": sq, "sets_x": true, "text": p}] if sq is Dictionary and OracleIr.words_known(sq) else []
+	## "sacrifice an artifact or creature with mana value X"
+	m = _m("^sacrifice an? (.+) with mana value x$", p)
+	if m != null:
+		var given: Variant = _noun(m.get_string(1))
+		return [{"kind": "sacrifice", "n": 1, "query": given, "sets_x": true, "text": p}] if given is Dictionary else []
 	if p == "sacrifice half the lands you control, rounded up":
 		return [{"kind": "sacrifice", "n": "half", "query": {"type": "land"}, "text": p}]
 	if _m("^put an? -1/-1 counter on a creature you control$", p) != null:
 		return [{"kind": "counter", "n": 1, "query": {"type": "creature"}, "text": p}]
-	## Blight N (CR 701.68): that many -1/-1 counters on one creature you control.
-	m = _m("^blight (\\d+)$", p)
+	m = _m("^remove any number of (\\S+) counters from among creatures you control$", p)
 	if m != null:
-		return [{"kind": "counter", "n": int(m.get_string(1)), "query": {"type": "creature"}, "text": p}]
+		return [{"kind": "strip", "n": "any", "name": m.get_string(1), "query": {"type": "creature", "has_counter": m.get_string(1)}, "text": p}]
+	m = _m("^remove (\\w+) counters from among creatures you control$", p)
+	if m != null and OracleIr._num(m.get_string(1)) > 0:
+		return [{"kind": "strip", "n": OracleIr._num(m.get_string(1)), "name": "*", "query": {"type": "creature", "has_any_counter": true}, "text": p}]
+	m = _m("^remove x( \\(not 0\\))? (\\w+) counters from among planeswalkers you control$", p)
+	if m != null:
+		return [{"kind": "strip", "n": "X", "least": 1 if m.get_string(1) != "" else 0, "name": m.get_string(2), "query": {"type": "planeswalker", "has_counter": m.get_string(2)},
+			"text": p.replace(" (not 0)", "")}]
+	if _m("^remove a counter from a creature you control$", p) != null:
+		return [{"kind": "uncounter", "n": 1, "query": {"type": "creature"}, "text": p}]
+	## Blight N (CR 701.68): that many -1/-1 counters on one creature you control.
+	m = _m("^blight (\\d+|x)$", p)
+	if m != null:
+		return [{"kind": "counter", "n": int(m.get_string(1)) if m.get_string(1) != "x" else "X", "query": {"type": "creature"}, "text": p}]
+	if p == "choose a creature you control or a warped creature card you own in exile":
+		return [{"kind": "choose", "n": 1, "query": {"type": "creature"}, "text": p}]
 	## Behold (CR 701.4): choose one you control or reveal one from your hand; the Champions exile it.
+	## Collect evidence N (CR 701.59)
+	m = _m("^collect evidence (\\d+)$", p)
+	if m != null:
+		return [{"kind": "evidence", "n": int(m.get_string(1)), "text": p}]
+	m = _m("^an opponent gains (\\d+) life$", p)
+	if m != null:
+		return [{"kind": "opp_gain", "n": int(m.get_string(1)), "text": p}]
+	m = _m("^behold (two|three|four) ([a-z' -]+?)$", p)
+	if m != null:
+		var few: Variant = OracleIr.new()._card_filter(OracleIr.MoreWords.singular(m.get_string(2)))
+		if few is Dictionary and not (few as Dictionary).is_empty() and OracleIr.words_known(few):
+			return [{"kind": "behold", "n": OracleIr._num(m.get_string(1)), "query": few, "text": p}]
 	m = _m("^behold an? ([a-z' -]+?)( and exile it)?$", p)
 	if m == null:
 		var both := _m("^(?:reveal an? (.+?) card from your hand or choose an? (.+?) you control|choose an? (.+?) you control or reveal an? (.+?) card from your hand)$", p)
@@ -229,7 +277,7 @@ static func _one(text: String) -> Array:
 		noun = m.get_string(3)
 		random = m.get_string(5) != ""
 	if kind == "":
-		m = _m("^exile " + NUM + " (?:([a-z ,-]+?) )?cards? from your (graveyard|hand)$", p)
+		m = _m("^exile " + NUM + " (?:([a-z ,/-]+?) )?cards? from your (graveyard|hand)$", p)
 		if m != null:
 			kind = "exile_gy" if m.get_string(3) == "graveyard" else "exile_hand"
 			count = m.get_string(1)
@@ -320,7 +368,7 @@ static func outside(kr: KeywordRules, pid: int, obj: GameObject, kw: Dictionary,
 		var per := cost.x
 		cost.x = 0
 		out["x"] = int(extra["x"]) if extra.has("x") else kr.engine.max_x_for(pid, cost, per)
-		cost.generic += int(out["x"]) * per
+		cost.name_x(int(out["x"]) * per)
 	if bool(out.ok) and not (out["mana"] as ManaCost).is_zero() and not kr.engine.can_afford(pid, out["mana"]):
 		out.ok = false
 	return out
@@ -392,11 +440,15 @@ static func payable(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictionary
 	var n: Variant = alt.get("n", 1)
 	if kind == "opp_gain":
 		return true
+	if kind == "evidence":
+		return not kr._evidence(pid, obj.object_id, int(n)).is_empty()
 	if kind == "energy":
 		return kr.engine.state.players[pid].energy >= int(n)
 	if kind == "life":
-		return str(n) == "X" or kr.engine.state.players[pid].life >= int(n)
+		return not kr.engine.cant_pay_with("life") and (str(n) == "X" or kr.engine.state.players[pid].can_pay(int(n)))
 	var have := pool(kr, pid, obj, alt, out).size()
+	if kind == "strip":
+		return have > 0
 	if kind == "counter":
 		return have > 0
 	return have >= int(n) if n is int else (str(n) != "some" or have > 0)
@@ -414,25 +466,67 @@ static func pool(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictionary, o
 		ids.append_array(kr._zone_ids(EngineEnums.ZoneId.HAND, pid))
 	if kind == "exile_gy":
 		ids.append_array(kr._zone_ids(EngineEnums.ZoneId.GRAVEYARD, pid))
+	elif kind == "choose":
+		ids.append_array((kr._zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1) as Array).filter(func(id: Variant) -> bool: return kr._obj(int(id)) != null and kr._obj(int(id)).controller_id == pid))
+		ids.append_array((kr._zone_ids(EngineEnums.ZoneId.EXILE, pid) as Array).filter(func(id: Variant) -> bool:
+			return kr._obj(int(id)) != null and kr._obj(int(id)).owner_id == pid and kr._obj(int(id)).exile_cast == "warp"))
+	elif kind == "process":
+		for seat in kr.engine.state.players:
+			if seat.player_id != pid:
+				ids.append_array(kr._zone_ids(EngineEnums.ZoneId.EXILE, seat.player_id))
+		return ids
 	elif not (kind in FROM_HAND):
 		for bid in kr._zone_ids(EngineEnums.ZoneId.BATTLEFIELD, -1):
 			var bo := kr._obj(int(bid))
-			if bo != null and bo.controller_id == pid and not (kind == "tap" and bo.tapped):
+			if bo != null and bo.controller_id == pid and not (kind == "tap" and bo.tapped) and not (kind == "uncounter" and one_counter(bo) == "") \
+					and not (kind == "sacrifice" and (not kr.engine.can_be_sacrificed(bo) or kr.engine.cant_pay_with("sacrifice", bo))):
 				ids.append(int(bid))
 	var q: Dictionary = alt.get("query", {})
+	## ("the top three black cards of your graveyard": those three and no others)
+	if bool(alt.get("top", false)):
+		return ids.filter(func(id: Variant) -> bool: return int(id) != obj.object_id and Query._matches(kr._obj(int(id)), obj, q)).slice(0, int(alt.n)).filter(
+			func(id: Variant) -> bool: return not used.has(int(id)))
 	var fit: Array = []
 	for id in ids:
 		var o := kr._obj(int(id))
 		if o == null or used.has(int(id)) or o.object_id == obj.object_id or kr._def(o) == null:
 			continue
+		## ("Enchanted permanent ... can't be beamed up.")
+		if bool(alt.get("beam", false)) and kr.engine.has_keyword(o, "Can't be beamed up"):
+			continue
 		if q.is_empty() or Query._matches(o, obj, q):
 			fit.append(int(id))
 	fit.sort_custom(func(a, b) -> bool: return price(kr, int(a), kind) < price(kr, int(b), kind))
+	## (each creature once for every counter it has, those that can spare them first)
+	if kind == "strip":
+		var spare: Array = []
+		var last: Array = []
+		for id in fit:
+			var o := kr._obj(int(id))
+			var held := int(o.counters.get(str(alt.name), 0)) if str(alt.name) != "*" else int(o.counters.values().reduce(func(a: int, b: Variant) -> int: return a + int(b), 0))
+			for i in held:
+				## (the last loyalty counter costs the planeswalker)
+				if str(alt.name) == "loyalty":
+					(spare if i < held - 1 else last).append(int(id))
+					continue
+				(spare if kr.engine.toughness_of(o) - (i + 1 if str(alt.name) == "+1/+1" else 0) > o.damage_marked else last).append(int(id))
+		return spare + last
 	return fit
 
 
 ## What giving up a card costs, for the automatic choice: tokens, then cheap permanents, lands late; the toughest creature for counters;
 ## a creature that makes no mana for tapping; a land that's tapped already for returning.
+## The counter "remove a counter from a creature you control" takes: one that's bad for the creature first, a +1/+1 counter last. "" when it has none.
+static func one_counter(o: GameObject) -> String:
+	var names: Array = o.counters.keys().filter(func(k: Variant) -> bool: return int(o.counters[k]) > 0)
+	names.sort_custom(func(a: Variant, b: Variant) -> bool: return _keep(str(a)) < _keep(str(b)))
+	return str(names[0]) if not names.is_empty() else ""
+
+
+static func _keep(counter: String) -> int:
+	return {"-1/-1": 0, "stun": 0, "finality": 1, "+1/+1": 3}.get(counter, 2)
+
+
 static func price(kr: KeywordRules, oid: int, kind: String) -> int:
 	var o := kr._obj(oid)
 	var v := kr._value_of(oid)
@@ -484,9 +578,18 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 	if kind == "opp_gain":
 		out["opp_gain"] = int(out.get("opp_gain", 0)) + int(n)
 		return
+	if kind == "evidence":
+		var ev: Array = kr._evidence(pid, obj.object_id, int(n))
+		if ev.is_empty():
+			kr._fail(out, "not enough mana value in your graveyard to collect evidence %d" % int(n))
+			return
+		out["exile_ids"] = (out.get("exile_ids", []) as Array) + ev
+		out["cost_exiles"] = (out.get("cost_exiles", []) as Array) + ev
+		out["evidence"] = true
+		return
 	if kind == "life":
 		var amount := _x_of(kr, pid, extra, base, out, kr.engine.state.players[pid].life) if str(n) == "X" else int(n)
-		if kr.engine.state.players[pid].life < int(out.get("life", 0)) + amount:
+		if not kr.engine.state.players[pid].can_pay(int(out.get("life", 0)) + amount) or (amount > 0 and kr.engine.cant_pay_with("life")):
 			kr._fail(out, "not enough life to pay %d" % amount)
 			return
 		out["life"] = int(out.get("life", 0)) + amount
@@ -496,7 +599,20 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 	var need := int(n) if n is int else 0
 	match str(n):
 		"X":
-			need = _x_of(kr, pid, extra, base, out, have.size())
+			## (not said: as many as can be spared)
+			var bid := extra
+			if alt.has("least") and not extra.has("x"):
+				var walkers := {}
+				for h in have:
+					walkers[int(h)] = true
+				bid = extra.merged({"x": maxi(int(alt.least), have.size() - walkers.size())}, true)
+			need = _x_of(kr, pid, bid, base, out, have.size())
+			if need < int(alt.get("least", 0)):
+				kr._fail(out, "X can't be 0")
+				return
+			## ("blight 0" needs no creature)
+			if kind == "counter" and need == 0:
+				return
 		"any":
 			need = clampi(int(extra.get("add_n", 0)), 0, have.size())
 		"some":
@@ -534,6 +650,12 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 			out["tap_ids"] = (out.get("tap_ids", []) as Array) + ids
 		"counter":
 			out["counter_ids"] = (out.get("counter_ids", []) as Array) + [[ids[0], counters]]
+		"uncounter":
+			out["uncounter_ids"] = (out.get("uncounter_ids", []) as Array) + ids
+		"strip":
+			out["strip_ids"] = (out.get("strip_ids", []) as Array) + ids.map(func(i: Variant) -> Array: return [int(i), str(alt.name)])
+		"process":
+			out["process_ids"] = (out.get("process_ids", []) as Array) + ids
 		"behold":
 			if bool(alt.get("exile", false)):
 				out["exile_ids"] = (out.get("exile_ids", []) as Array) + ids
@@ -547,8 +669,10 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 static func verb(alt: Dictionary) -> String:
 	if str(alt.kind) == "behold":
 		return "behold and exile" if bool(alt.get("exile", false)) else "behold"
+	if str(alt.kind) == "choose":
+		return "choose"
 	return str({"sacrifice": "sacrifice", "discard": "discard", "exile": "exile", "exile_gy": "exile", "exile_hand": "exile", "return": "return to your hand",
-		"tap": "tap", "reveal": "reveal", "counter": "put the -1/-1 counters on"}.get(str(alt.kind), "use"))
+		"tap": "tap", "reveal": "reveal", "process": "put into its owner's graveyard", "counter": "put the -1/-1 counters on", "uncounter": "remove a counter from"}.get(str(alt.kind), "use"))
 
 
 ## What the bot adds to a plain cast: it shows a card when that's all the cost is, and gives up a few cards from its graveyard (else at

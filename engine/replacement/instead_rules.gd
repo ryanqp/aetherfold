@@ -30,7 +30,12 @@ static func _covers(state: GameState, src: GameObject, rule: Dictionary, obj: Ga
 	var here := obj.zone == EngineEnums.ZoneId.BATTLEFIELD
 	if (str(rule["from"]) == "BATTLEFIELD" or bool(rule.get("from_play", false))) and not here:
 		return false
+	## ("a creature card not on the battlefield")
+	if str(rule["from"]) == "ELSEWHERE" and here:
+		return false
 	if not bool(rule.get("tokens", true)) and (obj.is_token or obj.spell_copy):
+		return false
+	if bool(rule.get("not_cycled", false)) and obj.marks.has("being_cycled"):
 		return false
 	if rule.has("self"):
 		return obj == src
@@ -70,6 +75,13 @@ static func afterwards(engine: RulesEngine, hit: Dictionary, was: GameObject, ca
 	var src: GameObject = hit["src"]
 	if card != null and rule.has("counter"):
 		card.counters[str(rule["counter"]["name"])] = int(rule["counter"]["n"])
+	## ("Until that player's next turn, that player plays with that card revealed in their hand and can't play it.")
+	if card != null and bool(rule.get("held_open", false)):
+		card.marks["held_open"] = engine.state.players[card.owner_id].turns_taken
+	## ("Return it to the battlefield under its owner's control at the beginning of the next end step.")
+	if card != null and bool(rule.get("back", false)):
+		engine.state.delayed.append({"step": "END", "whose": "ANY", "turn": engine.state.turn_number, "step_index": int(engine.state.step), "controller": src.controller_id,
+			"object_id": card.object_id, "action": "RETURN_BATTLEFIELD"})
 	var then: Dictionary = rule.get("then", {})
 	if then.has("gain"):
 		engine.gain_life(src.controller_id, int(then["gain"]))

@@ -19,7 +19,8 @@ extends RefCounted
 ##
 ## EV_ATTACK (objs: the attackers), EV_TARGET (objs, players: what a spell or ability aims at), EV_COUNTERS (objs, n, name), EV_LIFE_LOST, EV_PAID_LIFE,
 ## EV_SEARCH, EV_SHUFFLE, EV_MONARCH, EV_COIN, EV_DIE, EV_DUNGEON, EV_COPIED, EV_ENERGY, EV_MOVED (objs, from, to: cards put into exile or a
-## library), EV_DID (is: which keyword action: clash, investigate, forage ...), EV_COUNTERED (objs: the spell), EV_LOST.
+## library), EV_DID (is: which keyword action: clash, investigate, forage ...), EV_COUNTERED (objs: the spell), EV_LOST, EV_VOTED (ctx: voted),
+## EV_DILEMMA (modes were chosen for a spell or ability).
 
 
 static func who_ok(w: GameObject, who: String, pid: int) -> bool:
@@ -72,12 +73,23 @@ static func fitting(engine: RulesEngine, w: GameObject, ab: Ability, what: Dicti
 	var t := ab.trigger
 	if not who_ok(w, str(t.get("who", "ANY")), int(what.get("player", -1))) or not who_ok(w, str(t.get("at", "ANY")), int(what.get("at", -1))):
 		return null
+	## ("whenever you attack" is about all the attackers, "whenever you attack a player" about the ones attacking that player)
+	if what.has("whole"):
+		var about_one := t.has("at") or t.has("at_is") or t.has("at_type")
+		if about_one == bool(what["whole"]) or (about_one and not RulesEngine.AttackTargets.fits(t, str(what.get("kind", "")))):
+			return null
 	var n := int(what.get("n", 0))
 	if n < int(t.get("n_min", 0)) or (t.has("n_is") and n != int(t["n_is"])) or (t.has("nth") and not (t["nth"] as Array).has(int(what.get("nth", 0)))):
 		return null
 	if t.has("n_of") and not (t["n_of"] as Array).any(func(k: Variant) -> bool: return int(k) == n):
 		return null
 	if bool(t.get("own_library", false)) and int(what.get("player", -1)) != int(what.get("at", -1)):
+		return null
+	## ("a spell or ability you control causes one or more cards to be exiled")
+	if bool(t.get("by_me", false)) and int(what.get("by", -1)) != w.controller_id:
+		return null
+	## ("creatures you control and/or creature cards in your graveyard are put into exile": whose they were there)
+	if bool(t.get("was_yours", false)) and int(what.get("yours", -1)) != w.controller_id:
 		return null
 	if t.has("to") and int(what.get("to", -1)) != Query._zone_id(str(t["to"])):
 		return null
@@ -100,6 +112,8 @@ static func fitting(engine: RulesEngine, w: GameObject, ab: Ability, what: Dicti
 		var many := fit.size()
 		if bool(t.get("or_you", false)) and (what.get("players", []) as Array).has(w.controller_id):
 			many += 1
+		if bool(t.get("or_any_player", false)):
+			many += (what.get("players", []) as Array).size()
 		if many < maxi(1, int(t.get("min", 1))) or (t.has("exactly") and many != int(t["exactly"])):
 			return null
 		if t.has("power_min") and fit.reduce(func(sum: int, o: GameObject) -> int: return sum + maxi(0, engine.power_of(o)), 0) < int(t["power_min"]):
@@ -154,8 +168,15 @@ static func _put(engine: RulesEngine, w: GameObject, ab: Ability, on: String, wh
 			amount = int(what["n"]) if what.has("n") else fit.size()}
 		if not each:
 			ctx["object_ids"] = fit.map(func(f: GameObject) -> int: return f.object_id)
+		if what.has("name"):
+			ctx["counter"] = str(what["name"])
+		## ("If you won, ...": how the clash went)
+		if what.has("is"):
+			ctx["is"] = what["is"]
 		if what.has("at"):
 			ctx["defender"] = int(what["at"])
+		if each and o != null and bool(what.get("whole", false)):
+			RulesEngine.AttackTargets.tell(engine, ctx, (o as GameObject).object_id)
 		## ("a creature you control ...: its controller": whoever controls the thing it's about)
 		if o != null and str(t.get("about", "")) == "ITS_CONTROLLER":
 			ctx["player_id"] = (o as GameObject).controller_id
@@ -167,11 +188,11 @@ static func _put(engine: RulesEngine, w: GameObject, ab: Ability, on: String, wh
 		if bool(t.get("per_one", false)) and what.has("n"):
 			times = int(what["n"])
 			ctx["amount"] = 1
-		for _i in times * tm.trigger_count(engine, str(what.get("counts_as", on)), o, w):
+		for _i in times * tm.trigger_count(engine, str(what.get("counts_as", on)), o, w, ctx):
 			if each:
-				tm._put_trigger(engine, w, ab, ctx)
+				tm._put_trigger(engine, w, ab, ctx, true)
 			else:
-				tm._put_together(engine, w, ab, ctx, "%s%d_%s_%d_%d" % [on, w.object_id, str(ab.ability_id), engine._zone_seq, _i])
+				tm._put_together(engine, w, ab, ctx, "%s%d_%s_%d_%d%s" % [on, w.object_id, str(ab.ability_id), engine._zone_seq, _i, str(what.get("apart", ""))])
 
 
 ## Whose spell or ability is being carried out now (-1: nobody's, a cost or a game rule).
@@ -179,34 +200,53 @@ static func acting(engine: RulesEngine) -> int:
 	return (engine.state.acting.back() as StackEntry).controller_id if not engine.state.acting.is_empty() else -1
 
 
-## The attackers were declared (CR 508.1): once for each player attacked.
+## The attackers were declared (CR 508.1): once for them all (`whole`), for "whenever you attack", and once for each player, planeswalker or
+## battle attacked, for "whenever you attack a player" and the like.
 static func attacked(engine: RulesEngine, attacker: int, attackers: Array) -> void:
 	var by := {}
+	var all: Array = []
 	for aid in attackers:
 		var a: GameObject = engine.state.objects.get(int(aid))
 		if a != null:
-			(by.get_or_add(engine.defender_of(a.object_id), []) as Array).append(a)
+			all.append(a)
+			var o := RulesEngine.AttackTargets.thing(engine, a.object_id)
+			(by.get_or_add([engine.defender_of(a.object_id), o.object_id if o != null else 0, RulesEngine.AttackTargets.kind_of(engine, o) if o != null else "PLAYER"], []) as Array).append(a)
+	if all.is_empty():
+		return
+	tell(engine, "EV_ATTACK", {"player": attacker, "at": engine.defender_of((all[0] as GameObject).object_id), "objs": all, "counts_as": "YOU_ATTACK", "whole": true})
 	for whom in by:
-		tell(engine, "EV_ATTACK", {"player": attacker, "at": int(whom), "objs": by[whom], "counts_as": "YOU_ATTACK"})
+		tell(engine, "EV_ATTACK", {"player": attacker, "at": int(whom[0]), "objs": by[whom], "counts_as": "YOU_ATTACK", "whole": false, "kind": str(whom[2]), "apart": str(whom),
+			"ctx": {"attacked_object": int(whom[1]), "attacked_kind": str(whom[2])}})
 
 
 ## A spell or ability has its targets (CR 115.1, 603.2e): once for each of them.
 static func aimed(engine: RulesEngine, entry: StackEntry) -> void:
 	var objs: Array = []
 	var players: Array = []
+	var spells: Array = []
 	for tid in entry.targets:
 		var pid := TargetingManager.decode_player(int(tid))
 		if pid >= 0:
 			if not players.has(pid):
 				players.append(pid)
 			continue
+		if int(tid) >= GameState.STACK_IDS_FROM and engine.state.stack is MagicStack:
+			for on_it in (engine.state.stack as MagicStack).entries:
+				var hit := on_it as StackEntry
+				var cast: GameObject = engine.state.objects.get(hit.object_id) if hit != null and hit.stack_id == int(tid) and hit.kind == StackEntry.Kind.SPELL else null
+				if cast != null and not spells.has(cast):
+					spells.append(cast)
+			continue
 		var o: GameObject = engine.state.objects.get(int(tid))
 		if o != null and o.zone == EngineEnums.ZoneId.BATTLEFIELD and not objs.has(o):
 			objs.append(o)
+	if not spells.is_empty():
+		tell(engine, "EV_TARGET_SPELL", {"player": entry.controller_id, "objs": spells})
 	if objs.is_empty() and players.is_empty():
 		return
 	tell(engine, "EV_TARGET", {"player": entry.controller_id, "objs": objs, "players": players, "vs": engine.state.objects.get(entry.object_id if entry.kind == StackEntry.Kind.SPELL else entry.source_id),
-		"is": {"spell": entry.kind == StackEntry.Kind.SPELL, "activated": entry.kind == StackEntry.Kind.ACTIVATED, "alone": objs.size() + players.size() == 1},
+		"is": {"spell": entry.kind == StackEntry.Kind.SPELL, "activated": entry.kind == StackEntry.Kind.ACTIVATED, "alone": objs.size() + players.size() == 1,
+			"backup": entry.effects.any(func(fx: Variant) -> bool: return fx is AbilityEffect and (fx as AbilityEffect).kind == &"BACKUP")},
 		"ctx": {"spell_stack_id": entry.stack_id, "controller_of_source": entry.controller_id}})
 
 
@@ -215,11 +255,20 @@ static func counters_put(engine: RulesEngine, obj: GameObject, name: String, n: 
 	if n <= 0 or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return
 	var by := whose if whose >= 0 else acting(engine)
+	var doing: StackEntry = engine.state.acting.back() if not engine.state.acting.is_empty() else null
+	engine.state.counters_this_turn.append({"obj": obj.object_id, "name": name, "n": n, "controller": obj.controller_id, "by": by, "on": engine.is_creature_now(obj),
+		"entry": doing.stack_id if doing != null else 0})
+	## (which permanents' abilities put some on it: Cyclopean Tomb takes its own off again)
+	if doing != null and doing.kind != StackEntry.Kind.SPELL:
+		(obj.marks.get_or_add("laid_by", {}) as Dictionary)[doing.source_id] = true
 	tell(engine, "EV_COUNTERS", {"player": by if by >= 0 else obj.controller_id, "objs": [obj], "n": n, "name": name})
+	## "Whenever one or more +1/+1 counters are put on ~", "Whenever you put one or more ... on ~" (adapt, support, entering with some too)
+	if name == "+1/+1" and engine.triggers != null:
+		engine.triggers.fire_object_event(engine, "COUNTERS_PUT", obj, {player_id = obj.controller_id, amount = n, by = by if by >= 0 else obj.controller_id})
 
 
 ## A keyword action or something else a player simply did ("Whenever you investigate", "Whenever you collect evidence").
 static func did(engine: RulesEngine, pid: int, what: String, extra: Dictionary = {}) -> void:
-	var told := {"player": pid, "is": {what: true}}
+	var told := {"player": pid, "is": {what: true}.merged(extra.get("is", {}), true)}
 	told.merge(extra)
 	tell(engine, "EV_DID", told)

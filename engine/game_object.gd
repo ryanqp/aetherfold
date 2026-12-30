@@ -117,14 +117,14 @@ func colors_now() -> PackedStringArray:
 	if definition is CardDefinition and not (face_down and zone == EngineEnums.ZoneId.BATTLEFIELD):
 		own = (definition as CardDefinition).colors
 	var st: GameState = game.get_ref() as GameState if game != null else null
+	if st != null and st.pale_source != 0 and st.pale_source == object_id:
+		return PackedStringArray()
 	if st != null and st.layers != null and st.layers.colors_may_change(st):
 		return st.layers.colors(st, self, own)
 	return own
 ## The printing of this physical card from the player's deck list ({set, collector_number, scryfall_id}): only the art the table
 ## shows; the rules come from the card's Oracle text, whatever the printing. {} = the catalog's default printing.
 var printing: Dictionary = {}
-## Detain (CR 701.35): the player whose next turn ends it (-1 = not detained).
-var detained_by: int = -1
 ## Space sculptor (CR 702.158): "alpha", "beta" or "gamma".
 var sector: String = ""
 ## Soulbond (CR 702.95): the creature it is paired with (0 = unpaired).

@@ -38,13 +38,19 @@ static func _bite(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 	var hits: Array = []
 	for raw in _which(ex, engine, entry, source, by):
 		var o := raw as GameObject
-		hits.append([o, engine.power_of(o) if stat == "power" else engine.toughness_of(o)])
+		hits.append([o, int(o.counters.get("loyalty", 0)) if stat == "loyalty" else (engine.power_of(o) if stat == "power" else engine.toughness_of(o))])
 	## A creature that has left still deals it, as it last was (CR 608.2h); a target that has left doesn't (CR 608.2b).
 	if hits.is_empty() and (by.has("trigger_object") or by.has("self")):
 		var was := "" if by.has("trigger_object") else "self_"
 		var gone: GameObject = entry.ctx["was"] if by.has("trigger_object") and entry.ctx.get("was") is GameObject else source
 		if gone != null and entry.ctx.has(was + stat):
 			hits.append([gone, int(entry.ctx[was + stat])])
+	## ("... and destroy it. That creature deals 4 damage to its controller.": the one the event was about)
+	if hits.is_empty() and by.has("target") and int(by["target"]) < entry.target_slots.size() \
+			and str((entry.target_slots[int(by["target"])] as Dictionary).get("kind", "")) == "NOTHING":
+		var left := engine.as_it_left(int(entry.targets[int(by["target"])]))
+		if not left.is_empty():
+			hits.append([left["old"], int((left["lki"] as Dictionary).get(stat, 0))])
 	for hit in hits:
 		var dealer: GameObject = hit[0]
 		var n := ex._value(engine, entry, source, fx.params["n"]) if fx.params.has("n") else int(hit[1]) * int(fx.params.get("mult", 1)) + int(fx.params.get("add", 0))

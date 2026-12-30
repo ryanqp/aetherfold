@@ -116,6 +116,8 @@ var _pending_blocks: Dictionary = {}
 var _block_pick: String = ""
 ## Creatures you have clicked to attack with, while picking attackers.
 var _pending_attackers: Array = []
+## Attackers sent at a planeswalker or battle: {creature id: that card's id}. The others attack the rival.
+var _attack_aims: Dictionary = {}
 ## PC controls: the card being looked at closely (docked side panel), your permanents with an ability you can use now (marked
 ## with ⚡), and the keyboard shortcut list (F1).
 var _inspector: CardInspector = null
@@ -133,6 +135,7 @@ const SHORTCUTS := [
 	["F8", "Report a bug"],
 	["Right-click", "A card's menu: inspect it, cast it, use its abilities, choose it as a target"],
 	["Double-click", "Send one of your creatures to attack"],
+	["Click a planeswalker", "While attacking: the creatures you picked attack it instead of the rival"],
 	["Drag", "A hand card onto your battlefield to play it; your creature onto the rival's side to attack"],
 ]
 var dice_overlay: ColorRect
@@ -143,6 +146,7 @@ var mulligan_title: Label
 var mulligan_sub: Label
 var keep_btn: Button
 var mulligan_btn: Button
+var powder_btn: Button
 var debug_label: Label
 var draw_preview: Control
 var draw_preview_host: CenterContainer
@@ -260,7 +264,11 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 		_refresh()
 		return
 	## Only keeping or mulliganing is allowed until both players have kept their hands.
-	if kind != "keep" and kind != "mulligan" and session.match_start != GameSession.MatchStart.MAIN_GAME:
+	if kind != "keep" and kind != "mulligan" and kind != "powder" and session.match_start != GameSession.MatchStart.MAIN_GAME:
+		return
+	if kind == "powder":
+		session.use_powder(player_id)
+		_refresh()
 		return
 	if kind == "keep":
 		session.keep_hand(player_id)
@@ -297,7 +305,7 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 	if kind == "defend_all":
 		if session.blocks_seat == player_id:
 			session.last_error = ""
-			session.as_seat(player_id, func() -> void: session.declare_blocks(AiBlocks.choose(session.engine, player_id)))
+			session.as_seat(player_id, func() -> void: session.declare_blocks(AiBlocks.plan(session.engine, player_id)))
 			_notice_if_failed(player_id)
 		_refresh()
 		return
@@ -330,7 +338,7 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 			"attack":
 				session.attack_all()
 			"attack_with":
-				session.attack_with(payload.get("ids", []))
+				session.attack_with(payload.get("ids", []), payload.get("at", {}) if payload.get("at", {}) is Dictionary else {})
 			"play":
 				var oid := int(payload.get("id", 0))
 				var zone := str(payload.get("zone", "hand"))
@@ -776,8 +784,32 @@ func _on_rival_target_input(ev: InputEvent) -> void:
 		_on_rival_target_click()
 
 
-## Attack target. In a two-player game the rival player is the only legal target: creatures can't
-## be attacked (CR 506.2) and there are no planeswalkers or battles in the engine yet.
+## Attack mode: a click on a planeswalker or battle you can attack sends the creatures you picked at it (the ones not sent anywhere else
+## yet); a second click takes them back. The attack itself starts with the Attack button or a click on the rival.
+func _on_aim_click(thing_id: String) -> void:
+	var card: Dictionary = _board().find_card(thing_id)
+	var nm := str(card.get("name", "That card"))
+	var free_ones: Array = _pending_attackers.filter(func(c: Variant) -> bool: return not _attack_aims.has(str(c)))
+	if not free_ones.is_empty():
+		for cid in free_ones:
+			_attack_aims[str(cid)] = thing_id
+		_set_status("%d creature%s will attack %s. Pick more, or press Attack." % [free_ones.size(), "" if free_ones.size() == 1 else "s", nm])
+	elif _pending_attackers.any(func(c: Variant) -> bool: return str(_attack_aims.get(str(c), "")) == thing_id):
+		for cid in _pending_attackers:
+			if str(_attack_aims.get(str(cid), "")) == thing_id:
+				_attack_aims.erase(str(cid))
+		_set_status("They attack the rival instead of %s." % nm)
+	else:
+		_set_status("Double-click your creatures to pick them first, then click %s to attack it." % nm)
+	_refresh()
+
+
+func _can_aim_at(card_id: String) -> bool:
+	var v = _board()
+	return _in_attack_mode() and v != null and (v.attackable as Array).has(card_id)
+
+
+## Attack target: the rival, for every creature that wasn't sent at a planeswalker or battle (CR 508.1b).
 func _on_rival_target_click() -> void:
 	if not _in_attack_mode():
 		_set_status("Pick a creature and press Attack with this first.")
@@ -813,7 +845,7 @@ func _on_declare_attack() -> void:
 	else:
 		_refresh()
 	if _in_attack_mode() and not _pending_attackers.is_empty():
-		_set_status("Now click the rival (top right) to attack. Click more creatures first to send them too.")
+		_set_status("Now click the rival (top right) to attack%s. Click more creatures first to send them too." % _aim_hint())
 
 
 func _chip_style(bg: Color, border: Color) -> StyleBoxFlat:
@@ -970,7 +1002,9 @@ func _fill_command(container: HBoxContainer, cards: Array, mine: bool) -> void:
 		note.add_theme_font_size_override("font_size", 11)
 		note.add_theme_color_override("font_color", PLAYABLE_GOLD if bool(card.get("playable", false)) else MUTED)
 		var tax := int(card.get("commander_tax", 0))
-		if mine:
+		if bool(card.get("emblem", false)):
+			note.text = "Emblem: click to use" if mine and bool(card.get("playable", false)) else "Emblem"
+		elif mine:
 			note.text = "Click to cast" if bool(card.get("playable", false)) else ("Tax +%d" % tax if tax > 0 else "Not castable yet")
 		else:
 			note.text = "Tax +%d" % tax if tax > 0 else "Commander"
@@ -994,10 +1028,18 @@ func _pile_table() -> Control:
 	grid.add_child(_mini("", MUTED))
 	grid.add_child(_mini("You", GOLD))
 	grid.add_child(_mini("Rival", GOLD))
-	for pile in ["Library", "GY", "Exile", "Command"]:
+	for pile in ["Hand", "Library", "GY", "Exile", "Command"]:
 		var key: String = "graveyard" if pile == "GY" else pile.to_lower()
 		grid.add_child(_mini(pile, MUTED))
 		var rival_v: Control = _mini("0", INK)
+		if key == "hand":
+			var hb := Button.new()
+			hb.text = "0"
+			hb.disabled = true
+			hb.custom_minimum_size = Vector2(52, 22)
+			hb.add_theme_font_size_override("font_size", 12)
+			hb.pressed.connect(_on_view_pile.bind(EngineEnums.ZoneId.HAND, false))
+			rival_v = hb
 		if key == "graveyard" or key == "exile":
 			var rb := Button.new()
 			rb.text = "0"
@@ -1219,11 +1261,14 @@ func _refresh_gameover() -> void:
 	var app := get_node_or_null("/root/AppState")
 	var is_client: bool = app != null and app.is_mp_client()
 	var won: bool = (b.winners as Array).has(1 if is_client else 0)
-	gameover_title.text = "VICTORY" if won else "DEFEAT"
-	gameover_title.add_theme_color_override("font_color", GOLD if won else ATTACK_RED)
+	var drawn: bool = (b.winners as Array).is_empty()
+	gameover_title.text = "DRAW" if drawn else ("VICTORY" if won else "DEFEAT")
+	gameover_title.add_theme_color_override("font_color", GOLD if won or drawn else ATTACK_RED)
 	var why := str((b.rival if won else b.you).get("lose_reason", ""))
 	var who := "Your rival" if won else "You"
-	if why != "":
+	if drawn:
+		gameover_sub.text = "Nobody won the game."
+	elif why != "":
 		gameover_sub.text = "%s lost: %s." % [who, why]
 	else:
 		gameover_sub.text = "You won the game." if won else "You lost the game."
@@ -1823,6 +1868,8 @@ func _card_chip(card: Dictionary, compact: bool = false, from_hand: bool = false
 	b.add_child(frame)
 	## Loyalty, counters, current power/toughness and attachments, on a strip across the bottom of a permanent.
 	var badge := str(card.get("badge", ""))
+	if compact and _pending_attackers.has(str(card.get("id", ""))) and _attack_aims.has(str(card.get("id", ""))):
+		badge = "→ %s  %s" % [str(_board().find_card(str(_attack_aims[str(card.get("id", ""))])).get("name", "")), badge]
 	if compact and badge != "":
 		var strip := Label.new()
 		strip.text = badge
@@ -1908,7 +1955,7 @@ func _fill_zone(container: HBoxContainer, cards: Array, do_tap: bool = false) ->
 			_apply_tap_visual(chip, card)
 		## Drag and drop: your creature can be dragged onto the rival's side to attack; a drop on any card counts for its side.
 		var drag_fn := _drag_card.bind(card.duplicate(), "battlefield") if side == "you" else Callable()
-		chip.set_drag_forwarding(drag_fn, _can_drop_on.bind(side), _drop_on.bind(side))
+		chip.set_drag_forwarding(drag_fn, _can_drop_on.bind(side, str((card as Dictionary).get("id", ""))), _drop_on.bind(side, str((card as Dictionary).get("id", ""))))
 
 
 # Drag and drop ---------------------------------------------------------------------------------------------------------
@@ -1930,19 +1977,29 @@ func _drag_card(_at: Vector2, card: Dictionary, from: String) -> Variant:
 	return {"aetherfold": from, "id": cid}
 
 
-func _can_drop_on(_at: Vector2, data: Variant, side: String) -> bool:
+## (`onto`: the card it's dropped on: a creature can go onto a planeswalker or battle it attacks, also a battle on your own side)
+func _can_drop_on(_at: Vector2, data: Variant, side: String, onto: String = "") -> bool:
 	if not (data is Dictionary) or not (data as Dictionary).has("aetherfold"):
 		return false
 	var from := str((data as Dictionary).get("aetherfold", ""))
+	if from == "battlefield" and onto != "" and _board() != null and (_board().attackable as Array).has(onto):
+		return true
 	return (from == "hand" and side == "you") or (from == "battlefield" and side == "rival")
 
 
-func _drop_on(_at: Vector2, data: Variant, side: String) -> void:
-	if not _can_drop_on(_at, data, side):
+func _drop_on(_at: Vector2, data: Variant, side: String, onto: String = "") -> void:
+	if not _can_drop_on(_at, data, side, onto):
 		return
 	var cid := str((data as Dictionary).get("id", ""))
 	if str((data as Dictionary).get("aetherfold", "")) == "hand":
 		_on_hand_card(cid)
+	elif onto != "" and (_board().attackable as Array).has(onto):
+		if not _pending_attackers.has(cid):
+			_on_card_double_click(cid)
+		if _pending_attackers.has(cid):
+			_attack_aims[cid] = onto
+			_set_status("%s will attack %s. Pick more, or press Attack." % [str(_board().find_card(cid).get("name", "It")), str(_board().find_card(onto).get("name", "that"))])
+			_refresh()
 	else:
 		_on_card_double_click(cid)
 
@@ -2182,7 +2239,7 @@ func _refresh() -> void:
 			log_label.text = str(session.view.prompt)
 
 func _short_cmd(player: Dictionary) -> String:
-	var cmd: Array = player["command"]
+	var cmd: Array = (player["command"] as Array).filter(func(c: Dictionary) -> bool: return not bool(c.get("emblem", false)))
 	if cmd.is_empty():
 		return "—"
 	var n := str(cmd[0]["name"])
@@ -2192,6 +2249,19 @@ func _short_cmd(player: Dictionary) -> String:
 func _set_pile(who: String, player: Dictionary) -> void:
 	var lib = pile_labels["%s_library" % who]
 	lib.text = str(player["library"])
+	## ("you may look at the top card of their library any time": it's played with a click on your own library)
+	if who == "rival":
+		var seen: Dictionary = (player.get("library_top_for", {}) as Dictionary).get(int(_board().you.get("seat", -1)), {})
+		if not seen.is_empty():
+			lib.text = "%s ▲ %s" % [str(player["library"]), str(seen.get("name", "?")).left(18)]
+	## How many cards in hand; the rival's can be looked at while a card makes them play with it revealed.
+	var held: Control = pile_labels["%s_hand" % who]
+	held.set("text", str((player.get("hand", []) as Array).size()))
+	if held is Button:
+		## (a single card may have to stay revealed: Firestorm Phoenix)
+		(held as Button).disabled = not bool(player.get("hand_public", false)) and not (who == "rival" and (player.get("hand", []) as Array).any(func(c: Variant) -> bool:
+			return c is Dictionary and bool((c as Dictionary).get("held_open", false))))
+		held.tooltip_text = "Look at the rival's hand (they play with it revealed)" if bool(player.get("hand_public", false)) else "Cards in the rival's hand"
 	## A star and gold on a pile that has a card you can play right now (flashback, "you may play that card this turn").
 	for key in ["graveyard", "exile"]:
 		var pile_btn: Control = pile_labels["%s_%s" % [who, key]]
@@ -2232,7 +2302,11 @@ func _on_select(card_id: String) -> void:
 		_on_block_click(card_id)
 		return
 	if _in_attack_mode():
-		## Attackers are chosen by double-click (see _on_card_double_click); a single click only selects.
+		## Attackers are chosen by double-click (see _on_card_double_click); a single click only selects, or aims at a planeswalker or battle.
+		if _can_aim_at(card_id):
+			_set_selected(card_id)
+			_on_aim_click(card_id)
+			return
 		_set_selected(card_id)
 		_refresh()
 		return
@@ -2280,23 +2354,37 @@ func _on_attack_click(card_id: String) -> void:
 			_set_status("%s can't attack." % nm)
 		return
 	_pending_attackers.append(card_id)
-	_set_status("%s will attack. Click the rival (top right) to send %d attacker(s), or pick more creatures." % [nm, _pending_attackers.size()])
+	_attack_aims.erase(card_id)
+	_set_status("%s will attack. Click the rival (top right) to send %d attacker(s)%s, or pick more creatures." % [nm, _pending_attackers.size(), _aim_hint()])
 	_refresh()
+
+
+## ", or a planeswalker to attack it" when there is one to attack
+func _aim_hint() -> String:
+	var v = _board()
+	if v == null or (v.attackable as Array).is_empty():
+		return ""
+	var card: Dictionary = v.find_card(str(v.attackable[0]))
+	return ", or click %s to attack that" % (str(card.get("name", "a planeswalker")) if (v.attackable as Array).size() == 1 else "a planeswalker or battle")
 
 
 func _confirm_attack() -> void:
 	var ids: Array = []
+	var at := {}
 	for cid in _pending_attackers:
 		ids.append(int(cid))
+		if _attack_aims.has(str(cid)):
+			at[int(cid)] = int(_attack_aims[str(cid)])
+	_attack_aims.clear()
 	if _is_guest():
 		## The host plays the combat out; the new board comes back as a view.
-		_client_net("attack_with", {"ids": ids})
+		_client_net("attack_with", {"ids": ids, "at": at})
 		_pending_attackers.clear()
 		_guest_attack = false
 		_set_status("No attack." if ids.is_empty() else "Attacking with %d creature(s)…" % ids.size())
 		return
 	var life_bot := int(session.view.rival.get("life", 40))
-	var r: SubmitResult = session.attack_with(ids)
+	var r: SubmitResult = session.attack_with(ids, at)
 	_pending_attackers.clear()
 	if not r.ok:
 		_set_status(r.error)
@@ -2323,6 +2411,8 @@ func _combat_border(card: Dictionary) -> Variant:
 		return GOLD
 	if _pending_attackers.has(cid):
 		return ATTACK_RED
+	if _can_aim_at(cid):
+		return ATTACK_RED if _pending_attackers.any(func(c: Variant) -> bool: return str(_attack_aims.get(str(c), "")) == cid) else GOLD
 	for group in _pending_blocks.values():
 		if (group as Array).has(cid):
 			return BLOCK_BLUE
@@ -2334,14 +2424,17 @@ func _combat_border(card: Dictionary) -> Variant:
 
 
 ## Blocking mode: click your creature, then the attacker it blocks. Click an assigned
-## blocker again to take it back.
+## blocker again to take it back. (When a card lets you choose how the rival's creatures block, theirs are the blockers and yours the attackers.)
 func _on_block_click(card_id: String) -> void:
-	var v = session.view
+	var v = _board()
+	var theirs: bool = bool(v.block_boss_you)
+	var side: Dictionary = v.rival if theirs else v.you
+	var across: Dictionary = v.you if theirs else v.rival
 	var card: Dictionary = v.find_card(card_id)
 	if card.is_empty():
 		return
 	var nm := str(card.get("name", "That creature"))
-	if _card_in(v.you.get("creatures", []), card_id):
+	if _card_in(side.get("creatures", []), card_id):
 		if bool(card.get("tapped", false)):
 			_set_status("%s is tapped and can't block." % nm)
 			return
@@ -2356,9 +2449,9 @@ func _on_block_click(card_id: String) -> void:
 			_set_status("Now click the attacker %s should block." % nm)
 		_refresh()
 		return
-	if _card_in(v.rival.get("creatures", []), card_id) and bool(card.get("attacking", false)):
+	if _card_in(across.get("creatures", []), card_id) and bool(card.get("attacking", false)):
 		if _block_pick == "":
-			_set_status("Click one of your untapped creatures first, then %s." % nm)
+			_set_status("Click one of %s untapped creatures first, then %s." % ["your rival's" if theirs else "your", nm])
 			return
 		var blocker: Dictionary = v.find_card(_block_pick)
 		var blocker_name := str(blocker.get("name", "Your creature"))
@@ -2373,7 +2466,7 @@ func _on_block_click(card_id: String) -> void:
 		_set_status("%s blocks %s. Pick another, or Confirm blocks." % [blocker_name, nm])
 		_refresh()
 		return
-	_set_status("Blocking: click one of your creatures, then an attacking creature.")
+	_set_status("Blocking: click one of %s creatures, then an attacking creature." % ("your rival's" if theirs else "your"))
 
 
 func _card_in(pile: Array, card_id: String) -> bool:
@@ -2601,7 +2694,7 @@ func _play_ok_message(before: Dictionary, zone: String, is_land: bool) -> String
 	if is_land:
 		return "Played %s." % nm
 	if zone == "command":
-		return "Cast commander %s." % nm
+		return "Cast commander %s." % nm if not nm.begins_with("Emblem") else "Used %s." % nm
 	return "Cast %s." % nm
 
 
@@ -2746,7 +2839,7 @@ func _on_all_defend() -> void:
 		return
 	if session == null or session.engine == null:
 		return
-	var plan: Dictionary = AiBlocks.choose(session.engine, session.you_seat)
+	var plan: Dictionary = AiBlocks.plan(session.engine, session.you_seat)
 	_pending_blocks.clear()
 	_block_pick = ""
 	for aid in plan.keys():
@@ -2968,7 +3061,7 @@ func _paint_library_btn() -> void:
 func _on_click_command() -> void:
 	if session == null or session.view == null:
 		return
-	var cmds: Array = session.view.you.get("command", [])
+	var cmds: Array = (session.view.you.get("command", []) as Array).filter(func(c: Dictionary) -> bool: return not bool(c.get("emblem", false)))
 	if cmds.is_empty():
 		_set_status("Command zone is empty.")
 		return
@@ -3853,6 +3946,14 @@ func _build_mulligan_overlay() -> void:
 	mulligan_btn.add_theme_color_override("font_color", Color(0.98, 0.94, 0.88))
 	mulligan_btn.pressed.connect(_on_mulligan_hand)
 	btns.add_child(mulligan_btn)
+	powder_btn = Button.new()
+	powder_btn.text = "SERUM POWDER"
+	powder_btn.tooltip_text = "Exile this hand and draw as many new cards. It isn't a mulligan."
+	powder_btn.custom_minimum_size = Vector2(170, 44)
+	powder_btn.add_theme_font_size_override("font_size", 18)
+	powder_btn.visible = false
+	powder_btn.pressed.connect(_on_powder_hand)
+	btns.add_child(powder_btn)
 	col.add_child(btns)
 	panel.add_child(col)
 	center.add_child(panel)
@@ -4008,6 +4109,7 @@ func _refresh_mulligan() -> void:
 		_mulligan_wait_shown = false
 	if not show:
 		return
+	powder_btn.visible = false
 	var you: Dictionary = board.you if board != null else {}
 	var hand: Array = you.get("hand", [])
 	var lib_n := int(you.get("library", 0))
@@ -4024,6 +4126,7 @@ func _refresh_mulligan() -> void:
 		keep_btn.visible = false
 		mulligan_btn.visible = false
 	else:
+		powder_btn.visible = hand.any(func(c: Variant) -> bool: return c is Dictionary and bool((c as Dictionary).get("powder", false)))
 		mulligan_title.text = "Keep hand?"
 		mulligan_sub.text = "Opening 7  ·  Library remaining: %d  ·  Mulligans: %d" % [lib_n, mcount]
 		keep_btn.visible = true
@@ -4083,6 +4186,14 @@ func _on_keep_hand() -> void:
 		_set_status("Hand kept. Library %d. Your turn." % session.engine.library_size(0))
 	else:
 		_set_status("Put cards on the bottom of your library.")
+
+
+func _on_powder_hand() -> void:
+	if _client_net("powder"):
+		return
+	if session != null and session.use_powder(0):
+		_refresh()
+		_set_status("Serum Powder: your hand is exiled and you drew a new one.")
 
 
 func _on_mulligan_hand() -> void:
@@ -4727,6 +4838,7 @@ const CTX_TARGET := 9003
 const CTX_ATTACK := 9004
 const CTX_CLEAR_ATTACK := 9005
 const CTX_TOGGLE_ATTACK := 9006
+const CTX_AIM := 9007
 
 
 func _is_yours(cid: String) -> bool:
@@ -4793,6 +4905,10 @@ func _card_context_menu(cid: String) -> PopupMenu:
 		menu.add_item("Attack with %d creature%s   (A)" % [n, "" if n == 1 else "s"], CTX_ATTACK)
 		menu.set_item_disabled(menu.get_item_index(CTX_ATTACK), n == 0)
 		menu.add_item("Clear attackers", CTX_CLEAR_ATTACK)
+	if _can_aim_at(cid):
+		menu.add_separator("Attack")
+		menu.add_item("Attack this with the creatures you picked", CTX_AIM)
+		menu.set_item_disabled(menu.get_item_index(CTX_AIM), _pending_attackers.is_empty())
 	menu.id_pressed.connect(func(id: int) -> void: _on_card_context(id, cid, entries))
 	return menu
 
@@ -4863,6 +4979,8 @@ func _on_card_context(id: int, cid: String, entries: Array) -> void:
 			_refresh()
 		CTX_TOGGLE_ATTACK:
 			_on_attack_click(cid)
+		CTX_AIM:
+			_on_aim_click(cid)
 		_:
 			if id >= 0 and id < entries.size():
 				_menu_entries = entries
@@ -4970,9 +5088,10 @@ func _on_view_pile(zone_id: int, is_you: bool) -> void:
 		return
 	var owner: Dictionary = v.you if is_you else v.rival
 	var is_gy: bool = zone_id == EngineEnums.ZoneId.GRAVEYARD
-	var cards: Array = owner.get("graveyard_cards" if is_gy else "exile_cards", [])
+	var is_hand: bool = zone_id == EngineEnums.ZoneId.HAND
+	var cards: Array = owner.get("hand" if is_hand else "graveyard_cards" if is_gy else "exile_cards", [])
 	var who := "Your" if is_you else "%s's" % str(owner.get("name", "Rival"))
-	_open_pile_viewer("%s %s" % [who, "graveyard" if is_gy else "exile"], cards, is_you)
+	_open_pile_viewer("%s %s" % [who, "hand" if is_hand else "graveyard" if is_gy else "exile"], cards, is_you)
 
 
 func _close_pile_viewer() -> void:

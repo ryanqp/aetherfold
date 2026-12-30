@@ -83,10 +83,17 @@ static func read_what(text: String) -> Dictionary:
 				return {}
 			out["cast"] = c
 		elif p.begins_with("play "):
-			m = _m("^play (?:([a-z]+) )?(?:lands|land cards)(?: from (?:your |their )?(hand|graveyards?)s?)?$", p)
+			m = _m("^play (?:([a-z]+) )?(?:lands|land cards)(?: from (?:your |their )?(hand|graveyards?)s?)?( with the same name as .+)?$", p)
 			if m == null or out.has("land"):
 				return {}
 			var land := {"filter": {}}
+			if m.get_string(3) != "":
+				var alike: Variant = OracleIr.new()._event_subject("land" + m.get_string(3), false)
+				if not (alike is Dictionary) or (alike as Dictionary).is_empty() or m.get_string(1) != "nonbasic":
+					return {}
+				land["filter"] = (alike as Dictionary).merged({"nonbasic": true})
+				out["land"] = land
+				continue
 			if m.get_string(1) == "nonbasic":
 				land["filter"] = {"type": "land", "nonbasic": true}
 			elif m.get_string(1) != "":
@@ -191,6 +198,9 @@ static func _lasts(st: GameState, b: Dictionary) -> bool:
 			return _turns_since(st, b) == 0
 		"END_OF_NEXT_TURN":
 			return _turns_since(st, b) == 0 or (_turns_since(st, b) == 1 and st.active_player_id == int(b.pid))
+		## ("during that player's next turn": `pid` is that player here)
+		"SEAT_NEXT":
+			return _turns_since(st, b) == 1 and st.active_player_id == int(b.pid)
 	return true
 
 
@@ -228,7 +238,13 @@ static func _hits(engine: RulesEngine, ban: Dictionary, src: GameObject, pids: V
 		return false
 	if str(ban.get("turn", "")) == "THEIRS" and st.active_player_id != pid:
 		return false
+	if str(ban.get("turn", "")) == "NOT_THEIRS" and st.active_player_id == pid:
+		return false
 	if bool(ban.get("attacked", false)) and not st.players[pid].attacked_this_turn:
+		return false
+	## "A player who controls more permanents than each other player can't ... That player may sacrifice a permanent of their choice for that player to
+	## ignore this effect until end of turn." (Damping Engine)
+	if bool(ban.get("most_permanents", false)) and not holds_back(engine, src, pid):
 		return false
 	if ban.has("more_than_you"):
 		var q: Dictionary = (ban["more_than_you"] as Dictionary).duplicate()
@@ -241,6 +257,19 @@ static func _hits(engine: RulesEngine, ban: Dictionary, src: GameObject, pids: V
 	return true
 
 
+## Whether this player controls more permanents than each other one, and hasn't had the rule ignored this turn.
+static func holds_back(engine: RulesEngine, src: GameObject, pid: int) -> bool:
+	var let_go: Dictionary = src.marks.get("ignored", {})
+	if int(let_go.get("turn", -1)) == engine.state.turn_number and int(let_go.get("seat", -1)) == pid:
+		return false
+	var have := {}
+	for id in engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+		var o: GameObject = engine.state.objects.get(id)
+		if o != null and not o.phased_out:
+			have[o.controller_id] = int(have.get(o.controller_id, 0)) + 1
+	return engine.state.players.all(func(p: PlayerState) -> bool: return p.player_id == pid or p.lost or int(have.get(p.player_id, 0)) < int(have.get(pid, 0)))
+
+
 static func _zone_hit(part: Dictionary, zone: int) -> bool:
 	if part.has("zones") and not (part["zones"] as Array).any(func(z) -> bool: return Query._zone_id(str(z)) == zone):
 		return false
@@ -248,6 +277,8 @@ static func _zone_hit(part: Dictionary, zone: int) -> bool:
 
 
 static func forbids_cast(engine: RulesEngine, pid: int, obj: GameObject) -> bool:
+	if AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.LarkEffects.WrenEffects.FinchEffects.held_open(engine.state, obj):
+		return true
 	for e in _all(engine, "cast"):
 		var ban: Dictionary = e[0]
 		var part: Dictionary = ban["cast"]
@@ -255,10 +286,19 @@ static func forbids_cast(engine: RulesEngine, pid: int, obj: GameObject) -> bool
 			continue
 		if not (part.get("filter", {}) as Dictionary).is_empty() and not Query._matches(obj, e[1], part["filter"]):
 			continue
+		## ("with mana value greater than the number of lands that player controls": the X they mean counts, CR 202.3e)
+		if bool(part.get("over_lands", false)) and RulesEngine.mana_value(obj) + engine.x_asked * (obj.definition as CardDefinition).mana_cost.count("{X}") \
+				<= Query.count_objects(engine.state, obj, {"type": "land", "controller_id": pid}):
+			continue
 		if part.has("same_name") and not _named_like_exiled(engine, e[1], obj):
 			continue
 		if part.has("max") and _cast_count(engine, pid, part, e[1]) < int(part["max"]):
 			continue
+		## "Players can't cast spells that share a color with the spell most recently cast this turn." (Mana Maze)
+		if bool(part.get("hue_last", false)):
+			var before: GameObject = engine.state.last_cast if engine.state.last_cast_turn == engine.state.turn_number else null
+			if before == null or before == obj or not Array(before.colors_now()).any(func(c: Variant) -> bool: return Array(obj.colors_now()).has(c)):
+				continue
 		return true
 	return false
 
@@ -313,6 +353,8 @@ static func forbids_activate(engine: RulesEngine, pid: int, obj: GameObject, ab:
 			continue
 		if loyalty and bool(part.get("loyalty_ok", false)) or (bool(part.get("loyalty_only", false)) and not loyalty):
 			continue
+		if not _zone_hit(part, obj.zone):
+			continue
 		if part.has("ids"):
 			if (part["ids"] as Array).has(obj.object_id) and _tap_fits(part, ab):
 				return true
@@ -332,6 +374,29 @@ static func _tap_fits(part: Dictionary, ab: Ability) -> bool:
 static func run(engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:
 	var ban: Dictionary = (p["ban"] as Dictionary).duplicate(true)
 	var pids: Variant = null
+	## "You can cast only one more spell this turn."
+	if (ban.get("cast", {}) as Dictionary).has("more"):
+		ban["cast"]["max"] = int(ban["cast"]["more"]) + engine.state.players[entry.controller_id].spells_this_turn.size()
+		ban["cast"].erase("more")
+	## ("spells with the same name as that creature": the name it has, or had, now)
+	var such: Dictionary = (ban.get("cast", {}) as Dictionary).get("filter", {})
+	if such.has("same_name_as"):
+		var called: String = AbilityExecutor.SearchEffects._name_meant(engine, entry, source, str(such["same_name_as"]))
+		if called == "":
+			return
+		such.erase("same_name_as")
+		such["name"] = called
+	## ("spells with the same mana value as that spell": the number it has now)
+	if such.has("limits"):
+		ban["cast"]["filter"] = AbilityExecutor.PlayEffects._settled(engine.executor, engine, entry, source, such)
+	## ("lands with the chosen name can't be played")
+	var lands: Dictionary = (ban.get("land", {}) as Dictionary).get("filter", {}) if ban.get("land") is Dictionary else {}
+	if lands.has("same_name_as"):
+		var land_named: String = AbilityExecutor.SearchEffects._name_meant(engine, entry, source, str(lands["same_name_as"]))
+		if land_named == "":
+			return
+		lands.erase("same_name_as")
+		lands["name"] = land_named
 	if p.has("object"):
 		var ids: Array = []
 		var on := AbilityEffect.new()
@@ -350,5 +415,10 @@ static func run(engine: RulesEngine, entry: StackEntry, source: GameObject, p: D
 		pids = [pid]
 	elif p.has("who"):
 		pids = engine.executor._players_for(engine, entry, str(p["who"]))
+	if str(p.get("until", "")) == "SEAT_NEXT":
+		for seat in pids:
+			engine.state.bans.append({"ban": ban, "ref": engine.executor._ref(entry, source), "pids": [int(seat)], "until": "SEAT_NEXT", "pid": int(seat),
+				"turn": engine.state.turn_number, "turns": engine.state.players[int(seat)].turns_taken})
+		return
 	engine.state.bans.append({"ban": ban, "ref": engine.executor._ref(entry, source), "pids": pids, "until": str(p.get("until", "TURN")), "pid": entry.controller_id,
 		"turn": engine.state.turn_number, "turns": engine.state.players[entry.controller_id].turns_taken})

@@ -12,9 +12,14 @@ const AbilityCosts = preload("res://engine/costs/ability_costs.gd")
 ## The number named for a cost that counts ("Sacrifice X lands"), set by the engine just before pay(); -1 for the least that works.
 var named: int = -1
 ## Who pays when it isn't the permanent's controller ("Any player may activate this ability"); -1 otherwise.
-var payer: int = -1
+var payer: int = -1:
+	set(v):
+		payer = v
+		AbilityCosts.acting = v
 ## What pay() used last (AbilityCosts.pay): {n, power, toughness, mv, types, exiled, cards}.
 var paid: Dictionary = {}
+## What was tapped to pay it ("the power of the creature tapped this way").
+var tapped: Array = []
 
 
 func _pid(obj: GameObject) -> int:
@@ -43,6 +48,25 @@ func mana_cost(ability: Ability) -> ManaCost:
 	return total
 
 
+## The loyalty counters a loyalty cost puts on (or takes off): "Planeswalkers' loyalty abilities you activate cost an additional [+1] to
+## activate." (Carth the Lion)
+func loyalty_step(obj: GameObject, cost: AbilityCost) -> int:
+	var n := int(cost.mana)
+	var st := _state()
+	if st != null and st.layers != null:
+		for pair in OracleIr.RuleWords.standing(st, "loyalty_step"):
+			if (pair[0] as GameObject).controller_id == _pid(obj):
+				n += int((pair[1] as Dictionary)["loyalty_step"])
+	return n
+
+
+## "Players can't pay life or sacrifice creatures to ... activate abilities." (RulesEngine.cant_pay_with)
+func _barred(obj: GameObject, what: String, is_mana: bool) -> bool:
+	var st := _state()
+	var eng: RulesEngine = st.engine.get_ref() as RulesEngine if st != null and st.engine != null else null
+	return eng != null and eng.cant_pay_with(what, obj, is_mana)
+
+
 func can_pay(obj: GameObject, ability: Ability) -> bool:
 	if obj == null or ability == null:
 		return false
@@ -69,15 +93,18 @@ func can_pay(obj: GameObject, ability: Ability) -> bool:
 		## Energy (CR 107.14): pay {E} only if you have that much.
 		if cost.kind == &"PAY_ENERGY":
 			var est := _state()
-			if est == null or obj.controller_id < 0 or obj.controller_id >= est.players.size() or est.players[obj.controller_id].energy < int(cost.mana):
+			if est == null or _pid(obj) < 0 or _pid(obj) >= est.players.size() or est.players[_pid(obj)].energy < int(cost.mana):
 				return false
 		## CR 606.6: a loyalty cost can't remove more loyalty counters than the planeswalker has.
-		if cost.kind == &"LOYALTY" and int(obj.counters.get("loyalty", 0)) + int(cost.mana) < 0:
+		if cost.kind == &"LOYALTY" and int(obj.counters.get("loyalty", 0)) + loyalty_step(obj, cost) < 0:
+			return false
+		if cost.kind == &"SACRIFICE_SELF" and _barred(obj, "sacrifice", ability.is_mana()):
 			return false
 		## CR 119.4: a player can pay life only if their life total is at least that much.
 		if cost.kind == &"PAY_LIFE":
 			var st := _state()
-			if st == null or obj.controller_id < 0 or obj.controller_id >= st.players.size() or st.players[_pid(obj)].life < _life_amount(obj, str(cost.mana)):
+			if st == null or _pid(obj) < 0 or _pid(obj) >= st.players.size() or not st.players[_pid(obj)].can_pay(_life_amount(obj, str(cost.mana))) \
+					or _barred(obj, "life", ability.is_mana()):
 				return false
 	if AbilityCosts.parts_of(ability).is_empty():
 		return true
@@ -132,7 +159,7 @@ func _candidates_for(obj: GameObject, cost: AbilityCost) -> Array:
 			var out: Array = []
 			var st := _state()
 			if st != null and st.zones != null:
-				var hand: Zone = st.zones.get_zone(EngineEnums.ZoneId.HAND, obj.controller_id)
+				var hand: Zone = st.zones.get_zone(EngineEnums.ZoneId.HAND, _pid(obj))
 				if hand != null:
 					for oid in hand.object_ids:
 						var c: GameObject = st.objects.get(oid)
@@ -171,6 +198,7 @@ func _tell_counters(obj: GameObject, name: String, n: int) -> void:
 
 func pay(obj: GameObject, ability: Ability) -> bool:
 	paid = {}
+	tapped = []
 	if not can_pay(obj, ability):
 		return false
 	var parts := {}
@@ -190,17 +218,21 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 		elif cost.kind == &"UNTAP":
 			obj.tapped = false
 		elif cost.kind == &"LOYALTY":
-			obj.counters["loyalty"] = int(obj.counters.get("loyalty", 0)) + int(cost.mana)
-			_tell_counters(obj, "loyalty", int(cost.mana))
+			var step := loyalty_step(obj, cost)
+			obj.counters["loyalty"] = int(obj.counters.get("loyalty", 0)) + step
+			_tell_counters(obj, "loyalty", step)
+			if _engine() != null:
+				_engine().loyalty_spent = maxi(0, -step)
 		elif cost.kind == &"PAY_LIFE":
 			var st := _state()
 			if st != null:
 				var pay_n := _life_amount(obj, str(cost.mana))
-				st.players[_pid(obj)].life -= pay_n
-				st.log.append(EngineEnums.EventType.LIFE_CHANGE, _pid(obj), {to_player = _pid(obj), amount = pay_n})
 				var eng: RulesEngine = st.engine.get_ref() as RulesEngine if st.engine != null else null
+				var lost_n: int = eng.life_to_lose(_pid(obj), pay_n) if eng != null else pay_n
+				st.players[_pid(obj)].life -= lost_n
+				st.log.append(EngineEnums.EventType.LIFE_CHANGE, _pid(obj), {to_player = _pid(obj), amount = lost_n})
 				if eng != null and pay_n > 0:
-					RulesEngine.Events.tell(eng, "EV_PAID_LIFE", {"player": _pid(obj), "n": pay_n})
+					RulesEngine.Events.tell(eng, "EV_PAID_LIFE", {"player": _pid(obj), "n": pay_n, "for_mana": ability.is_mana()})
 		elif cost.kind == &"ADD_COUNTER":
 			obj.counters[cost.mana] = int(obj.counters.get(cost.mana, 0)) + 1
 			_tell_counters(obj, str(cost.mana), 1)
@@ -210,7 +242,7 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 		elif cost.kind == &"PAY_ENERGY":
 			var est2 := _state()
 			if est2 != null:
-				est2.players[obj.controller_id].spend_energy(int(cost.mana))
+				est2.players[_pid(obj)].spend_energy(int(cost.mana))
 		elif cost.kind == &"DISCARD":
 			var dc := _discard_pick(obj, str(cost.mana))
 			if picks.has(str(ci)):
@@ -259,21 +291,65 @@ func pay(obj: GameObject, ability: Ability) -> bool:
 		elif cost.kind == &"TAP_PERMANENTS":
 			for t in _chosen(ci, _untapped_candidates(obj, str(cost.mana)), _spec_count(str(cost.mana))):
 				(t as GameObject).tapped = true
+				tapped.append(t)
 	if not parts.is_empty():
 		info = AbilityCosts.pay(_engine(), obj, ability, named, parts.uses)
+		tapped.append_array(info.get("tapped", []))
 	paid = info if not parts.is_empty() or int(info.n) > 0 else {}
 	return true
 
 
 ## N of a "Waterbend {N}" cost (CR 701.67), 0 when the ability has none.
-func waterbend_amount(ability: Ability) -> int:
+## `from` "CREATURES": how much of it creatures may be tapped for ("For each mana in this ability's activation cost, you may tap ...").
+func waterbend_amount(ability: Ability, from: StringName = &"WATERBEND") -> int:
 	if ability == null:
 		return 0
 	var n := 0
 	for c in ability.costs:
-		if c is AbilityCost and (c as AbilityCost).kind == &"MANA" and (c as AbilityCost).from == &"WATERBEND":
+		if c is AbilityCost and (c as AbilityCost).kind == &"MANA" and (c as AbilityCost).from == from:
 			n += ManaCost.parse((c as AbilityCost).mana).generic
 	return n
+
+
+## What a cost's words allow ("another|creature or artifact", "a|red or white creature", "another|creature or an artifact"), as
+## [{q: query, other: not the source itself}]. "Another" at the front is about everything after it; an article starts anew.
+static var _ways := {}
+
+
+static func _cost_ways(spec: String) -> Array:
+	if _ways.has(spec):
+		return _ways[spec]
+	var parts := spec.split("|")
+	var front := parts.size() > 1 and parts[0] == "another"
+	var words := (parts[parts.size() - 1] as String).to_lower().split(" or ", false)
+	var noun := words[-1].get_slice(" ", words[-1].get_slice_count(" ") - 1) if not words.is_empty() else ""
+	var reader := OracleIr.new()
+	var out: Array = []
+	for w in words:
+		var word := str(w).strip_edges()
+		var other := front
+		for lead in ["another ", "other ", "an ", "a "]:
+			if word.begins_with(lead):
+				word = word.trim_prefix(lead)
+				other = lead.ends_with("other ")
+				break
+		var chosen := word.ends_with(" of the chosen type")
+		word = word.trim_suffix(" of the chosen type")
+		## ("red or white creature": both are about creatures)
+		var q := reader._group_query(word)
+		if word != noun and not ["type", "type_any", "subtype", "subtype_any", "permanent", "token", "any"].any(func(k: String) -> bool: return q.has(k)):
+			q = reader._group_query(word + " " + noun)
+		if q.is_empty() and SubtypeDb.canonical(word) != "":
+			q = {"subtype": SubtypeDb.canonical(word)}
+		if not q.is_empty():
+			out.append({"q": q.merged({"subtype": "$chosen"}) if chosen else q, "other": other})
+	_ways[spec] = out
+	return out
+
+
+## Whether every word of such a cost is understood: a cost that isn't could never be paid.
+static func words_fine(spec: String) -> bool:
+	return _cost_ways(spec).size() == spec.get_slice("|", spec.get_slice_count("|") - 1).split(" or ", false).size()
 
 
 ## "Sacrifice a creature" / "Sacrifice another artifact or creature" / "Sacrifice a Frog" as an ability cost. `spec` is
@@ -285,33 +361,17 @@ func sacrifice_candidates(obj: GameObject, spec: String, sacrificing: bool = tru
 	var out: Array = []
 	if st == null or obj == null or st.zones == null:
 		return out
-	var parts := spec.split("|")
-	var other := parts.size() > 1 and parts[0] == "another"
-	var words := (parts[parts.size() - 1] as String).to_lower().split(" or ", false)
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return out
-	## "black creature", "Zombie", "artifact or creature": the grammar's group query when it understands the phrase.
-	var gq := OracleIr.new()._group_query(" ".join(PackedStringArray(parts.slice(parts.size() - 1))))
+	var ways := _cost_ways(spec)
 	for oid in bf.object_ids:
 		var o: GameObject = st.objects.get(oid)
-		if o == null or o.controller_id != obj.controller_id or not (o.definition is CardDefinition):
+		if o == null or o.controller_id != _pid(obj) or not (o.definition is CardDefinition):
 			continue
-		if other and o.object_id == obj.object_id:
+		if sacrificing and (not _may(&"sacrifice_fn", o) or _barred(o, "sacrifice", false)):
 			continue
-		if sacrificing and not _may(&"sacrifice_fn", o):
-			continue
-		var tl := (o.definition as CardDefinition).type_line
-		var hit := false
-		if not gq.is_empty() and not (parts[parts.size() - 1] as String).contains(" or "):
-			if Query._matches(o, obj, gq):
-				out.append(o)
-			continue
-		for w in words:
-			var word := str(w).strip_edges()
-			if word == "permanent" or tl.to_lower().contains(word) or Query._subtype_words(tl).has(word.capitalize()):
-				hit = true
-		if hit:
+		if ways.any(func(way: Dictionary) -> bool: return (o != obj and o.object_id != obj.object_id or not bool(way.other)) and Query._matches(o, obj, way.q)):
 			out.append(o)
 	out.sort_custom(func(a: GameObject, b: GameObject) -> bool:
 		if a.is_token != b.is_token:
@@ -339,7 +399,7 @@ func _discard_pick(obj: GameObject, filter: String = "") -> GameObject:
 	var st := _state()
 	if st == null or st.zones == null or obj == null:
 		return null
-	var hand: Zone = st.zones.get_zone(EngineEnums.ZoneId.HAND, obj.controller_id)
+	var hand: Zone = st.zones.get_zone(EngineEnums.ZoneId.HAND, _pid(obj))
 	if hand == null:
 		return null
 	var best: GameObject = null
@@ -361,10 +421,10 @@ func _life_amount(obj: GameObject, spec: String) -> int:
 	if spec != "ID_COLORS":
 		return int(spec)
 	var st := _state()
-	if st == null or obj.controller_id < 0 or obj.controller_id >= st.players.size():
+	if st == null or _pid(obj) < 0 or _pid(obj) >= st.players.size():
 		return 0
 	var colors := {}
-	for cid in st.players[obj.controller_id].commander_ids:
+	for cid in st.players[_pid(obj)].commander_ids:
 		var c: GameObject = st.objects.get(int(cid))
 		if c != null and c.definition is CardDefinition:
 			for col in (c.definition as CardDefinition).color_identity:
@@ -396,7 +456,7 @@ func _graveyard_candidates(obj: GameObject, spec: String) -> Array:
 	var parts := spec.split("|")
 	var what := parts[2] if parts.size() == 3 else ""
 	var q := OracleIr.new()._general_query("target " + what) if what != "" else {}
-	var gy: Zone = st.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, obj.controller_id)
+	var gy: Zone = st.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, _pid(obj))
 	if gy == null or (what != "" and q.is_empty()):
 		return out
 	for oid in gy.object_ids:

@@ -15,6 +15,8 @@ var targets: Array = []
 var target_slots: Array = []
 var effects: Array = []
 var cursor: int = 0
+## What an "if" several effects in a row share came out as, by effect index: it's asked once (AbilityExecutor._cond_in_run).
+var asked_if: Dictionary = {}
 var choices: Dictionary = {}
 ## What set a trigger off: {object_id, amount, power, toughness, player_id}. Read by value expressions.
 var ctx: Dictionary = {}

@@ -269,7 +269,7 @@ func _graveyard_mode(engine: RulesEngine, obj: GameObject) -> bool:
 	if not AbilityExecutor.PlayEffects.allowed(engine, obj.owner_id, obj).is_empty():
 		return true
 	for opt in engine.kw.cast_options(obj.owner_id, obj):
-		if str(((opt as Dictionary).get("extra", {}) as Dictionary).get("mode", "")) == "graveyard_perm":
+		if str(((opt as Dictionary).get("extra", {}) as Dictionary).get("mode", "")) in ["graveyard_perm", "own_cast"]:
 			return true
 	return false
 

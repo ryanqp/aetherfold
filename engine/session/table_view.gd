@@ -41,6 +41,9 @@ var you_prompt: Dictionary = {}
 var rival_prompt: Dictionary = {}
 ## Online: this side picks its attackers client-side and must declare blockers (the host sets both).
 var blocks_for_you: bool = false
+## Who chooses how the other player's creatures block, when a card says so.
+var block_boss_you: bool = false
+var block_boss_rival: bool = false
 var blocks_for_rival: bool = false
 ## Whose turn it is to click the library for the draw step (each side, as the host sees it).
 var draw_waiting_you: bool = false
@@ -52,6 +55,8 @@ var putback_rival: int = 0
 var blocking_mode: bool = false
 ## You are picking attackers.
 var attack_mode: bool = false
+## Ids (as strings) of the planeswalkers and battles your creatures can attack instead of the player.
+var attackable: Array = []
 ## Where the turn is: upkeep, draw, main1, combat, main2 or end. Drives the phase tracker.
 var turn_track: String = "main1"
 
@@ -115,6 +120,7 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 	var tp := Time.get_ticks_usec()
 	v.attacker_count = engine.legal_attacker_ids(seat).size()
 	GameSession._perf_add("view.legal_attackers", tp)
+	v.attackable = engine.AttackTargets.open_to(engine, seat).map(func(i: int) -> String: return str(i)) if st.active_player_id == seat else []
 	v.turn_track = _track_of(st.phase)
 	v.can_attack = v.attacker_count > 0 and st.active_player_id == seat and (
 		st.step == EngineEnums.Step.DECLARE_ATTACKERS or st.phase == EngineEnums.Phase.MAIN_1
@@ -139,6 +145,9 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 		v.you_prompt = session.prompt_for(seat)
 		GameSession._perf_add("view.prompt_for", tp)
 		v.blocks_for_you = session.blocks_seat == seat
+		var boss := engine.block_boss() if session.blocks_seat >= 0 and engine.blocks_defender() != engine.block_boss() else -1
+		v.block_boss_you = boss == seat
+		v.block_boss_rival = boss == (1 - seat if seat < 2 else 0)
 		v.putback_you = int(session.put_back_need.get(seat, 0))
 		v.putback_rival = int(session.put_back_need.get(1 - seat if seat < 2 else 0, 0))
 		v.draw_waiting_you = engine.state.draw_pending and engine.state.active_player_id == seat
@@ -198,6 +207,8 @@ func to_plain() -> Dictionary:
 		you_prompt = you_prompt,
 		rival_prompt = rival_prompt,
 		blocks_for_you = blocks_for_you,
+		block_boss_you = block_boss_you,
+		block_boss_rival = block_boss_rival,
 		blocks_for_rival = blocks_for_rival,
 		draw_waiting_you = draw_waiting_you,
 		putback_you = putback_you,
@@ -206,6 +217,7 @@ func to_plain() -> Dictionary:
 		rival_kept = rival_kept,
 		blocking_mode = blocking_mode,
 		attack_mode = attack_mode,
+		attackable = attackable,
 		turn_track = turn_track,
 	}
 
@@ -219,7 +231,7 @@ func to_plain() -> Dictionary:
 ## isn't theirs, even if the UI only ever renders it as a count.
 func to_plain_for_remote() -> Dictionary:
 	var d := to_plain()
-	d.you = _redacted_player(you)
+	d.you = _redacted_player(you, int(rival_full.get("seat", -2)))
 	## The guest's own face-down permanents are theirs to look at (CR 708.3): send the unmasked seat, not the host's masked view.
 	if not rival_full.is_empty():
 		d.rival = rival_full.duplicate(false)
@@ -232,9 +244,21 @@ func to_plain_for_remote() -> Dictionary:
 	return d
 
 
+## The players who may look at a face-down permanent they don't control.
+static func _peekers(engine: RulesEngine, obj: GameObject) -> Array:
+	var out: Array = []
+	for pair in RulesEngine.RuleWords.standing(engine.state, "peek"):
+		if str(pair[1]["peek"]) == "FACE_DOWN" and (pair[0] as GameObject).controller_id != obj.controller_id:
+			out.append((pair[0] as GameObject).controller_id)
+	return out
+
+
 ## What the other player is allowed to see of a face-down permanent (CR 708.2): a nameless 2/2 creature, no rules text, no art.
-static func masked_face_down(card: Dictionary) -> Dictionary:
+static func masked_face_down(card: Dictionary, viewer: int = -2) -> Dictionary:
 	if not bool(card.get("face_down", false)):
+		return card
+	## ("You may look at face-down creatures you don't control any time.")
+	if (card.get("seen_by", []) as Array).any(func(p: Variant) -> bool: return int(p) == viewer):
 		return card
 	var out := card.duplicate(true)
 	out.cardId = ""
@@ -263,7 +287,7 @@ static func _masked_board(p: Dictionary, viewer: int = -2) -> Dictionary:
 	for key in ["creatures", "noncreatures", "lands"]:
 		var pile: Array = []
 		for c in p.get(key, []):
-			pile.append(masked_face_down(c))
+			pile.append(masked_face_down(c, viewer))
 		out[key] = pile
 	out["exile_cards"] = _seen_exile(p.get("exile_cards", []), viewer)
 	return out
@@ -277,12 +301,27 @@ static func _seen_exile(cards: Array, viewer: int) -> Array:
 			else {hidden = true, id = str(c.get("id", "")), looker = int(c["looker"])})
 
 
-static func _redacted_player(p: Dictionary) -> Dictionary:
-	var out := _masked_board(p.duplicate(true))
-	out.hand = _redacted_hand(p.get("hand", []))
+static func _hand_cards(engine: RulesEngine, player_id: int, cat: Variant) -> Array:
+	var out: Array = _zone_cards(engine, EngineEnums.ZoneId.HAND, player_id, cat)
+	var ids: Array = Array(engine.state.zones.get_zone(EngineEnums.ZoneId.HAND, player_id).object_ids)
+	for i in mini(out.size(), ids.size()):
+		if out[i] is Dictionary and AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.LarkEffects.WrenEffects.FinchEffects.held_open(engine.state, engine.state.objects.get(int(ids[i]))):
+			(out[i] as Dictionary)["held_open"] = true
+		if out[i] is Dictionary and GameSession.is_powder(engine.state.objects.get(ids[i])):
+			(out[i] as Dictionary)["powder"] = true
+	return out
+
+
+static func _redacted_player(p: Dictionary, viewer: int = -2) -> Dictionary:
+	var out := _masked_board(p.duplicate(true), viewer)
+	if not bool(p.get("hand_public", false)):
+		out.hand = _redacted_hand(p.get("hand", []))
 	## The top card of a library is private unless the player plays with it revealed.
 	if not bool(p.get("library_top_public", false)):
 		out.library_top = {}
+	## (unless this one may look at it: "you may look at the top card of their library any time")
+	var lent: Dictionary = p.get("library_top_for", {})
+	out.library_top_for = {viewer: lent[viewer]} if lent.has(viewer) else {}
 	## A hideaway card in exile is hidden from the other player.
 	var pile: Array = []
 	for c in out.get("exile_cards", []):
@@ -297,7 +336,8 @@ static func _redacted_player(p: Dictionary) -> Dictionary:
 static func _redacted_hand(hand: Array) -> Array:
 	var out: Array = []
 	for i in hand.size():
-		out.append({hidden = true, id = "hidden_%d" % i})
+		## (one card may have to stay revealed: Firestorm Phoenix)
+		out.append(hand[i] if hand[i] is Dictionary and bool((hand[i] as Dictionary).get("held_open", false)) else {hidden = true, id = "hidden_%d" % i})
 	return out
 
 
@@ -329,6 +369,8 @@ static func from_plain(d: Dictionary) -> TableView:
 	v.you_prompt = d.get("you_prompt", {})
 	v.rival_prompt = d.get("rival_prompt", {})
 	v.blocks_for_you = bool(d.get("blocks_for_you", false))
+	v.block_boss_you = bool(d.get("block_boss_you", false))
+	v.block_boss_rival = bool(d.get("block_boss_rival", false))
 	v.blocks_for_rival = bool(d.get("blocks_for_rival", false))
 	v.draw_waiting_you = bool(d.get("draw_waiting_you", false))
 	v.putback_you = int(d.get("putback_you", 0))
@@ -337,6 +379,7 @@ static func from_plain(d: Dictionary) -> TableView:
 	v.rival_kept = bool(d.get("rival_kept", false))
 	v.blocking_mode = bool(d.get("blocking_mode", false))
 	v.attack_mode = bool(d.get("attack_mode", false))
+	v.attackable = d.get("attackable", [])
 	v.turn_track = str(d.get("turn_track", "main1"))
 	return v
 
@@ -353,10 +396,10 @@ static func waiting() -> TableView:
 
 static func _blank_player(player_name: String) -> Dictionary:
 	return {
-		name = player_name, seat = -1, subtitle = "", life = 40, library = 0, library_top = {}, library_top_public = false,
+		name = player_name, seat = -1, subtitle = "", life = 40, library = 0, library_top = {}, library_top_public = false, library_top_for = {},
 		graveyard = 0, exile = 0, command = [], creatures = [], noncreatures = [], lands = [], hand = [],
 		untapped_lands = 0, mana = 0, status = "", identity = [], mulligans = 0, graveyard_cards = [], exile_cards = [],
-		cmdr_damage = [], cmdr_need = 21, lost = false, lose_reason = "",
+		cmdr_damage = [], cmdr_need = 21, lost = false, lose_reason = "", hand_public = false,
 	}
 
 
@@ -387,13 +430,15 @@ static func _player_dict(engine: RulesEngine, player_id: int, cat: Object) -> Di
 		library = engine.library_size(player_id),
 		library_top = _revealed_top(engine, player_id, cat),
 		library_top_public = _top_is_public(engine, player_id),
+		library_top_for = _top_lent(engine, player_id, cat),
+		hand_public = OracleIr.FixedWords.shown_hand(engine, player_id),
 		graveyard = engine.state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, player_id).size(),
 		exile = engine.state.zones.get_zone(EngineEnums.ZoneId.EXILE, player_id).size(),
-		command = _zone_cards(engine, EngineEnums.ZoneId.COMMAND, player_id, cat),
+		command = _zone_cards(engine, EngineEnums.ZoneId.COMMAND, player_id, cat) + _emblem_cards(engine, player_id, cat),
 		creatures = creatures,
 		noncreatures = noncreatures,
 		lands = lands,
-		hand = _zone_cards(engine, EngineEnums.ZoneId.HAND, player_id, cat),
+		hand = _hand_cards(engine, player_id, cat),
 		untapped_lands = _untapped_lands(lands),
 		mana = (p.mana as ManaPool).total() if p.mana is ManaPool else 0,
 		status = _status(engine, player_id),
@@ -449,6 +494,10 @@ static func _status(engine: RulesEngine, player_id: int) -> String:
 		parts.append("⚡%d" % p.energy)
 	if p.experience > 0:
 		parts.append("Experience %d" % p.experience)
+	if p.tickets > 0:
+		parts.append("%d ticket%s" % [p.tickets, "" if p.tickets == 1 else "s"])
+	if p.attractions_ready:
+		parts.append("%d Attraction%s left" % [p.attraction_deck.size(), "" if p.attraction_deck.size() == 1 else "s"])
 	if p.enduring_story:
 		parts.append("Enduring story")
 	if st.monarch_id == player_id:
@@ -495,15 +544,18 @@ static func _track_of(phase: int) -> String:
 static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_act: bool, rival_side: Dictionary = {}) -> void:
 	var castable := {}
 	var land_plays := {}
+	var mana_now := {}
 	if can_act:
 		for act in engine.legal_actions(seat):
 			var ga := act as GameAction
 			if ga == null:
 				continue
 			if ga.kind == GameAction.Kind.CAST_SPELL or ga.kind == GameAction.Kind.PLAY_LAND:
-				castable[ga.object_id] = true
+				(castable.get_or_add(ga.object_id, {}) as Dictionary)[KeywordRules.side_of(ga.extra)] = true
 			if ga.kind == GameAction.Kind.PLAY_LAND:
 				land_plays[ga.object_id] = true
+			if ga.kind == GameAction.Kind.ACTIVATE_MANA_ABILITY:
+				mana_now[ga.object_id] = true
 	for key in ["hand", "command"]:
 		for card in you.get(key, []):
 			var ok: bool = castable.has(int(str(card.get("id", "0"))))
@@ -512,13 +564,18 @@ static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_
 				## commander tax and cost reductions are all inside kw.plan / kw.afford.
 				var card_obj: GameObject = engine.state.objects.get(int(str(card.get("id", "0"))))
 				var opts: Array = engine.kw.affordable_options(seat, card_obj) if card_obj != null else []
+				opts = opts.filter(func(o: Dictionary) -> bool: return (castable[card_obj.object_id] as Dictionary).has(KeywordRules.side_of(o["extra"])))
 				ok = not opts.is_empty() or land_plays.has(int(str(card.get("id", "0"))))
 				card["cast_option_count"] = opts.size()
 				card["cost_note"] = "Cost: %s  ·  Your mana: %s" % [str(card.get("mana_cost", "")), engine.mana_summary(seat)]
+			if bool(card.get("emblem", false)):
+				var em: GameObject = engine.state.objects.get(int(str(card.get("id", "0"))))
+				ok = can_act and em != null and (mana_now.has(em.object_id) or engine._active_abilities(em).any(func(a: Variant) -> bool:
+					return (a as Ability).is_activated() and engine._activation_reason(em, a) == "LEGAL"))
 			card["playable"] = ok
 	## Cards you can play from a graveyard or exile, yours or the other player's ("you may play that card this turn"): the table points at the pile.
 	for side in [you, rival_side]:
-		for key2 in ["graveyard_cards", "exile_cards"]:
+		for key2 in ["graveyard_cards", "exile_cards"] + (["hand"] if side == rival_side else []):
 			for card2 in (side as Dictionary).get(key2, []):
 				var pid2 := int(str((card2 as Dictionary).get("id", "0")))
 				if castable.has(pid2):
@@ -534,6 +591,21 @@ static func _zone_cards(engine: RulesEngine, zone_id: int, player_id: int, cat: 
 		var obj: GameObject = engine.state.objects.get(oid)
 		if obj != null:
 			out.append(_card_dict(engine, obj, cat))
+	return out
+
+
+## A player's emblems with something to activate (CR 114.4, "Tap an untapped artifact you control: This emblem deals 1 damage to any target."):
+## they sit beside the commander, marked `emblem`, so they can be clicked.
+static func _emblem_cards(engine: RulesEngine, player_id: int, cat: Object) -> Array:
+	var out: Array = []
+	for row in engine.state.emblems:
+		var o: GameObject = engine.state.objects.get(int((row as Dictionary).get("object_id", 0))) if row is Dictionary else null
+		if o == null or o.controller_id != player_id or not (o.definition is CardDefinition):
+			continue
+		if (o.definition as CardDefinition).abilities.any(func(a: Variant) -> bool: return a is Ability and ((a as Ability).is_activated() or (a as Ability).is_mana())):
+			var card := _card_dict(engine, o, cat)
+			card["emblem"] = true
+			out.append(card)
 	return out
 
 
@@ -575,6 +647,7 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 		badge = _badge(engine, obj, snap, creature_now) if on_bf else "",
 		is_token = obj.is_token,
 		face_down = obj.face_down,
+		seen_by = _peekers(engine, obj) if obj.face_down else [],
 		attacking = _is_attacking(engine, obj),
 		## CR 302.6: a creature can't attack unless you've controlled it since your turn began.
 		summoning_sick = on_bf and obj.summoned_this_turn and creature_now and not has_haste,
@@ -586,6 +659,12 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 		playable = false,
 		commander_tax = 0,
 	}
+	## A Room shows the whole card, and which of its doors are open.
+	var rooms := engine.kw.Rooms
+	if rooms.whole(obj) != null:
+		d["name"] = rooms.whole(obj).name
+		d["text"] = rooms.text_of(engine, obj)
+		d["doors"] = rooms.doors(obj)
 	## CR 903.8: each earlier cast of a commander from the command zone adds {2}.
 	if obj.zone == EngineEnums.ZoneId.COMMAND and def != null and obj.owner_id < engine.state.players.size():
 		var ckey := def.oracle_id if def.oracle_id != "" else def.name
@@ -617,6 +696,16 @@ static func _card_dict(engine: RulesEngine, obj: GameObject, cat: Object) -> Dic
 				d["imageUrl"] = str((imgs as Dictionary).get("normal", (imgs as Dictionary).get("small", "")))
 			if str(d.get("mana_cost", "")) == "" and row.has("mana_cost"):
 				d["mana_cost"] = str(row.get("mana_cost", ""))
+	## The stickers on it (its name grows by the words, once the picture of the printed card is found), and an Attraction's lit numbers.
+	if engine.state.stickered and not obj.face_down:
+		var stuck := KeywordRules.Fair.on(engine.state, obj)
+		if obj.marks.has("named"):
+			d["name"] = KeywordRules.Fair.name_of(obj)
+		if not stuck.is_empty():
+			d["name"] = KeywordRules.Fair.name_of(obj)
+			d["text"] = "%s\nStickers: %s" % [str(d["text"]), "; ".join(PackedStringArray(stuck.map(func(st: Dictionary) -> String: return KeywordRules.Fair.label(st))))]
+	if def != null and not def.lights.is_empty():
+		d["text"] = "%s\nLit: %s" % [str(d["text"]), ", ".join(PackedStringArray(Array(def.lights).map(func(n: int) -> String: return str(n))))]
 	return d
 
 
@@ -648,6 +737,10 @@ static func _badge(engine: RulesEngine, obj: GameObject, snap: Dictionary, creat
 	var parts: PackedStringArray = []
 	if obj.counters.has("loyalty"):
 		parts.append("◆%d" % int(obj.counters["loyalty"]))
+	if _is_attacking(engine, obj):
+		var goal := engine.AttackTargets.thing(engine, obj.object_id)
+		if goal != null and goal.definition is CardDefinition:
+			parts.append("attacks %s" % (goal.definition as CardDefinition).name)
 	## A Class starts at level 1 with no counter (CR 716.2): show "Level N".
 	var is_class := obj.definition is CardDefinition and (obj.definition as CardDefinition).type_line.contains("Class")
 	if is_class:
@@ -836,6 +929,10 @@ static func _exile_cards(engine: RulesEngine, player_id: int, cat: Object) -> Ar
 		var co: GameObject = engine.state.objects.get(cid)
 		if co != null and co.face_down:
 			(c as Dictionary)["looker"] = int(co.marks.get("looker", player_id))
+			## "You may look at cards exiled with ~."
+			for pair in RulesEngine.RuleWords.standing(engine.state, "peek"):
+				if str(pair[1]["peek"]) == "EXILED" and int(co.marks.get("exiled_with", 0)) == (pair[0] as GameObject).object_id:
+					(c as Dictionary)["looker"] = (pair[0] as GameObject).controller_id
 	return out
 
 
@@ -844,7 +941,9 @@ static func _exile_cards(engine: RulesEngine, player_id: int, cat: Object) -> Ar
 static func _revealed_top(engine: RulesEngine, player_id: int, cat: Object) -> Dictionary:
 	## (also when its owner may play it from there: "You may play lands from the top of your library")
 	if not _top_is_public(engine, player_id) and not _has_top_text(engine, player_id, "you may look at the top card of your library any time") \
-			and engine.play_from_top_permissions(player_id).is_empty():
+			and engine.play_from_top_permissions(player_id).is_empty() \
+			and not RulesEngine.RuleWords.standing(engine.state, "top_seen").any(func(p: Array) -> bool: return (p[0] as GameObject).controller_id == player_id) \
+			and not KeywordRules.OwnCasts.ZoneCasts.any_for(engine, player_id, EngineEnums.ZoneId.LIBRARY):
 		return {}
 	var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, player_id)
 	if lib == null or lib.object_ids.is_empty():
@@ -853,9 +952,20 @@ static func _revealed_top(engine: RulesEngine, player_id: int, cat: Object) -> D
 	return _card_dict(engine, top, cat) if top != null else {}
 
 
+## Who else may look at the top card of that library now, with the card: {seat: card dict} (Xanathar).
+static func _top_lent(engine: RulesEngine, player_id: int, cat: Object) -> Dictionary:
+	var out := {}
+	for seat in engine.state.players.size():
+		for id in (engine.tops_lent(seat) if seat != player_id else []):
+			var top: GameObject = engine.state.objects.get(int(id))
+			if top != null and top.owner_id == player_id:
+				out[seat] = _card_dict(engine, top, cat)
+	return out
+
+
 ## "Play with the top card of your library revealed": everyone sees it.
 static func _top_is_public(engine: RulesEngine, player_id: int) -> bool:
-	return _has_top_text(engine, player_id, "play with the top card of your library revealed")
+	return _has_top_text(engine, player_id, "play with the top card of your library revealed") or not RulesEngine.RuleWords.standing(engine.state, "top_shown").is_empty()
 
 
 static func _has_top_text(engine: RulesEngine, player_id: int, fragment: String) -> bool:

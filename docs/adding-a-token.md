@@ -21,6 +21,16 @@ In the spell's IR file, use `CREATE_TOKEN`:
 
 `count` may be an integer or a query object. Krenko uses a query. Raise the Alarm uses `2`. See [adding-a-card.md](adding-a-card.md).
 
+A token that only one card makes needs no id: write it out with `spec`, which is also what the Oracle reader does.
+
+```json
+{ "kind": "CREATE_TOKEN", "params": { "count": 1, "spec": { "p": "1", "t": "1", "colors": ["U"], "subtypes": ["Fish"], "keywords": [],
+  "artifact": false, "name": "…", "rules": ["When ~ dies, draw a card."] } } }
+```
+
+`rules` are lines of Oracle text about the token itself (`~`). `@` in one of them stands for the permanent that makes the token ("the number of
+slime counters on @"); it becomes that permanent's object id as the token is made.
+
 ## 3. Cover it with a test
 
 Spawn the spell, pay, let both players pass, and assert the battlefield has that many tokens with the printed stats. `tests/engine/test_engine_new_cards.gd` does this for Raise the Alarm.

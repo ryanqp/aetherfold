@@ -52,7 +52,7 @@ func test_phrases() -> void:
 	assert_eq(_q("artifact, enchantment, or creature with flying"),
 		{"any": [{"type": "artifact"}, {"type": "enchantment"}, {"keyword": "Flying", "type": "creature"}]}, "only the creature needs flying")
 	assert_eq(_q("creature or planeswalker with mana value 3 or less"), {"mv_max": 3, "type_any": ["creature", "planeswalker"]}, "both")
-	for unknown in ["differently named land", "stickered permanent", "kicked spell", "creature with frobnication"]:
+	for unknown in ["differently named land", "polished permanent", "kicked spell", "creature with frobnication"]:
 		assert_true(_q(unknown).is_empty(), "'%s' isn't understood" % unknown)
 
 

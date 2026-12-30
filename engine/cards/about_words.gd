@@ -18,6 +18,10 @@ static func _whose(r: OracleIr) -> String:
 		var slot: Dictionary = r._targets[i]
 		if str(slot.get("kind", "")) == "PLAYER":
 			return "TARGET_%d" % i
+		## ("target artifact or creature card from an opponent's graveyard ... Then that player mills X cards.": whose it was)
+		if str(slot.get("kind", "")) == "CARD_IN_ZONE" and str((slot.get("query", {}) as Dictionary).get("controller", "")) == "OPPONENT" \
+				and str((slot["query"] as Dictionary).get("zone", "")) == "GRAVEYARD":
+			return "OWNER_OF_TARGET_%d" % i
 		if str(slot.get("kind", "")) == "ANY_TARGET":
 			return ""
 	if r._is_spell or r._no_event:
@@ -42,6 +46,11 @@ static func player(r: OracleIr, t: String) -> Dictionary:
 				var bare := OracleIr.new()._condition("there are no cards in your graveyard")
 				return {"as_player": {"who": "OWNER_OF_TARGET_%d" % i, "cond": bare}} if not bare.is_empty() else {}
 		return {}
+	## "Counter that spell instead if its controller has three or more poison counters."
+	var sick := _m("^its controller has (\\w+) or more poison counters$", t)
+	if sick != null and OracleIr._num(sick.get_string(1)) > 0:
+		var on := r._last_slot(range(r._targets.size()), ["PERMANENT", "SPELL_ON_STACK"])
+		return {"as_player": {"who": "CONTROLLER_OF_TARGET_%d" % on, "cond": {"poison_min": OracleIr._num(sick.get_string(1))}}} if on >= 0 else {}
 	var few := _m("^(that player|they) (?:has|have) (fewer|more) than (\\w+) poison counters$", t)
 	if few != null and OracleIr._num(few.get_string(3)) > 0:
 		var ill: Variant = r._amount_phrase("the number of poison counters that player has")
@@ -155,7 +164,8 @@ static func per_player(text: String) -> String:
 
 
 const THEIRS := [["\\b%s('s) (hand|graveyard|library|life total)\\b", "your $2"], ["\\b%s( controls?)\\b", "you control"], ["\\b%s( owns?)\\b", "you own"],
-	["\\b%s( has| have)\\b", "you have"], ["\\b%s( lost this turn)\\b", "you've lost this turn"], ["\\b%s( gained this turn)\\b", "you've gained this turn"]]
+	["\\b%s( has| have)\\b", "you have"], ["\\b%s( lost this turn)\\b", "you've lost this turn"], ["\\b%s( gained this turn)\\b", "you've gained this turn"],
+	["\\b%s( discarded this turn)\\b", "you've discarded this turn"], ["\\bdealt to %s( this turn)\\b", "dealt to you this turn"]]
 
 
 ## "the number of cards in that player's hand", "the number of creatures they control", "half their life total, rounded up", "the number of
@@ -163,9 +173,19 @@ const THEIRS := [["\\b%s('s) (hand|graveyard|library|life total)\\b", "your $2"]
 static func of_seat(r: OracleIr, p: String) -> Variant:
 	if _m("\\byou(?:r|'ve)?\\b", p) != null:
 		return null
-	var m := _m("\\b(its controller|another target player|target player|target opponent|that player|that opponent|the player)(?:'s (?:hand|graveyard|library|life total)| controls?| owns?| has| lost this turn| gained this turn)\\b", p)
+	var m := _m("\\b(its controller|another target player|target player|target opponent|that player|that opponent|the player)(?:'s (?:hand|graveyard|library|life total)| controls?| owns?| has| lost this turn| gained this turn| discarded this turn)\\b", p)
 	if m == null:
-		m = _m("\\b(their) (?:hand|graveyard|library|life total)\\b|\\b(they) (?:control|own|have|lost this turn|gained this turn)\\b", p)
+		m = _m("\\bdealt to (target opponent|target player|that player|that opponent) this turn$", p)
+	## ("the number of lands defending player controls", in an attack trigger)
+	if m == null and str(r._event_on).contains("ATTACK") and _m("\\bdefending player(?:'s| controls?)\\b", p) != null:
+		var theirs := RegEx.create_from_string("(?i)\\bdefending player controls?\\b").sub(p, "you control", true)
+		theirs = RegEx.create_from_string("(?i)\\bdefending player's\\b").sub(theirs, "your", true)
+		var dn: Variant = r._amount_phrase(theirs)
+		if dn is Dictionary and not (dn as Dictionary).is_empty() and OracleIr.words_known(dn):
+			return {"expr": "OF_SEAT", "who": "DEFENDER", "n": dn}
+		return null
+	if m == null:
+		m = _m("\\b(their) (?:hand|graveyard|library|life total)\\b|\\b(they)(?: (?:control|own|have|lost this turn|gained this turn)\\b|'ve\\b)", p)
 	if m == null:
 		return null
 	var who := (m.get_string(1) + (m.get_string(2) if m.get_group_count() > 1 else "")).to_lower()
@@ -176,8 +196,9 @@ static func of_seat(r: OracleIr, p: String) -> Variant:
 		if who == "their":
 			pat = pat.replace("('s)", "()")
 		yours = RegEx.create_from_string("(?i)" + pat).sub(yours, str(sw[1]), true)
-	if who in ["their", "they"]:
+	if who in ["their", "they"] or yours != p:
 		yours = RegEx.create_from_string("(?i)\\bthey (control|own|have)\\b").sub(yours, "you $1", true)
+		yours = RegEx.create_from_string("(?i)\\bthey've\\b").sub(yours, "you've", true)
 		yours = RegEx.create_from_string("(?i)\\btheir (hand|graveyard|library|life total)\\b").sub(yours, "your $1", true)
 	if yours == p or _m("\\b(?:their|they|that player|that opponent|the player|its controller|target)\\b", yours) != null:
 		return null
@@ -237,6 +258,8 @@ static func difference(r: OracleIr, p: String) -> Variant:
 	if m != null and OracleIr._num(m.get_string(1)) > 0:
 		var held: Variant = r._amount_phrase("the number of cards in your hand")
 		return {"expr": "DIFF", "a": OracleIr._num(m.get_string(1)), "b": held} if held != null else null
+	if r._spell_trigger and _m("\\bif the amount of mana spent to cast (?:it|that spell) was less than its mana value, ", line) != null:
+		return {"expr": "MINUS", "of": [{"expr": "SPELL_MV"}, {"expr": "SPELL_MANA_SPENT"}]}
 	m = _m("\\bif (?:target player|that player|they) (?:has|have) fewer than (\\w+) poison counters, ", line)
 	if m != null and OracleIr._num(m.get_string(1)) > 0:
 		var ill: Variant = r._amount_phrase("the number of poison counters that player has")
@@ -369,12 +392,14 @@ static func sentence(r: OracleIr, s: String) -> bool:
 		r._effects.append({"kind": "FRIEND_OR_FOE", "params": {}})
 		return true
 	## "sacrifice X non-God creatures", "return two artifacts you control to their owner's hand", "exile three permanents you control"
-	var away := _m("^(?:you )?(sacrifice|exile|return) (a|an|one|two|three|four|five|six|seven|x|\\d+) (.+?)( you control)?( to (?:its|their) owners?'s? hands?)?(?: of your choice)?$", s)
+	## ("sacrifice a creature with the greatest power among creatures you control")
+	var limited := r._mark_limits(s) if _m("^sacrifice an? .+ with the (?:greatest|highest) ", s) != null else s
+	var away := _m("^(?:you )?(sacrifice|exile|return) (a|an|one|two|three|four|five|six|seven|x|\\d+) (.+?)( you control)?( to (?:its|their) owners?'s? hands?)?(?: of your choice)?$", limited)
 	if away != null and (away.get_string(1).to_lower() == "return") == (away.get_string(5) != "") and (away.get_string(4) != "" or away.get_string(1).to_lower() == "sacrifice") \
 			and (away.get_string(1).to_lower() == "sacrifice" or not away.get_string(2).to_lower() in ["a", "an", "one"]) \
 			and (away.get_string(2).to_lower() != "x" or r._x_override != null) and _m("\\b(?:cards?|target|that|those|it|them|you|who|this)\\b", away.get_string(3)) == null:
 		var things := r._event_subject(OracleIr.MoreWords.singular(away.get_string(3)), false)
-		if things.is_empty():
+		if things.is_empty() or (limited != s and not r._settle(things)):
 			return false
 		var ap := {"n": r._x_override if away.get_string(2).to_lower() == "x" else OracleIr._num(away.get_string(2)), "who": "CONTROLLER", "query": things}
 		if away.get_string(1).to_lower() != "sacrifice":

@@ -8,7 +8,12 @@ func bind(state: GameState) -> void:
 	_state_ref = weakref(state)
 
 
+## player -> how much mana they lost as the last step ended ("a player losing unspent mana", MerlinEffects.burnt)
+var last_lost: Dictionary = {}
+
+
 func on_step_end() -> void:
+	last_lost = {}
 	var gs := _gs()
 	if gs == null:
 		return
@@ -32,6 +37,9 @@ func on_step_end() -> void:
 			for ck in keep_turn.keys():
 				stays[ck] = mini(int(keep_turn[ck]), int(mp.get(ck)))
 			gs.turn_mana[p.player_id] = stays
+			var from_snow := mp.snowy.duplicate()
+			var came := mp.origins.duplicate(true)
+			var tied: int = mp.restricted.reduce(func(sum: int, row: Dictionary) -> int: return sum + int(row["n"]), 0)
 			mp.empty()
 			for field in kept:
 				mp.set(field, int(kept[field]))
@@ -42,6 +50,13 @@ func on_step_end() -> void:
 			if str(rules.becomes) != "" and lost > 0:
 				var into: String = FIELD[rules.becomes]
 				mp.set(into, int(mp.get(into)) + lost)
+				lost = 0
+			last_lost[p.player_id] = lost + tied
+			for ck3 in from_snow:
+				mp.snowy[ck3] = mini(int(from_snow[ck3]), int(mp.get(ck3)))
+			for ck4 in came:
+				if int(mp.get(ck4)) > 0:
+					mp.origins[ck4] = came[ck4]
 	## Firebending (CR 702.189a): its {R} stays until end of combat. Unspent, it comes back after each combat step.
 	if gs.step == EngineEnums.Step.END_COMBAT:
 		gs.combat_mana.clear()
@@ -51,6 +66,7 @@ func on_step_end() -> void:
 			var pl := pool(int(pid))
 			if pl != null and keep > 0:
 				pl.r += keep
+				last_lost[int(pid)] = maxi(0, int(last_lost.get(int(pid), 0)) - keep)
 
 
 const FIELD := {"W": "w", "U": "u", "B": "b", "R": "r", "G": "g", "C": "colorless"}
@@ -93,10 +109,12 @@ func pool(player_id: int) -> ManaPool:
 	return m if m is ManaPool else null
 
 
-func add(player_id: int, produced: ManaCost) -> void:
+## `from_snow`: the permanent (or spell) that makes this mana is snow, so it can pay for {S} (CR 107.4h).
+## `from`: what made it, {src, kinds} (RulesEngine.mana_maker).
+func add(player_id: int, produced: ManaCost, from_snow: bool = false, from: Dictionary = {}) -> void:
 	var p := pool(player_id)
 	if p != null:
-		p.add_cost(produced)
+		p.add_cost(produced, from_snow, from)
 
 
 func pay(player_id: int, cost: ManaCost) -> bool:

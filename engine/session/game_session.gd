@@ -162,6 +162,9 @@ func start_with_demo(demo: DemoSetup, seed: int = -1) -> void:
 
 ## Seven cards each, then the keep-or-mulligan step.
 func _deal_opening_hands() -> void:
+	## (how big each starting deck was, the commander included)
+	for p in engine.state.players:
+		p.deck_began = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, p.player_id).object_ids.size() + engine.state.zones.get_zone(EngineEnums.ZoneId.COMMAND, p.player_id).object_ids.size()
 	match_start = MatchStart.DRAWING_OPENING_HAND
 	engine.draw_n(0, 7)
 	engine.draw_n(1, 7)
@@ -185,6 +188,8 @@ const BOT_MAX_MULLIGANS := 3
 func _bot_mulligans(seat: int) -> void:
 	var n := 0
 	while n < BOT_MAX_MULLIGANS and not _bot_keeps(seat):
+		if _powder_hand(seat):
+			continue
 		engine.return_hand_to_library(seat)
 		engine.state.players[seat].mulligan_count += 1
 		engine.draw_n(seat, 7)
@@ -433,6 +438,33 @@ func keep_hand(player_id: int) -> void:
 	_mark_kept(player_id)
 
 
+## "Any time you could mulligan and ~ is in your hand, you may exile all the cards from your hand, then draw that many cards." (Serum Powder)
+static func is_powder(card: GameObject) -> bool:
+	return card != null and card.definition is CardDefinition and bool(KeywordRules.static_of(card.definition, "powder", false))
+
+
+## Uses one if there is one in that hand (it isn't a mulligan, so it doesn't count as one). True when it happened.
+func use_powder(player_id: int) -> bool:
+	if (match_start != MatchStart.MULLIGAN_DECISION and not (skip_ai and match_start == MatchStart.PUT_BACK)) or bool(kept.get(player_id, false)) \
+			or int(put_back_need.get(player_id, 0)) > 0 or player_id < 0 or player_id >= engine.state.players.size():
+		return false
+	if not _powder_hand(player_id):
+		return false
+	rebuild_view()
+	return true
+
+
+func _powder_hand(seat: int) -> bool:
+	var ids: Array = engine.state.zones.get_zone(EngineEnums.ZoneId.HAND, seat).object_ids.duplicate()
+	if not ids.any(func(id: Variant) -> bool: return is_powder(engine.state.objects.get(id))):
+		return false
+	for id in ids:
+		engine.state.zones.move(int(id), EngineEnums.ZoneId.EXILE, seat)
+	engine.draw_n(seat, ids.size())
+	history.add_note("%s uses Serum Powder: %d cards exiled, %d new ones." % [str(engine.state.players[seat].name), ids.size(), ids.size()], "info")
+	return true
+
+
 func take_mulligan(player_id: int) -> void:
 	if match_start != MatchStart.MULLIGAN_DECISION and not (skip_ai and match_start == MatchStart.PUT_BACK):
 		return
@@ -628,6 +660,8 @@ func prompt_text() -> String:
 	if engine == null or engine.state == null:
 		return ""
 	if engine.is_over():
+		if engine.state.winners.is_empty():
+			return "The game is a draw."
 		if engine.state.winners.has(you_seat):
 			return "You won."
 		return "You lost."
@@ -635,6 +669,8 @@ func prompt_text() -> String:
 		return "Keep or Mulligan first."
 	if choosing_attackers:
 		return "Declare attackers — double-click each creature to send in (summoning-sick ones can't attack), then right-click one and choose Attack, or press Attack."
+	if awaiting_blocks and engine.block_boss() == you_seat and engine.blocks_defender() != you_seat:
+		return "You choose how %s's creatures block — click one of them, then the attacker it should block. Confirm blocks when done." % engine.state.players[engine.blocks_defender()].name
 	if awaiting_blocks:
 		return "Blocking — click one of your creatures, then the attacker it should block. Confirm blocks when done."
 	if engine.state.mode == EngineEnums.EngineMode.AWAITING_DECISION:
@@ -664,7 +700,23 @@ func prompt_text() -> String:
 
 
 ## `face` "back": the back face of a modal double-faced card is the land that is played.
-func play_land(object_id: int, etb_choice: int = -1, face: String = "") -> SubmitResult:
+## (a land with a price to enter, like Lotus Vale: which lands are sacrificed is asked in the cost prompt)
+func _ask_land_toll(object_id: int, face: String, etb_choice: int) -> bool:
+	var land: GameObject = engine.state.objects.get(object_id)
+	var toll := ZoneManager.toll_of(land) if face != "back" else {}
+	if toll.is_empty():
+		return false
+	var pool: Array = engine.state.zones.toll_pool(land, toll, you_seat).map(func(o: GameObject) -> int: return o.object_id)
+	if pool.size() <= int(toll["n"]):
+		return false
+	cost_prompt = {"object_id": object_id, "ability_id": "", "at": 0, "picks": {}, "land": {"face": face, "etb": etb_choice},
+		"choices": [{"index": "toll", "need": int(toll["n"]), "candidates": pool, "verb": str(toll["act"]).to_lower()}]}
+	prompt_seat = you_seat
+	rebuild_view()
+	return true
+
+
+func play_land(object_id: int, etb_choice: int = -1, face: String = "", toll_picks: Array = []) -> SubmitResult:
 	if not can_play():
 		var bad := SubmitResult.new()
 		bad.ok = false
@@ -682,12 +734,18 @@ func play_land(object_id: int, etb_choice: int = -1, face: String = "") -> Submi
 			wait.ok = true
 			target_pending = true
 			return wait
+	if toll_picks.is_empty() and _ask_land_toll(object_id, face, etb_choice):
+		var pick_first := SubmitResult.new()
+		pick_first.ok = true
+		return pick_first
 	var a := GameAction.new()
 	a.kind = GameAction.Kind.PLAY_LAND
 	a.player_id = you_seat
 	a.object_id = object_id
 	if face != "":
 		a.extra = {"face": face}
+	if not toll_picks.is_empty():
+		a.extra["toll_picks"] = toll_picks
 	engine.state.zones.etb_choice = etb_choice
 	var r: SubmitResult = submit(a)
 	engine.state.zones.etb_choice = -1
@@ -791,7 +849,7 @@ func _ask_cast_costs(player_id: int, object_id: int, extra: Dictionary) -> bool:
 	var obj: GameObject = engine.state.objects.get(object_id)
 	if obj == null or not (obj.definition is CardDefinition):
 		return false
-	var turned: bool = str(extra.get("face", "")) == "back" and engine.show_back(obj)
+	var turned: bool = engine.show_as(obj, extra)
 	var pl: Dictionary = engine.kw.plan(player_id, obj, extra)
 	var cc: Array = pl.get("choosing", [])
 	var asks: bool = bool(pl.ok) and not cc.is_empty() and not engine._missing_required_target(obj) \
@@ -824,19 +882,19 @@ func card_menu(object_id: int) -> Array:
 		if ga == null or ga.object_id != object_id:
 			continue
 		if ga.kind == GameAction.Kind.CAST_SPELL:
-			castable_now[str(ga.extra.get("face", ""))] = true
+			castable_now[KeywordRules.side_of(ga.extra)] = true
 		elif ga.kind == GameAction.Kind.PLAY_LAND:
 			land_faces.append(str(ga.extra.get("face", "")))
 	if not castable_now.is_empty():
 		for o in engine.kw.affordable_options(you_seat, obj):
 			var od: Dictionary = o
-			if castable_now.has(str((od.extra as Dictionary).get("face", ""))):
+			if castable_now.has(KeywordRules.side_of(od.extra)):
 				out.append({"label": str(od.label), "detail": str(od.detail), "kind": "cast", "extra": od.extra})
 	var whole := obj.definition as CardDefinition if obj.definition is CardDefinition else null
 	if whole != null and whole.modal_dfc and obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		for lf in land_faces:
 			out.append(_land_face_entry(whole, str(lf), object_id))
-	elif whole != null and not land_faces.is_empty() and obj.zone in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.GRAVEYARD]:
+	elif whole != null and not land_faces.is_empty() and (obj.zone in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.GRAVEYARD] or (obj.zone == EngineEnums.ZoneId.HAND and obj.owner_id != you_seat)):
 		out.append({"label": "Play %s as your land" % whole.name, "detail": "Play it from this pile as your land drop", "kind": "land", "object_id": object_id})
 	## A prepared creature lists its spell: the copy waiting in exile (CR 722.3c).
 	out.append_array(_prepared_entries(obj))
@@ -852,6 +910,12 @@ func card_menu(object_id: int) -> Array:
 			var hab: Ability = engine._ability_on(obj, StringName(str((he as Dictionary).get("ability_id", ""))))
 			if hab != null and hab.restrictions.has("FROM_HAND"):
 				out.append(he)
+	elif obj.zone in [EngineEnums.ZoneId.COMMAND, EngineEnums.ZoneId.EXILE] and obj.owner_id == you_seat:
+		## ("{1}{G}{W}{U}: Put ~ onto the battlefield from the command zone.")
+		for fe in _ability_entries(obj):
+			var fab: Ability = engine._ability_on(obj, StringName(str((fe as Dictionary).get("ability_id", ""))))
+			if fab != null and RulesEngine.works_in(fab, obj.zone):
+				out.append(fe)
 	elif obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		## "Any player may activate this ability." on another player's permanent (CR 602.2).
 		for e in _ability_entries(obj):
@@ -908,15 +972,15 @@ func active_ability_ids() -> Dictionary:
 			if cp != null and cp.marks.has("prepared_by") and not engine.kw.affordable_options(you_seat, cp).is_empty():
 				out[str(int(cp.marks["prepared_by"]))] = true
 			continue
-		var manual_mana := ga.kind == GameAction.Kind.ACTIVATE_MANA_ABILITY and engine._consumes_cards(ga.object_id, ga.ability_id)
+		var manual_mana := ga.kind == GameAction.Kind.ACTIVATE_MANA_ABILITY
 		if ga.kind != GameAction.Kind.ACTIVATE_ABILITY and not manual_mana:
 			continue
 		var obj: GameObject = engine.state.objects.get(ga.object_id)
 		var ab: Ability = engine._ability_on(obj, ga.ability_id) if obj != null else null
-		if ab == null:
+		if ab == null or (manual_mana and not engine._consumes_cards(ga.object_id, ga.ability_id) and not engine.mana_does_more(ab)):
 			continue
 		var mc := engine.ability_mana(obj, ab)
-		if mc.is_zero() or engine.can_afford(you_seat, mc):
+		if mc.is_zero() or engine.can_afford_ability(you_seat, obj, ab, mc):
 			out[str(ga.object_id)] = true
 	return out
 
@@ -945,10 +1009,13 @@ const ACTIVATION_WORDS := {
 	"NOT_BOASTABLE": "Only if it attacked this turn, once",
 	"POWERED_UP": "Power-up: it was already used",
 	"EXHAUSTED": "Exhaust: it was already used",
+	"ONLY_ONCE": "It can be used only once, and it was",
+	"NO_MORE_THIS_TURN": "It was used as often as it can be this turn",
 	"NOT_MAX_SPEED": "Only at max speed",
 	"NOT_YOUR_PRIORITY": "Wait until it's your priority",
 	"NOT_CONTROLLER": "You don't control it",
 	"FROM_HAND": "Activated from your hand, not the battlefield",
+	"NOT_IN_EXILE": "Works only while this card is in exile", "NOT_IN_COMMAND_ZONE": "Works only while this card is in the command zone",
 	"NOT_IN_GRAVEYARD": "Works only while the card is in your graveyard",
 	"NOT_FORECAST_TIME": "Only during your upkeep, once each turn",
 }
@@ -967,7 +1034,7 @@ func _ability_entries(obj: GameObject) -> Array:
 		var ab := a as Ability
 		if ab == null or ab.unparsed:
 			continue
-		var manual_mana := ab.is_mana() and engine._consumes_cards(obj.object_id, ab.ability_id)
+		var manual_mana := ab.is_mana() and (engine._consumes_cards(obj.object_id, ab.ability_id) or engine.mana_does_more(ab))
 		if not ab.is_activated() and not manual_mana:
 			continue
 		var label := ab.text if ab.text != "" else "%s: %s" % [engine._cost_text(ab), "Add mana" if manual_mana else "Activate"]
@@ -978,7 +1045,7 @@ func _ability_entries(obj: GameObject) -> Array:
 			why = str(ACTIVATION_WORDS.get(code, "Can't be activated right now (%s)" % code.to_lower().replace("_", " ")))
 		else:
 			var mc := engine.ability_mana(obj, ab)
-			if not mc.is_zero() and not engine.can_afford(you_seat, mc):
+			if not mc.is_zero() and not engine.can_afford_ability(you_seat, obj, ab, mc):
 				why = "Not enough mana: it costs %s" % mc.to_text()
 		if why != "":
 			entry["kind"] = "unavailable"
@@ -986,6 +1053,12 @@ func _ability_entries(obj: GameObject) -> Array:
 			entry["detail"] = why
 		else:
 			entry["detail"] = _ability_facts(obj, ab)
+		## "{T}: A player of your choice adds {C}.": one entry for each player
+		if manual_mana and why == "" and ab.effects.any(func(fx: AbilityEffect) -> bool: return str(fx.params.get("who", "")) == "MANA_SEAT"):
+			for seat in engine.state.players:
+				if not seat.lost:
+					out.append(entry.merged({"label": "%s (%s)" % [label, "you" if seat.player_id == you_seat else seat.name], "mana_seat": seat.player_id}, true))
+			continue
 		out.append(entry)
 	return out
 
@@ -996,7 +1069,7 @@ func _ability_facts(obj: GameObject, ab: Ability) -> String:
 	var cost: String = engine._cost_text(ab)
 	if cost != "":
 		parts.append("Cost: " + cost)
-	for cc in engine.cost_choices(obj.object_id, ab.ability_id):
+	for cc in engine.cost_choices(obj.object_id, ab.ability_id, 0, you_seat):
 		parts.append("you choose what to %s" % str((cc as Dictionary).get("verb", "use")))
 	if ab.targets.any(func(t: Variant) -> bool: return t is Dictionary and (t as Dictionary).has("times")):
 		parts.append("choose targets")
@@ -1030,7 +1103,7 @@ func run_card_entry(object_id: int, entry: Dictionary) -> SubmitResult:
 		"ability":
 			return activate_ability(object_id, StringName(str(entry.get("ability_id", ""))))
 		"mana":
-			return activate_mana_ability(object_id, StringName(str(entry.get("ability_id", ""))))
+			return activate_mana_ability(object_id, StringName(str(entry.get("ability_id", ""))), {}, int(entry.get("mana_seat", -1)))
 	var bad := SubmitResult.new()
 	bad.ok = false
 	## A greyed-out entry (an ability that can't be activated now) says why.
@@ -1059,6 +1132,8 @@ func zone_menu(zone_id: int) -> Array:
 	## (also the other player's cards you may play from there)
 	if zone_id in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.GRAVEYARD]:
 		pile = AbilityExecutor.PlayEffects.in_reach(engine, you_seat, zone_id)
+	elif zone_id == EngineEnums.ZoneId.LIBRARY:
+		pile = pile + engine.tops_lent(you_seat)
 	for oid in pile:
 		var obj: GameObject = engine.state.objects.get(oid)
 		var d: CardDefinition = obj.definition as CardDefinition if obj != null and obj.definition is CardDefinition else null
@@ -1078,12 +1153,12 @@ func zone_menu(zone_id: int) -> Array:
 			if sa != null and sa.object_id == oid:
 				out.append({"label": "%s — %s" % [d.name if d != null else "Card", str(sa.extra.get("label", "Action"))], "detail": str(sa.extra.get("detail", "")), "kind": "special", "action": sa, "object_id": oid})
 		## Abilities that work from the graveyard ("{2}, Exile ~ from your graveyard: Draw a card.", CR 113.6k).
-		if obj != null and zone_id == EngineEnums.ZoneId.GRAVEYARD:
+		if obj != null and zone_id in [EngineEnums.ZoneId.GRAVEYARD, EngineEnums.ZoneId.EXILE] and obj.owner_id == you_seat and not obj.face_down:
 			for a in engine._active_abilities(obj):
 				var gab := a as Ability
-				if gab == null or not gab.is_activated() or not gab.restrictions.has("FROM_GRAVEYARD"):
+				if gab == null or not (gab.is_activated() or gab.is_mana()) or not RulesEngine.works_in(gab, zone_id):
 					continue
-				var gentry := {"label": "%s — %s" % [d.name if d != null else "Card", gab.text if gab.text != "" else "Activate"], "kind": "ability",
+				var gentry := {"label": "%s — %s" % [d.name if d != null else "Card", gab.text if gab.text != "" else "Activate"], "kind": "mana" if gab.is_mana() else "ability",
 					"ability_id": str(gab.ability_id), "object_id": oid}
 				var gwhy: String = engine._activation_reason(obj, gab)
 				var gmc := engine.ability_mana(obj, gab)
@@ -1091,7 +1166,7 @@ func zone_menu(zone_id: int) -> Array:
 					gentry["kind"] = "unavailable"
 					gentry["disabled"] = true
 					gentry["detail"] = str(ACTIVATION_WORDS.get(gwhy, "Can't be activated right now (%s)" % gwhy.to_lower().replace("_", " ")))
-				elif not gmc.is_zero() and not engine.can_afford(you_seat, gmc):
+				elif not gmc.is_zero() and not engine.can_afford_ability(you_seat, engine.state.objects.get(oid), gab, gmc):
 					gentry["kind"] = "unavailable"
 					gentry["disabled"] = true
 					gentry["detail"] = "Not enough mana: it costs %s" % gmc.to_text()
@@ -1276,16 +1351,22 @@ func choose_cost(card_id: int) -> SubmitResult:
 		return wait
 	var picks: Dictionary = cost_prompt["picks"]
 	var got: Array = picks.get(str(ch["index"]), [])
+	if ch.has("mv_sum") and not AbilityCosts.adds_up(engine, got, ch["candidates"], int(ch["mv_sum"])).has(card_id):
+		wait.ok = false
+		wait.error = "With that one the mana values can't add up to %d." % int(ch["mv_sum"])
+		last_error = wait.error
+		return wait
 	## (counters can come off the same permanent more than once)
 	if got.count(card_id) < int((ch.get("caps", {}) as Dictionary).get(card_id, 1)):
 		got.append(card_id)
 	picks[str(ch["index"])] = got
-	if (int(ch["need"]) >= 0 and got.size() < int(ch["need"])) or (int(ch["need"]) < 0 and AbilityCosts._power(engine, got) < int(ch["power"])):
+	if (int(ch["need"]) >= 0 and got.size() < int(ch["need"])) or (ch.has("mv_sum") and AbilityCosts._total(engine, got) < int(ch["mv_sum"])) \
+			or (int(ch["need"]) < 0 and not ch.has("mv_sum") and AbilityCosts._power(engine, got, str(ch.get("pips", ""))) < int(ch["power"])):
 		rebuild_view()
 		return wait
 	## (how much is paid for depends on the number just named)
 	if str(ch.get("kind", "")) == "X":
-		choices.append_array(engine.cost_choices(int(cost_prompt["object_id"]), StringName(str(cost_prompt["ability_id"])), card_id))
+		choices.append_array(engine.cost_choices(int(cost_prompt["object_id"]), StringName(str(cost_prompt["ability_id"])), card_id, you_seat))
 	cost_prompt["at"] = int(cost_prompt["at"]) + 1
 	if int(cost_prompt["at"]) < choices.size():
 		rebuild_view()
@@ -1298,6 +1379,10 @@ func choose_cost(card_id: int) -> SubmitResult:
 		ex["cost_picks"] = picks
 		cost_prompt = {}
 		return cast_auto(you_seat, oid, ex)
+	if cost_prompt.has("land"):
+		var land: Dictionary = cost_prompt["land"]
+		cost_prompt = {}
+		return play_land(oid, int(land["etb"]), str(land["face"]), picks["toll"])
 	cost_prompt = {}
 	if for_mana:
 		return activate_mana_ability(oid, aid, picks)
@@ -1325,7 +1410,7 @@ func _cost_prompt_data() -> Dictionary:
 		if left_there > 0 and holder != null:
 			opts.append({"value": int(op["value"]), "label": str(op["label"]), "detail": "%d left on it" % left_there, "card": TableView._card_dict(engine, holder, cat)})
 	for cid in ch["candidates"]:
-		if got.has(cid) or str(ch.get("kind", "")) == "X" or ch.has("options"):
+		if got.has(cid) or str(ch.get("kind", "")) in ["X", "COLOR"] or ch.has("options"):
 			continue
 		var co: GameObject = engine.state.objects.get(int(cid))
 		if co == null or not (co.definition is CardDefinition):
@@ -1341,15 +1426,25 @@ func _cost_prompt_data() -> Dictionary:
 	var title := "Choose a card to %s" % str(ch["verb"]) if left == 1 else "Choose %d cards to %s (%d left)" % [int(ch["need"]), str(ch["verb"]), left]
 	if ch.has("options"):
 		title = "Choose %s to remove (%d left)" % ["a counter" if int(ch["need"]) == 1 else "%d counters" % int(ch["need"]), left]
-	if int(ch["need"]) < 0:
+	if ch.has("mv_sum"):
+		var fits := AbilityCosts.adds_up(engine, got, ch["candidates"], int(ch["mv_sum"]))
+		opts = opts.filter(func(o: Dictionary) -> bool: return fits.has(int(o["value"])))
+		title = "Choose what to %s: total mana value %d (%d so far)" % [str(ch["verb"]), int(ch["mv_sum"]), AbilityCosts._total(engine, got)]
+	elif ch.has("pips"):
+		title = "Choose cards to exile with %d such mana symbols among their costs (%d so far)" % [int(ch["power"]), AbilityCosts._power(engine, got, str(ch["pips"]))]
+	elif int(ch["need"]) < 0:
 		title = "Tap creatures with total power %d (%d so far)" % [int(ch["power"]), AbilityCosts._power(engine, got)]
 	if str(ch.get("kind", "")) == "X":
 		title = str(ch.get("title", "How much is X?"))
 		var bare := title.begins_with("How many")
 		for xn in ch["candidates"]:
 			opts.append({"value": int(xn), "label": str(int(xn)) if bare else "X = %d" % int(xn), "detail": "The most you can pay for" if xn == ch["candidates"][0] else ""})
-	if cost_prompt.has("cast"):
-		return {"kind": "cost", "title": title, "sub": "To cast %s" % src_name, "options": opts, "cancel": "Cancel", "faces": [],
+	if str(ch.get("kind", "")) == "COLOR":
+		title = str(ch["title"])
+		for hn in ch["candidates"]:
+			opts.append({"value": int(hn), "label": ["White", "Blue", "Black", "Red", "Green", "Colorless"][int(hn)], "detail": "{%s}" % MANA_COLORS[int(hn)]})
+	if cost_prompt.has("cast") or cost_prompt.has("land"):
+		return {"kind": "cost", "title": title, "sub": "To %s %s" % ["cast" if cost_prompt.has("cast") else "play", src_name], "options": opts, "cancel": "Cancel", "faces": [],
 			"sig": "cost:%d:%d:%d" % [int(cost_prompt["object_id"]), int(cost_prompt["at"]), got.size()]}
 	var sub := "To pay for %s: %s" % [src_name, engine._cost_text(ab) if ab != null else ""]
 	return {"kind": "cost", "title": title, "sub": sub, "options": opts, "cancel": "Cancel", "faces": [],
@@ -1398,7 +1493,7 @@ func _x_choice(object_id: int, ability_id: StringName) -> Array:
 ## Everything a person is asked before an ability is paid for: the number first (what else is asked depends on it), then the cards.
 func _cost_questions(object_id: int, ability_id: StringName) -> Array:
 	var x := _x_choice(object_id, ability_id)
-	return x if not x.is_empty() else engine.cost_choices(object_id, ability_id)
+	return x if not x.is_empty() else engine.cost_choices(object_id, ability_id, 0, you_seat)
 
 
 func activate_ability(object_id: int, ability_id: StringName, cost_picks: Dictionary = {}) -> SubmitResult:
@@ -1475,16 +1570,24 @@ func activate_ability(object_id: int, ability_id: StringName, cost_picks: Dictio
 	return missing
 
 
+const MANA_COLORS := ["W", "U", "B", "R", "G", "C"]
+
+
 ## Activates a mana ability by hand (one that automatic payment won't use, see card_menu): asks which cards pay a choosing cost
 ## first, like activate_ability. The mana goes to the pool.
-func activate_mana_ability(object_id: int, ability_id: StringName, cost_picks: Dictionary = {}) -> SubmitResult:
+func activate_mana_ability(object_id: int, ability_id: StringName, cost_picks: Dictionary = {}, mana_seat: int = -1) -> SubmitResult:
 	var r := SubmitResult.new()
 	if not can_play():
 		r.error = "Keep or mulligan first."
 		last_error = r.error
 		return r
-	if cost_picks.is_empty() and _is_human(you_seat) and not all_bots:
-		var cc: Array = _cost_questions(object_id, ability_id)
+	if cost_picks.is_empty() and _is_human(you_seat) and not all_bots and (mana_seat < 0 or mana_seat == you_seat):
+		var cc: Array = _cost_questions(object_id, ability_id).duplicate()
+		## (which color, for "one mana of any color")
+		var hues := engine.mana_color_choices(object_id, ability_id)
+		for i in hues.size():
+			cc.append({"index": "color%d" % i, "kind": "COLOR", "need": 1, "candidates": (hues[i] as Array).map(func(h: String) -> int: return MANA_COLORS.find(h)),
+				"verb": "choose a color", "title": "Which color of mana?" if hues.size() == 1 else "Which color of mana? (%d of %d)" % [i + 1, hues.size()]})
 		if not cc.is_empty():
 			cost_prompt = {"object_id": object_id, "ability_id": str(ability_id), "choices": cc, "at": 0, "picks": {}, "mana": true}
 			prompt_seat = you_seat
@@ -1496,8 +1599,15 @@ func activate_mana_ability(object_id: int, ability_id: StringName, cost_picks: D
 	a.player_id = you_seat
 	a.object_id = object_id
 	a.ability_id = ability_id
+	a.extra = {"auto_pay": true}
+	if mana_seat >= 0:
+		a.extra["mana_seat"] = mana_seat
 	if not cost_picks.is_empty():
-		a.extra = {"cost_picks": cost_picks}
+		a.extra["cost_picks"] = cost_picks
+		var wishes: Array = []
+		while cost_picks.has("color%d" % wishes.size()):
+			wishes.append(MANA_COLORS[int((cost_picks["color%d" % wishes.size()] as Array)[0])])
+		a.extra["color"] = wishes
 		if cost_picks.has("x"):
 			a.extra["x"] = int((cost_picks["x"] as Array)[0])
 	r = submit(a)
@@ -1581,8 +1691,9 @@ func begin_attack() -> SubmitResult:
 	return r
 
 
-## Declares exactly these attackers (an empty array means no attack), then plays out combat.
-func attack_with(ids: Array) -> SubmitResult:
+## Declares exactly these attackers (an empty array means no attack), then plays out combat. `at`: {attacker id: the planeswalker or battle
+## it attacks}; the others attack the player.
+func attack_with(ids: Array, at: Dictionary = {}) -> SubmitResult:
 	if not can_play():
 		var bad := SubmitResult.new()
 		bad.ok = false
@@ -1601,7 +1712,7 @@ func attack_with(ids: Array) -> SubmitResult:
 	var a := GameAction.new()
 	a.kind = GameAction.Kind.DECLARE_ATTACKERS
 	a.player_id = you_seat
-	a.extra = {attackers = ids}
+	a.extra = {attackers = ids, at = at}
 	var r: SubmitResult = submit(a)
 	if r.ok:
 		choosing_attackers = false
@@ -1834,7 +1945,15 @@ func _pass_through_combat() -> void:
 			return
 		if engine.state.phase != EngineEnums.Phase.COMBAT:
 			return
-		if _awaiting_id() == you_seat:
+		if _awaiting_id() == you_seat and blocks_needed(you_seat):
+			## (a card lets you choose how the other player's creatures block)
+			if _is_human(you_seat) and not all_bots:
+				blocks_seat = you_seat
+				awaiting_blocks = you_seat == 0
+				rebuild_view()
+				return
+			_declare_planned(you_seat)
+		elif _awaiting_id() == you_seat:
 			pass_priority(you_seat)
 		else:
 			if not _ai_respond():
@@ -1870,7 +1989,7 @@ func _ai_respond() -> bool:
 		var blocks := GameAction.new()
 		blocks.kind = GameAction.Kind.DECLARE_BLOCKERS
 		blocks.player_id = pid
-		blocks.extra = {blockers = AiBlocks.choose(engine, pid)}
+		blocks.extra = {blockers = AiBlocks.plan(engine, pid)}
 		var br: SubmitResult = submit(blocks)
 		if not br.ok:
 			dbg("Bot block rejected: %s" % br.error)
@@ -1903,6 +2022,18 @@ func _ai_respond() -> bool:
 	return true
 
 
+## A bot's blocks where it's the one who chooses them.
+func _declare_planned(pid: int) -> void:
+	var blocks := GameAction.new()
+	blocks.kind = GameAction.Kind.DECLARE_BLOCKERS
+	blocks.player_id = pid
+	blocks.extra = {blockers = AiBlocks.plan(engine, pid)}
+	var br: SubmitResult = submit(blocks)
+	if not br.ok:
+		dbg("Bot block rejected: %s" % br.error)
+		pass_priority(pid)
+
+
 ## True when `pid` could cast a spell or use a non-mana ability right now (what a person would want to respond with).
 func _can_respond(pid: int) -> bool:
 	for act in engine.legal_actions(pid):
@@ -1923,6 +2054,12 @@ func ack_draw() -> Dictionary:
 		## A dredge question is open: the table shows it, and the draw is finished by the answer.
 		if engine.state.mode == EngineEnums.EngineMode.AWAITING_DECISION:
 			dbg("Draw: dredge choice open")
+			rebuild_view()
+			return {}
+		## Something else happened instead of the draw: on with the turn.
+		if engine.library_size(you_seat) > 0 and not engine.is_over():
+			if engine.state.step == EngineEnums.Step.DRAW and _awaiting_id() == you_seat:
+				pass_to_next_part()
 			rebuild_view()
 			return {}
 		dbg("Draw from empty library")
@@ -2107,6 +2244,9 @@ func _ai_take_turn_inner(player_id: int) -> void:
 				return
 			pass_priority(pid)
 			continue
+		if blocks_needed(pid):
+			_declare_planned(pid)
+			continue
 		if engine.state.mode == EngineEnums.EngineMode.PAYING_COSTS or engine.state.mode == EngineEnums.EngineMode.CASTING:
 			var cancel := GameAction.new()
 			cancel.kind = GameAction.Kind.CANCEL_CAST
@@ -2141,7 +2281,9 @@ func _ai_take_turn_inner(player_id: int) -> void:
 			var spell := _ai_best_spell(player_id, spells)
 			var spell_obj: GameObject = engine.state.objects.get(spell.object_id)
 			var face := {"face": "back"} if str(spell.extra.get("face", "")) == "back" else {}
-			var turned: bool = not face.is_empty() and engine.show_back(spell_obj)
+			if KeywordRules.side_of(spell.extra) == "half":
+				face = {"mode": str(spell.extra["mode"])}
+			var turned: bool = engine.show_as(spell_obj, face)
 			var how := KeywordRules.CastCosts.bot_extra(engine.kw, player_id, spell_obj)
 			if turned:
 				engine.show_front(spell_obj)
@@ -2156,15 +2298,23 @@ func _ai_take_turn_inner(player_id: int) -> void:
 			continue
 		## Main phase, empty stack, nothing left to cast: equip, level up, make tokens and the like.
 		if (engine.state.phase == EngineEnums.Phase.MAIN_1 or engine.state.phase == EngineEnums.Phase.MAIN_2) and (engine.state.stack == null or (engine.state.stack as MagicStack).is_empty()):
+			## (a locked door it can pay for: nothing is lost by opening it)
+			var doors := legal.filter(func(la: Variant) -> bool: return la is GameAction and str((la as GameAction).extra.get("special", "")) == "unlock")
+			if not doors.is_empty() and submit(doors[0]).ok:
+				continue
 			var act_pick := _ai_pick_activation(player_id, legal, used_abilities)
 			if act_pick != null:
 				_ai_activate(player_id, act_pick, used_abilities)
 				continue
 		if attack != null:
 			var foe := 1 if player_id == 0 else 0
-			attack.extra = {attackers = engine.CombatRules.settled_attackers(engine, AiBlocks.choose_attackers(engine, player_id, foe))}
+			var going: Array = engine.CombatRules.settled_attackers(engine, AiBlocks.choose_attackers(engine, player_id, foe))
+			var aims := AiBlocks.choose_aims(engine, player_id, foe, going)
+			attack.extra = {attackers = going, at = aims}
 			declared_attack = true
-			submit(attack)
+			if not submit(attack).ok and not aims.is_empty():
+				attack.extra = {attackers = going}
+				submit(attack)
 			continue
 		pass_priority(player_id)
 		if engine.state.active_player_id != player_id:
@@ -2207,8 +2357,8 @@ func _finish_bot_turn(bot_id: int) -> void:
 	pass_until_active(you_seat)
 
 
-## True when player_id is being attacked, hasn't declared blockers yet this combat,
-## and has at least one creature that could legally block (CR 509.1).
+## True when player_id is being attacked (or chooses how the attacked player's creatures block), blockers haven't been declared yet
+## this combat, and at least one creature could legally block (CR 509.1).
 func blocks_needed(player_id: int) -> bool:
 	if engine == null or engine.state == null:
 		return false
@@ -2219,6 +2369,11 @@ func blocks_needed(player_id: int) -> bool:
 	var cs := engine.state.combat as CombatState
 	if cs.blocks_declared:
 		return false
+	var boss := engine.block_boss()
+	if boss >= 0:
+		if player_id != boss:
+			return false
+		player_id = engine.blocks_defender()
 	var bf: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return false
@@ -2256,6 +2411,8 @@ func declare_blocks(blocks: Dictionary) -> SubmitResult:
 		## Online: the attacker's combat carries on, played out from the attacker's seat.
 		var attacker := engine.state.active_player_id
 		as_seat(attacker, func() -> void: _pass_through_combat())
+	elif engine.state.active_player_id == you_seat:
+		_pass_through_combat()
 	else:
 		_finish_bot_turn(1 if you_seat == 0 else 0)
 	rebuild_view()
@@ -2267,11 +2424,13 @@ func declare_blocks(blocks: Dictionary) -> SubmitResult:
 func _action_def(ga: GameAction) -> CardDefinition:
 	var obj: GameObject = engine.state.objects.get(ga.object_id)
 	var def: CardDefinition = obj.definition as CardDefinition if obj != null and obj.definition is CardDefinition else null
+	if def != null and def.other_half != null and KeywordRules.side_of(ga.extra) == "half":
+		return def.other_half
 	return def.back_face if def != null and str(ga.extra.get("face", "")) == "back" and def.back_face != null else def
 
 
 func _face_key(ga: GameAction) -> String:
-	return "%d%s" % [ga.object_id, str(ga.extra.get("face", ""))]
+	return "%d%s" % [ga.object_id, KeywordRules.side_of(ga.extra)]
 
 
 ## The bot keeps a card that is a spell on one side and a land on the other for its spell once it has five lands.
@@ -2350,11 +2509,13 @@ func _opening_hand_to_battlefield() -> void:
 			var o: GameObject = engine.state.objects.get(oid)
 			if o == null or not (o.definition is CardDefinition):
 				continue
-			if not (o.definition as CardDefinition).oracle_text.to_lower().contains("in your opening hand, you may begin the game with it on the battlefield"):
+			if RegEx.create_from_string("(?i)in your opening hand, you may begin the game with (?:it|him|her|them) on the battlefield").search((o.definition as CardDefinition).oracle_text) == null:
 				continue
 			engine.state.zones.move(int(oid), EngineEnums.ZoneId.BATTLEFIELD, pid)
 			history.add_note("%s begins the game with %s on the battlefield." % [str(engine.state.players[pid].name), (o.definition as CardDefinition).name], "info")
 	engine.process_zone_events()
+	for shown in engine.executor.FarEffects.opening(engine):
+		history.add_note(str(shown), "info")
 
 
 ## Abilities the bot will activate by itself: they only help it (draw, tokens, counters, equip ...), never lose a card or a loop.

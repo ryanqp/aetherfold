@@ -6,14 +6,11 @@
       "kind": "SPELL",
       "costs": [{ "kind": "MANA", "mana": "{U}" }],
       "targets": [],
-      "effects": [{ "kind": "DRAW", "params": { "n": 1 } }],
-      "text": "Draw a card."
-    },
-    {
-      "ability_id": "opt_scry",
-      "kind": "SPELL",
-      "unparsed": true,
-      "text": "Scry 1."
+      "effects": [
+        { "kind": "SCRY", "params": { "n": 1 } },
+        { "kind": "DRAW", "params": { "n": 1 } }
+      ],
+      "text": "Scry 1. Draw a card."
     }
   ]
 }

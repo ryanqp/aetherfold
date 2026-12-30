@@ -12,6 +12,7 @@ extends RefCounted
 ##     free       without paying its mana cost; life: pay life equal to its mana value instead; any: COLOR or TYPE of mana may be spent;
 ##                extra: "{2}" more (extra_theirs: only for opponents); instead: "{3}" rather than its mana cost
 ##     exile_after  "if that spell would be put into a graveyard, exile it instead" (IS: only an instant or sorcery)
+##     then       {"cast", "ability"}: what triggers when a card is played ("When you play a card this way, ...") or only when one is cast
 ##   CAST_EXILED  "You may cast that card without paying its mana cost.": cast now, while the ability resolves (CR 608.2g)
 ##     n / any    how many ("any number of spells from among them"), total_mv: of that much mana value together, lands: a land is played,
 ##     pay        for its mana cost (or with life, any)
@@ -26,13 +27,15 @@ extends RefCounted
 ##   LOOK_AT      look at the top n cards of a library, for "you may cast a spell from among them ... Put the rest on the bottom"
 ## `cards` can also be WITH (all cards exiled with this permanent), TARGET_n (a targeted card in a graveyard or exile), YARD:<whose> or
 ## HANDS:<whose> (the graveyard or hand of an AbilityExecutor._players_for word: "you may cast an instant or sorcery spell from your graveyard"),
-## MILLED (the cards this ability milled, still in a graveyard) or LOOKED (what LOOK_AT showed, still in the library).
+## MILLED (the cards this ability milled, still in a graveyard), LOOKED (what LOOK_AT showed, still in the library) or SELF_YARD (the card
+## whose ability this is, in the graveyard).
 ## Any effect can also be gated by if_exiled / if_not_exiled: {filter} (the card exiled just before).
 ## Preload this file, it has no class name: const PlayEffects := preload("res://engine/abilities/play_effects.gd").
 
 const EXILE := EngineEnums.ZoneId.EXILE
 const GRAVEYARD := EngineEnums.ZoneId.GRAVEYARD
-const RIDERS := ["cast_only", "free", "life", "any", "extra", "extra_theirs", "instead", "exile_after", "cond", "flash", "later"]
+## (`bend`: that price is a waterbend cost, CR 701.67)
+const RIDERS := ["lore_turn", "bend", "land_tapped", "as", "then", "cast_only", "free", "life", "any", "extra", "extra_theirs", "instead", "exile_after", "cond", "flash", "later", "less"]
 
 
 static func run(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
@@ -94,7 +97,8 @@ static func remember(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect, 
 	if src != null and src.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		for id in gone:
 			(engine.state.objects[id] as GameObject).marks.get_or_add("exiled_with", entry.source_id)
-	if str(fx.kind) == "EXILE_UNTIL":
+			(engine.state.objects[id] as GameObject).marks.get_or_add("exiled_by", entry.controller_id)
+	if str(fx.kind) in ["EXILE_UNTIL", "DIG_KIN", "DIG_OUT"]:
 		return
 	## ("exile cards from the top of your library until you exile a nonland card. You may cast that card": the last one)
 	if str(fx.kind) == "EXILE_UNTIL_NONLAND":
@@ -183,6 +187,9 @@ static func amount(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			continue
 		var n := 1
 		var o: GameObject = engine.state.objects.get(int(ids[i]))
+		## ("for each of those cards that are still exiled")
+		if bool(d.get("still", false)) and (o == null or o.zone != EXILE):
+			continue
 		match str(d.get("stat", "count")):
 			"mv":
 				n = def.cmc
@@ -226,6 +233,8 @@ static func gate(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, so
 
 static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, which: String) -> Array:
 	var out: Array = []
+	if which.begins_with("BOTH:"):
+		return _cards(ex, engine, entry, "HANDS:" + which.get_slice(":", 1)) + _cards(ex, engine, entry, "YARD:" + which.get_slice(":", 1))
 	if which.begins_with("YARD:") or which.begins_with("HANDS:"):
 		var zone := GRAVEYARD if which.begins_with("YARD:") else EngineEnums.ZoneId.HAND
 		for p in ex._players_for(engine, entry, which.get_slice(":", 1)):
@@ -233,12 +242,51 @@ static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				if engine.state.objects.has(oid):
 					out.append(engine.state.objects[oid])
 		return out
+	## ("from your hand, from your graveyard, or from among cards you own in exile")
+	if which == "MINE_ANYWHERE":
+		for place in [EngineEnums.ZoneId.HAND, GRAVEYARD, EXILE]:
+			for mid in engine.state.zones.get_zone(place, entry.controller_id).object_ids:
+				var mine: GameObject = engine.state.objects.get(mid)
+				if mine != null and not mine.face_down and not mine.spell_copy:
+					out.append(mine)
+		return out
+	## (EVENT: the cards the trigger saw going to exile; BINNED: the ones just discarded, wherever they went)
+	if which in ["EVENT", "BINNED"]:
+		for seen_id in entry.ctx.get("object_ids" if which == "EVENT" else "binned", []):
+			var told_of: GameObject = engine.state.objects.get(int(seen_id))
+			if told_of != null and (told_of.zone == EXILE or (which == "BINNED" and told_of.zone == GRAVEYARD)):
+				out.append(told_of)
+		return out
+	## (the card the trigger saw being drawn)
+	if which == "DRAWN":
+		var fresh: GameObject = engine.state.objects.get(int(entry.ctx.get("drawn_id", 0)))
+		return [fresh] if fresh != null and fresh.zone == EngineEnums.ZoneId.HAND else []
 	## (the cards a SHOW effect showed, PileEffects)
 	if which.begins_with("SHOWN"):
 		for id in entry.ctx.get("shown_picked" if which == "SHOWN_PICKED" else "shown", []):
 			var there: GameObject = engine.state.objects.get(int(id))
-			if there != null and there.zone == EngineEnums.ZoneId.LIBRARY:
+			if there != null and there.zone == int(entry.ctx.get("shown_zone", EngineEnums.ZoneId.LIBRARY)):
 				out.append(there)
+		return out
+	## ("face-up cards your opponents own from exile")
+	if which == "FOES_EXILED":
+		for theirs in engine.state.objects.values():
+			if theirs is GameObject and (theirs as GameObject).zone == EXILE and not (theirs as GameObject).face_down and not (theirs as GameObject).spell_copy \
+					and (theirs as GameObject).owner_id != entry.controller_id and (theirs as GameObject).definition is CardDefinition:
+				out.append(theirs)
+		return out
+	## ("each exiled card you own with a kick counter on it", "cards in exile with page counters on them")
+	if which.begins_with("MINE_WITH:") or which.begins_with("ANY_WITH:"):
+		for o in engine.state.objects.values():
+			if o is GameObject and (o as GameObject).zone == EXILE and int((o as GameObject).counters.get(which.get_slice(":", 1), 0)) > 0 \
+					and (which.begins_with("ANY") or (o as GameObject).owner_id == entry.controller_id):
+				out.append(o)
+		return out
+	## ("an exiled card an opponent owns with a void counter on it")
+	if which.begins_with("FOES_WITH:"):
+		for o in engine.state.objects.values():
+			if o is GameObject and (o as GameObject).zone == EXILE and (o as GameObject).owner_id != entry.controller_id and int((o as GameObject).counters.get(which.get_slice(":", 1), 0)) > 0:
+				out.append(o)
 		return out
 	if which in ["MILLED", "LOOKED"]:
 		for c in entry.ctx.get("milled_cards" if which == "MILLED" else "looked", []):
@@ -246,10 +294,33 @@ static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			if seen != null and engine.state.objects.get(seen.object_id) == seen and seen.zone == (GRAVEYARD if which == "MILLED" else EngineEnums.ZoneId.LIBRARY):
 				out.append(seen)
 		return out
+	## (the cards a DO_SOME effect picked, still where they were: "Target opponent chooses X cards from their hand.")
+	if which == "PICKED":
+		for id in entry.ctx.get("picked_ids", []):
+			if engine.state.objects.has(int(id)):
+				out.append(engine.state.objects[int(id)])
+		return out
+	if which == "MOVED_ONE":
+		var one: GameObject = engine.state.objects.get(int(entry.ctx.get("moved_one", 0)))
+		return [one] if one != null and one.zone == EXILE else []
+	## (the cards the ability's cost exiled: "Exile a nonland card from your hand: Put four time counters on the exiled card.")
+	if which == "PAID":
+		for pd in (entry.ctx.get("cost", {}) as Dictionary).get("exiled", []):
+			var gone: GameObject = engine.state.objects.get(int(pd))
+			if gone != null and gone.zone == EXILE:
+				out.append(gone)
+		return out
 	## (the card a cost exiled itself: "Exile ~ from your hand: ... You may cast ~ for as long as it remains exiled.")
 	if which == "SELF_NOW":
 		var me: GameObject = engine.state.objects.get(int(entry.ctx.get("self_now", 0)))
 		return [me] if me != null and me.zone == EXILE else []
+	if which == "SELF_YARD":
+		var own: GameObject = engine.state.objects.get(entry.source_id)
+		return [own] if own != null and own.zone == GRAVEYARD else []
+	## (a card named by its id: LEND_CARD)
+	if which.begins_with("ID_"):
+		var lent: GameObject = engine.state.objects.get(int(which.substr(3)))
+		return [lent] if lent != null and lent.zone == EXILE else []
 	if which.begins_with("TARGET_"):
 		var at := int(which.substr(7))
 		var t: GameObject = engine.state.objects.get(int(entry.targets[at])) if at < entry.targets.size() else null
@@ -266,9 +337,10 @@ static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				if x != null and not x.spell_copy and (ids.has(int(x.marks.get("exiled_with", 0))) or (src != null and (src.imprinted.has(oid) or src.hideaway_card == oid))):
 					out.append(x)
 		return out
-	for id in entry.ctx.get("all_exiled" if which == "ALL" else "just_exiled", []):
+	for id in entry.ctx.get("all_exiled" if which in ["ALL", "OTHERS"] else "just_exiled", []):
 		var o: GameObject = engine.state.objects.get(int(id))
-		if o != null and o.zone == EXILE and not out.has(o):
+		## (OTHERS: all of them but the last ones)
+		if o != null and o.zone == EXILE and not out.has(o) and not (which == "OTHERS" and (entry.ctx.get("just_exiled", []) as Array).has(o.object_id)):
 			out.append(o)
 	return out
 
@@ -291,6 +363,11 @@ static func _permit(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 			for k in RIDERS:
 				if p.has(k):
 					pm[k] = p[k]
+			## ("rather than paying its mana cost, where X is its mana value"; undaunted: {1} less for each opponent, CR 702.125)
+			if str(p.get("instead", "")) == "MV":
+				pm["instead"] = "{%d}" % RulesEngine.mana_value(o)
+			if str(p.get("less", "")) == "OPPONENTS":
+				pm["less"] = engine.state.players.filter(func(pl: PlayerState) -> bool: return pl.player_id != int(pid) and not pl.lost).size()
 			## ("Until your next end step, each player may play the card they exiled this way": yours, not theirs)
 			if bool(p.get("yours", false)):
 				pm["clock"] = entry.controller_id
@@ -301,9 +378,20 @@ static func _permit(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 
 ## A filter whose numbers are worked out now ({"limits": {"mv_max": <amount>}}: "with mana value X or less").
 static func _settled(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, filt: Dictionary) -> Dictionary:
-	if not filt.has("limits") and not filt.has("named_now"):
+	if filt.has("kin_of") or filt.has("not_kin_of"):
+		filt = ex._kin(engine, entry, source, filt)
+	if not filt.has("limits") and not filt.has("named_now") and not filt.has("not_named_as") and not filt.has("like_gone"):
 		return filt
 	var out := filt.duplicate()
+	## ("a nonland card with a different name than that spell")
+	if out.has("not_named_as"):
+		out.erase("not_named_as")
+		out["none"] = (out.get("none", []) as Array) + [{"name": AbilityExecutor.SearchEffects._name_meant(engine, entry, source, str(filt["not_named_as"])).to_lower()}]
+	## ("a permanent card that shares a card type with the sacrificed permanent": what it was as it left)
+	if out.has("like_gone"):
+		out.erase("like_gone")
+		var gone: Array = entry.ctx.get("paid_types", [])
+		out["type_any"] = ["artifact", "battle", "creature", "enchantment", "instant", "kindred", "land", "planeswalker", "sorcery"].filter(func(t: String) -> bool: return str(gone).to_lower().contains(t))
 	## ("with that name", "with the chosen name")
 	if out.has("named_now"):
 		var said := str(entry.ctx.get("named", source.chosen_name if source != null else ""))
@@ -335,24 +423,54 @@ static func _fits(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 
 ## "You may play lands and cast spells from among cards exiled with ~." on a permanent `pid` controls (a static ability), as a permission.
 static func _standing(engine: RulesEngine, pid: int, obj: GameObject) -> Dictionary:
-	var src: GameObject = engine.state.objects.get(int(obj.marks.get("exiled_with", 0)))
+	if obj.marks.has("exiled_with"):
+		var by := _standing_of(engine, pid, obj, engine.state.objects.get(int(obj.marks["exiled_with"])), false)
+		if not by.is_empty():
+			return by
+	## (cards known by a counter on them can be played with any such permanent)
+	if not obj.counters.is_empty():
+		for sid in engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).sources():
+			var marked := _standing_of(engine, pid, obj, engine.state.objects.get(sid), true)
+			if not marked.is_empty():
+				return marked
+	return {}
+
+
+static func _standing_of(engine: RulesEngine, pid: int, obj: GameObject, src: GameObject, by_counter: bool) -> Dictionary:
 	if src == null or src.zone != EngineEnums.ZoneId.BATTLEFIELD or not (src.definition is CardDefinition) or not (obj.definition is CardDefinition) \
-			or engine.layers.loses_abilities(engine.state, src):
+			or src.face_down or engine.layers.loses_abilities(engine.state, src):
 		return {}
 	for a in (src.definition as CardDefinition).abilities:
 		var ab := a as Ability
 		if ab == null or ab.kind != &"STATIC" or not ab.static_spec.has("play_exiled_with"):
 			continue
 		var sp: Dictionary = ab.static_spec
-		if src.controller_id != pid or not engine.layers.condition_met(engine.state, src, sp.get("condition", {})) or not Query._matches(obj, src, sp.get("filter", {})):
+		if sp.has("counter") != by_counter or (by_counter and int(obj.counters.get(str(sp["counter"]), 0)) <= 0) \
+				or (bool(sp.get("exiled_by_you", false)) and int(obj.marks.get("exiled_by", -1)) != pid):
+			continue
+		if bool(sp.get("this_turn", false)) and int(obj.marks.get("ex_turn", -1)) != engine.state.turn_number:
+			continue
+		## ("During each player's turn, that player may cast a spell from among the cards they don't own exiled with ~")
+		## ("Each player may play lands and cast spells from among cards they exiled with ~")
+		if not bool(sp.get("anyone", false)) and (src.controller_id != pid if not bool(sp.get("each_turn", false)) else engine.state.active_player_id != pid):
+			continue
+		if bool(sp.get("not_own", false)) and obj.owner_id == pid:
+			continue
+		if not engine.layers.condition_met(engine.state, src, sp.get("condition", {})) or not Query._matches(obj, src, sp.get("filter", {})):
 			continue
 		var land := (obj.definition as CardDefinition).is_land()
 		if (land and bool(sp.get("cast_only", false))) or (bool(sp.get("own", false)) and obj.owner_id != pid):
 			continue
 		var pm := {"pid": pid, "until": "SOURCE", "turn": 0, "source": src.object_id, "holder": pid}
-		for k in ["any", "flash", "free"]:
+		for k in ["any", "flash", "free", "life", "enter_with", "then"]:
 			if sp.has(k):
 				pm[k] = sp[k]
+		## ("Once each turn, you may ...": this permanent notes when it was done)
+		if bool(sp.get("once", false)):
+			var mark := "exile_play_%s" % str(ab.ability_id)
+			if int(src.marks.get(mark, -1)) == engine.state.turn_number:
+				continue
+			pm["once"] = {"of": src, "mark": mark, "turn": engine.state.turn_number}
 		return pm
 	return {}
 
@@ -361,10 +479,14 @@ static func _standing(engine: RulesEngine, pid: int, obj: GameObject) -> Diction
 static func allowed(engine: RulesEngine, pid: int, obj: GameObject) -> Dictionary:
 	if obj == null or (not obj.zone in [EXILE, GRAVEYARD] and not obj.marks.has("permits")):
 		return {}
-	var best := _standing(engine, pid, obj) if obj.zone == EXILE and obj.marks.has("exiled_with") else {}
+	var best := _standing(engine, pid, obj) if obj.zone == EXILE and (obj.marks.has("exiled_with") or not obj.counters.is_empty()) else {}
 	for raw in obj.marks.get("permits", []):
 		var pm: Dictionary = raw
-		if not obj.zone in [EXILE, GRAVEYARD] and str(pm["until"]) != "NOW":
+		## ("for as long as that card remains on top of your library": this turn)
+		if str(pm["until"]) == "TOP" and (int(pm["turn"]) != engine.state.turn_number or obj.zone != EngineEnums.ZoneId.LIBRARY
+				or int(engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, obj.owner_id).object_ids[0]) != obj.object_id):
+			continue
+		if not obj.zone in [EXILE, GRAVEYARD] and not str(pm["until"]) in ["NOW", "TOP"]:
 			continue
 		if int(pm["pid"]) != pid or not (obj.definition is CardDefinition) or (pm.has("pool") and int((pm["pool"] as Dictionary)["left"]) <= 0):
 			continue
@@ -374,6 +496,13 @@ static func allowed(engine: RulesEngine, pid: int, obj: GameObject) -> Dictionar
 			continue
 		var src: GameObject = engine.state.objects.get(int(pm["source"]))
 		if str(pm["until"]) == "SOURCE" and (src == null or src.zone != EngineEnums.ZoneId.BATTLEFIELD or src.controller_id != int(pm["holder"])):
+			continue
+		## ("for as long as ~ remains on the battlefield")
+		if str(pm["until"]) == "STAYS" and (src == null or src.zone != EngineEnums.ZoneId.BATTLEFIELD):
+			continue
+		## ("During any turn you put a lore counter on ~, you may play that card.")
+		if bool(pm.get("lore_turn", false)) and not engine.state.counters_this_turn.any(func(row: Dictionary) -> bool:
+				return int(row["obj"]) == int(pm["source"]) and str(row["name"]) == "lore" and int(row.get("by", -1)) == int(pm["pid"])):
 			continue
 		if pm.has("cond"):
 			if src == null:
@@ -391,20 +520,46 @@ static func allowed(engine: RulesEngine, pid: int, obj: GameObject) -> Dictionar
 static func used(pm: Dictionary, spell: GameObject = null) -> void:
 	if pm.has("pool"):
 		(pm["pool"] as Dictionary)["left"] = int((pm["pool"] as Dictionary)["left"]) - 1
+	if pm.has("once"):
+		(pm["once"]["of"] as GameObject).marks[pm["once"]["mark"]] = int(pm["once"]["turn"])
+	if pm.has("then") and spell != null:
+		spell.marks["cast then"] = pm
+	## ("If you cast a spell this way, that creature enters with a finality counter on it.")
+	if pm.has("enter_with") and spell != null:
+		(spell.marks.get_or_add("enter_with", []) as Array).append({"name": str(pm["enter_with"]), "n": 1})
 	var after := str(pm.get("exile_after", ""))
 	var def := spell.definition as CardDefinition if spell != null and spell.definition is CardDefinition else null
 	if after == "true" or (after == "IS" and def != null and (def.is_instant() or def.is_sorcery())):
 		spell.marks["spell goes to exile"] = true
+	elif after == "BOTTOM" and spell != null:
+		spell.marks["spell goes to bottom"] = true
+
+
+## "When you play a card this way, ...": that ability triggers (`o`: the spell, or the land that was played).
+static func and_then(engine: RulesEngine, pm: Dictionary, o: GameObject, pid: int) -> void:
+	var src: GameObject = engine.state.objects.get(int(pm.get("source", 0)))
+	var loader := IrLoader.new()
+	var made := loader.from_dict({"abilities": [(pm["then"] as Dictionary)["ability"]]})
+	if src == null:
+		## (sacrificed for it, or a spell that has long resolved: as it was, Apple of Eden)
+		src = engine.as_it_left(int(pm.get("source", 0))).get("old")
+	if src == null or made.is_empty():
+		return
+	engine.triggers._put_trigger(engine, src, made[0], {"object_id": o.object_id, "player_id": pid}, true)
 
 
 ## Every card in this player's exile (or graveyard), and those in others' they may play.
 static func in_reach(engine: RulesEngine, pid: int, zone: int = EXILE) -> Array:
 	var out: Array = []
+	## ("from among cards in graveyards", anyone's: Coram)
+	var any_yard := zone == EngineEnums.ZoneId.GRAVEYARD and KeywordRules.OwnCasts.ZoneCasts.all(engine, pid).any(func(p: Dictionary) -> bool: return bool((p["spec"] as Dictionary).get("any_yard", false)))
 	for p in engine.state.players.size():
 		var z: Zone = engine.state.zones.get_zone(zone, p)
 		for oid in (z.object_ids if z != null else []):
 			var o: GameObject = engine.state.objects.get(oid)
 			if p == pid or (engine.can_play_from_exile(pid, o) if zone == EXILE else not allowed(engine, pid, o).is_empty()):
+				out.append(oid)
+			elif (any_yard or zone == EngineEnums.ZoneId.HAND) and not KeywordRules.OwnCasts.ZoneCasts.open_for(engine, pid, o).is_empty():
 				out.append(oid)
 	return out
 
@@ -417,6 +572,9 @@ static func price(pm: Dictionary, pid: int, base: ManaCost) -> ManaCost:
 	if pm.has("extra") and (not bool(pm.get("extra_theirs", false)) or pid != int(pm["holder"])):
 		cost = cost.duplicate_cost()
 		cost.absorb(ManaCost.parse(str(pm["extra"])))
+	## ("It costs {4} less to cast this way.")
+	if pm.has("less"):
+		cost = cost.less(int(pm["less"]))
 	return cost
 
 
@@ -424,12 +582,33 @@ static func price(pm: Dictionary, pid: int, base: ManaCost) -> ManaCost:
 static func loosen(pm: Dictionary, cost: ManaCost) -> ManaCost:
 	if str(pm.get("any", "")) == "":
 		return cost
+	## ("you may spend colorless mana as though it were mana of any color": {W} is {W/C} then)
+	## ("you may spend mana from snow sources as though it were mana of any color": {W/S})
+	## ("you may spend blue mana as though it were mana of any color": {W} is {W/U})
+	const ONLY := {"COLORLESS": "C", "SNOW": "S", "WHITE": "W", "BLUE": "U", "BLACK": "B", "RED": "R", "GREEN": "G"}
+	if ONLY.has(str(pm["any"])):
+		var also := str(ONLY[str(pm["any"])])
+		var either := cost.duplicate_cost()
+		either.hybrid = either.hybrid.map(func(h: Variant) -> Array: return (h as Array) if (h as Array).has(also) else (h as Array) + [also])
+		for hue in ["w", "u", "b", "r", "g"]:
+			if hue.to_upper() == also:
+				continue
+			for _i in int(either.get(hue)):
+				either.hybrid.append([hue.to_upper(), also])
+			either.set(hue, 0)
+		return either
 	var out := ManaCost.new()
-	out.generic = cost.generic + cost.w + cost.u + cost.b + cost.r + cost.g + cost.hybrid.size()
+	out.generic = cost.generic + cost.w + cost.u + cost.b + cost.r + cost.g
+	for h in cost.hybrid:
+		if str(h).contains("P"):  ## (still payable with 2 life)
+			out.hybrid.append(h)
+		else:
+			out.generic += 1
 	if str(pm["any"]) == "TYPE":
 		out.generic += cost.colorless
 	else:
 		out.colorless = cost.colorless
+	out.snow = cost.snow
 	out.x = cost.x
 	return out
 
@@ -517,14 +696,18 @@ static func _cast_them(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 		if id == 0:
 			var open: Array = _cards(ex, engine, entry, str(p.get("cards", "IT"))).filter(func(c: GameObject) -> bool:
 				return not (done["tried"] as Array).has(c.object_id) and _can_now(engine, pid, c, bool(p.get("lands", false))) \
-					and _fits(ex, engine, entry, source, c, filt) and (c.definition as CardDefinition).cmc + int(done["mv"]) <= worth)
+					and _fits(ex, engine, entry, source, c, filt) and (c.definition as CardDefinition).cmc + int(done["mv"]) <= worth \
+					and not (done.get("owners", []) as Array).has(c.owner_id))
 			if open.is_empty():
 				return
 			open.sort_custom(func(a: GameObject, b: GameObject) -> bool: return (a.definition as CardDefinition).cmc > (b.definition as CardDefinition).cmc)
 			id = int((open[0] as GameObject).object_id)
 			if engine.interactive_seats.has(pid):
+				## (`must`: "cast the copies if able")
 				var ans := ex._ask(engine, entry, pid, "%s_%d" % [key, (done["tried"] as Array).size()], _question(open, p),
-					open.map(func(c: GameObject) -> Dictionary: return ex._card_option(engine, c.object_id)), true)
+					open.map(func(c: GameObject) -> Dictionary: return ex._card_option(engine, c.object_id)), not bool(p.get("must", false)))
+				if ans.s == "auto":
+					ans = {"s": "picked", "value": id}
 				if ans.s != "picked":
 					return
 				id = int(ans.value)
@@ -538,7 +721,12 @@ static func _cast_them(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 		(done["tried"] as Array).append(id)
 		if went == "cast":
 			done["n"] = int(done["n"]) + 1
+			## ("For each player, you may cast a card that player milled this way")
+			if bool(p.get("per_owner", false)) and card != null:
+				(done.get_or_add("owners", []) as Array).append(card.owner_id)
 			done["mv"] = int(done["mv"]) + worth_one
+			if card != null:
+				(entry.ctx.get_or_add("cast_now", []) as Array).append({"owner": card.owner_id, "mv": worth_one})
 		else:
 			ex._note(engine, pid, "%s can't be cast now." % ex._name_of(engine, id))
 
@@ -570,6 +758,9 @@ static func _cast_one(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntr
 	for k in RIDERS:
 		if p.has(k) and (k != "any" or p[k] is String):  ## (`any` alone is "any number of them" here, not "mana of any type")
 			pm[k] = p[k]
+	## ("by paying its suspend cost")
+	if str(pm.get("instead", "")) == "SUSPEND":
+		pm["instead"] = str(((o.definition as CardDefinition).kw().get("suspend", {}) as Dictionary).get("cost", "{0}"))
 	if not o.marks.has("permits"):
 		o.marks["permits"] = []
 	(o.marks["permits"] as Array).insert(0, pm)
@@ -584,22 +775,45 @@ static func _cast_one(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntr
 static func cast_asking(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, id: int, extra: Dictionary = {}, free: bool = true) -> String:
 	var obj: GameObject = engine.state.objects.get(id)
 	var def := obj.definition as CardDefinition if obj != null and obj.definition is CardDefinition else null
-	var sp: Ability = def.spell_ability() if def != null else null
+	if def != null and str(extra.get("mode", "")) == "siege":
+		def = def.back_face
+	elif def != null and def.other_half != null and str(extra.get("mode", "")) != "fuse":
+		def = def.other_half if str(extra.get("mode", "")) in KeywordRules.HALF_MODES else def.first_half()
+	var slots: Array = engine.kw.open_slots(obj, def, extra) if def != null else []
 	var more := extra.duplicate()
-	if sp != null and not sp.targets.is_empty() and engine.targeting != null and engine.interactive_seats.has(pid) and not def.mana_cost.contains("{X}"):
+	## ("Madness {X}{R}", "Miracle {X}{R}", a spell with {X} you pay for: how much, first)
+	if def != null and not more.has("x") and ((not free and _asks_x(engine, obj, def, str(extra.get("mode", "")))) or _names_x(def)):
+		var xs := engine.kw.x_choices(pid, obj, extra)
+		if xs.is_empty():
+			return "no"
+		var said := ex._ask(engine, entry, pid, "x_%d" % id, "%s: what is X?" % def.name, xs.map(func(x: int) -> Dictionary: return {"value": x, "label": "X = %d" % x, "detail": ""}))
+		if said.s == "paused":
+			return "paused"
+		more["x"] = int(said.value) if said.s == "picked" else int(xs[0])
+	if not slots.is_empty() and engine.targeting != null and engine.interactive_seats.has(pid) and not def.mana_cost.contains("{X}"):
 		var was := obj.controller_id
 		obj.controller_id = pid
-		var chosen: Variant = _targets(ex, engine, entry, pid, id, def.name, sp.targets)
+		var chosen: Variant = _targets(ex, engine, entry, pid, id, def.name, slots)
 		obj.controller_id = was
 		if chosen == null:
 			return "paused"
-		if (chosen as Array).size() < sp.targets.size():
+		if (chosen as Array).size() < slots.size():
 			return "no"
 		more["targets"] = chosen
 	return "cast" if engine.kw.cast_now(pid, id, more, free) else "no"
 
 
 ## One target for each slot, null while a person chooses; shorter than the slots when a required one has nothing legal.
+## Whether what is paid to cast it that way has an {X} in it.
+static func _asks_x(engine: RulesEngine, obj: GameObject, def: CardDefinition, mode: String) -> bool:
+	return str(engine.kw.kw_of(obj).get(mode, "")).contains("{X}") if mode != "" else def.mana_cost.contains("{X}")
+
+
+## (a number chosen as an additional cost is chosen even when the spell is free)
+static func _names_x(def: CardDefinition) -> bool:
+	return bool(KeywordRules.static_of(def, "x_named", false))
+
+
 static func _targets(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, id: int, name: String, slots: Array) -> Variant:
 	var out: Array = []
 	var stopped: Variant = null
@@ -611,8 +825,9 @@ static func _targets(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 			continue
 		var options: Array = []
 		for tid in engine.targeting.legal_ids(engine, slot, id):
-			if not out.has(int(tid)) and TargetingManager.fits_with(engine, slot, out, int(tid)):
-				options.append(ex._target_option(engine, int(tid)))
+			if not TargetingManager.taken(slot, out, int(tid)) and TargetingManager.fits_with(engine, slot, out, int(tid)):
+				options.append(int(tid))
+		options = engine.flag_first(pid, options, out, slots.slice(i + 1), id).map(func(tid: int) -> Dictionary: return ex._target_option(engine, tid))
 		if options.is_empty() and not optional:
 			return []
 		var pick := TargetingManager.NO_TARGET
@@ -632,6 +847,8 @@ static func _targets(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 
 static func _rest(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, p: Dictionary) -> void:
 	var left := _cards(ex, engine, entry, str(p.get("cards", "ALL")))
+	if p.has("filter"):
+		left = left.filter(func(c: GameObject) -> bool: return Query._matches(c, c, p["filter"]))
 	var to := str(p.get("to", "BOTTOM"))
 	if to == "BOTTOM":
 		engine.state.rng.shuffle(left)
@@ -653,6 +870,7 @@ static func _rest(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, p
 						engine.add_counters(landed, str(cn), int(put[cn]))
 					landed.tapped = landed.tapped or bool(p.get("tapped", false))
 					entry.ctx["last_moved"] = landed.object_id
+					(entry.ctx.get_or_add("landed_ids", []) as Array).append(landed.object_id)
 			_:
 				engine.put_library_bottom(o.object_id, o.owner_id)
 
@@ -677,7 +895,8 @@ static func _exile_until(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 					break
 			elif Query._matches(o, ex._ref(entry, source), filt):
 				found.append(o.object_id)
-				break
+				if found.size() >= int(p.get("n", 1)):
+					break
 	entry.ctx["last_moved"] = int(found[-1]) if not found.is_empty() else 0
 	_just(engine, entry, found)
 
@@ -694,12 +913,25 @@ static func _exile_from(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 	var go: Array = []
 	for pid in ex._players_for(engine, entry, str(p.get("who", "CONTROLLER"))):
 		var open: Array = []
-		for zn in p.get("zones", ["HAND"]):
-			for oid in engine.state.zones.get_zone(EngineEnums.ZoneId.HAND if str(zn) == "HAND" else GRAVEYARD, int(pid)).object_ids:
-				var o: GameObject = engine.state.objects.get(oid)
-				if o != null and _fits(ex, engine, entry, source, o, filt):
-					open.append(oid)
+		## (`anywhere`: "exile a card from a graveyard" - any player's, the one who does it chooses)
+		for seat in (range(engine.state.players.size()) if bool(p.get("anywhere", false)) else [int(pid)]):
+			for zn in p.get("zones", ["HAND"]):
+				for oid in engine.state.zones.get_zone(EngineEnums.ZoneId.HAND if str(zn) == "HAND" else GRAVEYARD, int(seat)).object_ids:
+					var o: GameObject = engine.state.objects.get(oid)
+					if o != null and _fits(ex, engine, entry, source, o, filt):
+						open.append(oid)
 		var n := open.size() if bool(p.get("all", false)) or bool(p.get("any", false)) else mini(open.size(), ex._value(engine, entry, source, p.get("n", 1)))
+		## ("you may exile three cards from your graveyard": three or none, CR 608.2d)
+		var whole := may and not bool(p.get("any", false)) and not bool(p.get("all", false))
+		if whole and open.size() < ex._value(engine, entry, source, p.get("n", 1)):
+			continue
+		if may and bool(p.get("all", false)):
+			var sure := ex._ask_yes_no(engine, entry, int(pid), "outall_%d_%d" % [entry.cursor, int(pid)], "Exile all of them?")
+			if sure.s == "paused":
+				return
+			if sure.s == "auto" or bool(sure.get("value", false)):
+				go.append_array(open)
+			continue
 		if bool(p.get("random", false)):
 			var kept := "outr_%d_%d" % [entry.cursor, int(pid)]
 			if not entry.ctx.has(kept):
@@ -714,6 +946,8 @@ static func _exile_from(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 		open.sort_custom(func(a: int, b: int) -> bool:
 			var ca := (engine.state.objects[a].definition as CardDefinition).cmc
 			var cb := (engine.state.objects[b].definition as CardDefinition).cmc
+			if bool(p.get("anywhere", false)) and engine.state.objects[a].owner_id != engine.state.objects[b].owner_id:
+				return engine.state.objects[b].owner_id == int(pid)
 			return ca > cb if may else ca < cb)
 		var got: Array = []
 		for i in n:
@@ -725,6 +959,8 @@ static func _exile_from(ex: AbilityExecutor, engine: RulesEngine, entry: StackEn
 			if ans.s == "declined" or (ans.s != "picked" and bool(p.get("any", false))):
 				break
 			got.append(int(ans.value) if ans.s == "picked" else int(left[0]))
+		if whole and got.size() < n:
+			continue
 		go.append_array(got)
 	for id in go:
 		var was: GameObject = engine.state.objects.get(int(id))
@@ -758,7 +994,9 @@ static func _choose(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 		_just(engine, entry, entry.ctx[kept])
 		return
 	if n >= ids.size() and not may:
+		entry.ctx["picked_ids"] = ids
 		_just(engine, entry, ids)
+		_last_chosen(source, ids)
 		return
 	var got: Array = []
 	for i in n:
@@ -772,7 +1010,15 @@ static func _choose(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 		if ans.s == "declined":
 			break
 		got.append(int(ans.value) if ans.s == "picked" else int(left[0]))
+	entry.ctx["picked_ids"] = got
 	_just(engine, entry, got)
+	_last_chosen(source, got)
+
+
+## ("~ has all activated and triggered abilities of the last chosen card.": Borrowed asks for it)
+static func _last_chosen(source: GameObject, ids: Array) -> void:
+	if source != null and not ids.is_empty():
+		source.marks["chosen_card"] = int(ids.back())
 
 
 static func _copy(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:

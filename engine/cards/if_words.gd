@@ -7,7 +7,7 @@ const COLOR_WORDS := {"white": "W", "blue": "U", "black": "B", "red": "R", "gree
 const NTH := {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
 ## Said of one thing: these words before "permanent" make a group the reader knows.
 const ONE_WORD := ["white", "blue", "black", "red", "green", "colorless", "multicolored", "monocolored", "legendary", "modified", "enchanted", "equipped", "attacking",
-	"blocking", "tapped", "untapped", "historic", "goaded", "nonbasic", "basic", "snow", "suspected"]
+	"blocking", "tapped", "untapped", "historic", "goaded", "nonbasic", "basic", "snow", "suspected", "renowned", "saddled"]
 
 
 static func _m(pattern: String, s: String) -> RegExMatch:
@@ -80,7 +80,7 @@ static func _as_it_left(r: OracleIr, t: String) -> Dictionary:
 
 
 ## Statics that say how something is played or enters: they are asked for before their permanent is there, so no condition fits them here.
-const NOT_WHILE := ["attach_only", "flash_cost", "flash_sac_cleanup", "enters_prepared", "choose_player", "enter_as_copy", "cast_from_graveyard_if", "cast_condition",
+const NOT_WHILE := ["attach_only", "flash_cost", "flash_sac_cleanup", "enters_prepared", "choose_player", "enter_as_copy", "cast_me", "cast_condition",
 	"cant_attack_block_unless", "cost_reduction_self", "cost_change_self", "cost_reduction_if_target"]
 
 
@@ -91,7 +91,7 @@ static func line(def: CardDefinition, text: String) -> Array:
 	if not s.ends_with(".") and not s.ends_with("\""):
 		s += "."
 	var bare := RegEx.create_from_string("\"[^\"]*\"").sub(s, "\"\"", true)
-	if bare.trim_suffix(".").contains(". ") or _m("(?i)\\b(?:when|whenever|at the beginning|until|pays?|this turn,)\\b", bare) != null and _m("(?i) (?:unless|if) .*\\b(?:pays?|when)\\b|\\b(?:when|whenever|at the beginning|until)\\b", bare) != null:
+	if bare.trim_suffix(".").contains(". ") or _m("(?i)\\b(?:when|whenever|at the beginning|until|pays?)\\b|\\bthis turn, ", bare) != null and _m("(?i) (?:unless|if) .*\\b(?:pays?|when)\\b|\\b(?:when|whenever|at the beginning|until)\\b", bare) != null:
 		return []
 	if _m("^[^\"]*: ", s) != null or s.contains(" — "):
 		return []
@@ -113,7 +113,7 @@ static func line(def: CardDefinition, text: String) -> Array:
 		var said := str(way[1])
 		var held := str(way[0])
 		## Who "it" is: in "As long as ~ is attacking, it ..." what was just named, in "~ has flying as long as it's modified" the subject
-		var lead := _m("(?i)^(~|(?:enchanted|equipped) (?:creature|permanent|artifact|land))(?:'s)?\\b", held if s.to_lower().begins_with("as long as ") else said)
+		var lead := _m("(?i)^(~|(?:enchanted|equipped) (?:creature|permanent|artifact|land))(?:'s)?(?![a-z])", held if s.to_lower().begins_with("as long as ") else said)
 		if lead == null and s.to_lower().begins_with("as long as "):
 			lead = _m("(?i)\\bcontrols? ((?:enchanted|equipped) (?:creature|permanent|artifact|land))$", held)
 		if lead != null:
@@ -138,10 +138,16 @@ static func line(def: CardDefinition, text: String) -> Array:
 			cond = {"not": cond}
 		said = said.left(1).to_upper() + said.substr(1)
 		var read: Array = [] if way.size() > 3 and bool(way[3]) else OracleIr.new()._read_line(def, said)
+		if read.is_empty() and said.to_lower() == "~ can't be blocked.":
+			read = [OracleIr._st({"scope": "SELF", "keywords": ["Unblockable"]})]
 		if read.is_empty() or str(read).contains("NOTE_UNREAD"):
 			read = OracleIr.CombatWords.line(def, said, true)
 		if read.is_empty():
 			read = OracleIr.RuleWords.rule(said)
+		if read.is_empty():
+			read = OracleIr.TurnWords.line(said)
+		if read.is_empty():
+			read = OracleIr.DrawWords.line(said)
 		if read.is_empty() or not OracleIr.words_known(read):
 			continue
 		var out: Array = []
@@ -243,6 +249,10 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 			return {"opp_poison_min": 1}
 		"it's your main phase":
 			return {"my_turn": true, "main_phase": true}
+		"it's a combat phase":
+			return {"step": "COMBAT"}
+		"it's your combat phase":
+			return {"my_turn": true, "step": "COMBAT"}
 		"you cast ~ during your main phase", "you cast this spell during your main phase", "you cast it during your main phase":
 			return {"mark": "main_phase_cast"}
 		"~ was bargained", "it was bargained", "this spell was bargained", "it's bargained":
@@ -279,6 +289,9 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 		return {"paid_mode": "escape"}
 	if t == "~ was foretold":
 		return {"paid_mode": "foretold"}
+	m = _m("^you (?:haven't|have not) completed (lost mine of phandelver|dungeon of the mad mage|tomb of annihilation|undercity)$", t)
+	if m != null:
+		return {"not": {"dungeon_done": m.get_string(1).to_lower()}}
 	m = _m("^you completed (\\w+) or more dungeons$", t)
 	if m != null:
 		return {"dungeons_min": OracleIr._num(m.get_string(1))}
@@ -292,6 +305,11 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 	m = _m("^you(?:'ve| have)? paid or lost (\\w+) or more \\{e\\} this turn$", t)
 	if m != null:
 		return {"fact": {"who": "YOU", "what": "energy_spent", "min": OracleIr._num(m.get_string(1))}}
+	m = _m("^you(?:'ve| have)? rolled (?:(two|three|four|five) or more dice|a (\\d+)) this turn$", t)
+	if m != null:
+		return {"fact": {"who": "YOU", "what": "dice" if m.get_string(2) == "" else "rolled_" + m.get_string(2), "min": OracleIr._num(m.get_string(1)) if m.get_string(2) == "" else 1}}
+	if _m("^you(?:'ve| have)? faced a dilemma this turn$", t) != null:
+		return {"fact": {"who": "YOU", "what": "dilemmas", "min": 1}}
 	if t == "that creature was dealt excess damage this turn":
 		return {"it_excess": true}
 	m = _m("^a creature or planeswalker (an opponent|you) controlled was dealt excess damage this turn$", t)
@@ -317,6 +335,13 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 		if dq.is_empty() or dn <= 0 or not OracleIr.words_known(dq):
 			return {}
 		return {"deaths": {"query": dq, "who": "OPPONENT" if t.contains("opponent") else "YOU", "min": dn, "other": m.get_string(1) != ""}}
+	## "a non-Zombie creature died this turn", "a creature not named ~ died this turn"
+	m = _m("^an? (?!creature died)(.+?) died this turn$", t)
+	if m != null and _m("\\b(?:you|that|it|opponent|player)\\b", m.get_string(1)) == null:
+		var own_q := r._general_query("target " + m.get_string(1))
+		if own_q.is_empty() or not OracleIr.words_known(own_q):
+			return {}
+		return {"deaths": {"query": own_q, "who": "ANY", "min": 1}}
 	## Whole zones: "your library has no cards in it", "a graveyard has twenty or more cards in it", "there are seven or more cards in exile"
 	m = _m("^(your|a) (library|graveyard|hand) has (?:(no)|(\\w+) or (more|fewer)) cards in it$", t)
 	if m != null:
@@ -390,6 +415,10 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 	m = _m("^(?:this is|it's) the (\\w+) time(?: this ability has resolved this turn)?$", t)
 	if m != null and NTH.has(m.get_string(1)) and (t.contains("resolved") or r._ability_text.to_lower().contains("time this ability has resolved this turn")):
 		return {"nth_resolve": NTH[m.get_string(1)]}
+	## "If this ability has been activated four or more times this turn, sacrifice ~ at the beginning of the next end step."
+	m = _m("^this ability has been activated (\\w+) or more times this turn$", t)
+	if m != null and OracleIr._num(m.get_string(1)) > 0:
+		return {"acts_min": OracleIr._num(m.get_string(1))}
 	## "if ~ was cast from a graveyard", "if you cast it from your hand", "if it was cast"
 	m = _m("^(?:(?:~|it|he|she|this spell) was cast|you cast (?:~|it|him|her|this spell))(?: from (a|your|anywhere other than your) (graveyard|hand)| from (exile))?$", t)
 	if m != null:
@@ -399,6 +428,24 @@ static func _about_players(r: OracleIr, t: String) -> Dictionary:
 		elif m.get_string(2) == "hand":
 			cast = {"cast_zone": "HAND"} if not m.get_string(1).begins_with("anywhere") else {"all": [{"was_cast": true}, {"not": {"cast_zone": "HAND"}}]}
 		return cast if t.contains("~") or t.contains("this spell") else r._about_it("it", cast)
+	if _m("^(?:~|this spell) wasn't cast from your hand$", t) != null:
+		return {"not": {"cast_zone": "HAND"}}
+	if _m("^~ is blocked$", t) != null:
+		return {"self_is": {"blocked": true}}
+	if _m("^you(?:'ve)? played a land this turn$", t) != null:
+		return {"played_land": true}
+	if _m("^you haven't played a land this turn$", t) != null:
+		return {"played_land": false}
+	if _m("^(?:it|~) devoured a creature$", t) != null:
+		return {"devoured": true}
+	## "When ~ dies, if it was blocked this turn, ..."
+	if _m("^it was blocked this turn$", t) != null and r._event_on == "DIES":
+		return {"left_was": {"marked_turn": "got_blocked_turn"}}
+	## "To solve — You control no suspected Skeletons."
+	m = _m("^you control no ([a-z ]+)$", t)
+	if m != null:
+		var none := OracleIr.EventWords._things(r, m.get_string(1))
+		return {} if none.is_empty() or not OracleIr.words_known(none) else {"not": {"controls": none.merged({"controller": "SOURCE_CONTROLLER"}, true), "min": 1}}
 	return {}
 
 
@@ -567,6 +614,10 @@ static func _about_things(r: OracleIr, t: String) -> Dictionary:
 		return {"exiled_with": {"values": OracleIr._num(xm.get_string(1))}} if xm != null else {}
 	if t in ["~ entered this turn", "it entered this turn"]:
 		return r._about_it(t, {"self_is": {"entered_this_turn": true}})
+	var top := _m("^(~|equipped creature|enchanted creature) has the greatest (power|toughness)(?: or is tied for (?:the )?greatest (?:power|toughness))? among creatures (on the battlefield|you control)$", t)
+	if top != null:
+		var best := {"self_is": {"most": {"stat": top.get_string(2), "among": {"type_any": ["creature"]}, "of": "ALL" if top.get_string(3) == "on the battlefield" else "SAME"}}}
+		return best if top.get_string(1) == "~" else {"host": best}
 	if t in ["~ is attacking or blocking", "~ isn't attacking or blocking", "~ is not attacking or blocking"]:
 		var busy := {"any": [{"attacking": true}, {"blocking": true}]}
 		return busy if t == "~ is attacking or blocking" else {"not": busy}
@@ -607,7 +658,9 @@ static func _about_things(r: OracleIr, t: String) -> Dictionary:
 	if _m("^(?:it's|its|it|that (?:creature|permanent|land|artifact|enchantment|token)(?:'s)?)\\b", t) != null:
 		var more := _m("^(?:it|that (?:creature|permanent)) has greater (power|toughness|power or toughness) than ~$", t)
 		if more != null:
-			return {"it_beats": Array(more.get_string(1).split(" or "))} if r._about_it("it", {"x": 1}).has("of_trigger") else {}
+			## ("that creature" is the one that entered, whatever was done to ~ since)
+			var those := t.begins_with("that ") and r._event_on == "ENTERS_BATTLEFIELD" and not r._self_it
+			return {"it_beats": Array(more.get_string(1).split(" or "))} if those or r._about_it("it", {"x": 1}).has("of_trigger") else {}
 		var q := _said(r, t)
 		if q.is_empty():
 			return {}
@@ -657,7 +710,7 @@ static func _said(r: OracleIr, t: String) -> Dictionary:
 		if m.get_string(2) != "":
 			q = r._event_subject(what, false)
 		elif what in ONE_WORD or _m("^(?:%s)(?: or (?:%s))+$" % ["|".join(PackedStringArray(COLOR_WORDS.keys())), "|".join(PackedStringArray(COLOR_WORDS.keys()))], what) != null:
-			q = r._event_subject(what + " permanent", false)
+			q = r.EventWords._things(r, what + " permanent")
 		if q.is_empty() or not OracleIr.words_known(q):
 			return {}
 		return {"NOT": q} if m.get_string(1) != "'s" else q

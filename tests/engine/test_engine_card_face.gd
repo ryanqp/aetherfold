@@ -104,3 +104,25 @@ func test_starter_deck_uses_real_cards_when_catalog_is_loaded() -> void:
 		assert_true(row2 is Dictionary and not (row2 as Dictionary).is_empty(), name2)
 
 
+
+
+## A card that hands a keyword out, or offers it as a choice, doesn't have it itself (Scryfall lists it all the same).
+func test_a_mentioned_keyword_isnt_its_own() -> void:
+	var play := preload("res://tests/engine/catalog_play.gd")
+	var only_mentioned := {
+		"Aragorn, Company Leader": ["Vigilance", "Deathtouch"],
+		"Angelic Skirmisher": ["Vigilance"],
+		"Goddric, Cloaked Reveler": ["Flying"],
+		"Grimdancer": ["Deathtouch"],
+		"Odric, Blood-Cursed": ["Lifelink", "Reach", "Indestructible"],
+	}
+	var really := {"Angelic Skirmisher": "Flying", "Goddric, Cloaked Reveler": "Haste", "Serra Angel": "Vigilance", "Baneslayer Angel": "Lifelink", "Akroma, Angel of Wrath": "Trample"}
+	var cards := play.load_db(only_mentioned.keys() + really.keys() + ["Island"])
+	for n in only_mentioned:
+		var e := play.new_game(cards, "Island")  ## (one by one: Goddric does fly once two others came in too)
+		var o: GameObject = play.put(e, cards, 0, EngineEnums.ZoneId.BATTLEFIELD, n)
+		for kw in only_mentioned[n]:
+			assert_false(e.has_keyword(o, kw), "%s: %s" % [n, kw])
+	var e2 := play.new_game(cards, "Island")
+	for n2 in really:
+		assert_true(e2.has_keyword(play.put(e2, cards, 0, EngineEnums.ZoneId.BATTLEFIELD, n2), really[n2]), n2)

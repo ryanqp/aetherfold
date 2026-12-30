@@ -62,13 +62,16 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"READ_AHEAD":
 			_read_ahead(ex, engine, entry, source, fx)
 		"GIFT":
-			_gift(engine, entry, fx)
+			_gift(ex, engine, entry, source, fx)
 			RulesEngine.Events.did(engine, entry.controller_id, "gift")
 		"SELF_SHUFFLE_ON_RESOLVE":
 			## A spell: "Shuffle ~ into its owner's library." as it finishes resolving (MagicStack); a permanent's own ability: now.
+			## (`where: BOTTOM`: "Put ~ on the bottom of its owner's library.")
 			if source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD and entry.kind != StackEntry.Kind.SPELL:
 				engine.state.zones.move(source.object_id, EngineEnums.ZoneId.LIBRARY, source.owner_id)
 				engine.shuffle_library(source.owner_id)
+			elif str(fx.params.get("where", "")) == "BOTTOM":
+				entry.ctx["bottom_self"] = true
 			else:
 				entry.ctx["shuffle_self"] = true
 		"SELF_EXILE_ON_RESOLVE":
@@ -78,12 +81,14 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				var gone: GameObject = engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
 				if gone != null:
 					entry.ctx["last_moved"] = gone.object_id
+					entry.ctx["self_now"] = gone.object_id
 			elif entry.kind != StackEntry.Kind.SPELL:
 				## "When ~ dies, target land becomes a Swamp. Exile ~.": the card in the graveyard
 				if source != null and source.zone == EngineEnums.ZoneId.GRAVEYARD:
 					var buried: GameObject = engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
 					if buried != null:
 						entry.ctx["last_moved"] = buried.object_id
+						entry.ctx["self_now"] = buried.object_id
 			else:
 				entry.ctx["exile_self"] = true
 				## "Exile ~ with three time counters on it." (MagicStack puts them on as it lands in exile)
@@ -155,6 +160,7 @@ static func _living_weapon(engine: RulesEngine, entry: StackEntry, source: GameO
 		return
 	_log_enter(engine, entry.controller_id, germ)
 	source.attached_to = germ.object_id
+	engine.executor.more_tokens(engine, entry.controller_id, def)
 
 
 # --- Behold (CR 701.4) --------------------------------------------------------------------------------
@@ -205,6 +211,7 @@ static func _clash(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				break
 	if opp < 0:
 		return
+	entry.ctx["clash_with"] = opp
 	var tops := {}
 	for pid in [me, opp]:
 		var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, pid)
@@ -281,8 +288,22 @@ static func empower(engine: RulesEngine, pid: int, walker: String, n: int) -> Ga
 ## "Put a card from your hand on the bottom (top) of your library": you choose; the rival puts back its worst card.
 static func _hand_to_library(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
 	var pid := entry.controller_id
-	var n := int(fx.params.get("n", 1))
+	var n := 0
+	## "Put the cards in your hand on the bottom of your library in any order, then draw that many cards."
+	if str(fx.params.get("n", 1)) == "ALL":
+		if not entry.ctx.has("h2l_all"):
+			entry.ctx["h2l_all"] = engine.state.zones.get_zone(EngineEnums.ZoneId.HAND, pid).object_ids.size()
+		n = int(entry.ctx["h2l_all"])
+		entry.ctx["picked_number"] = n
+	else:
+		n = int(fx.params.get("n", 1))
 	var where := str(fx.params.get("where", "bottom"))
+	## "put two cards from your hand both on top of your library or both on the bottom of your library"
+	if where == "either":
+		var at := ex._ask(engine, entry, pid, "h2l_where", "Put the cards on the top or the bottom of your library?", [{"value": "top", "label": "Top"}, {"value": "bottom", "label": "Bottom"}])
+		if at.s == "paused":
+			return
+		where = str(at.value) if at.s == "picked" else "bottom"
 	for i in n:
 		var hand: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.HAND, pid)
 		if hand == null or hand.object_ids.is_empty():
@@ -405,6 +426,7 @@ static func _ability_object(engine: RulesEngine, pid: int, text: String, called:
 	if source != null:
 		o.chosen_type = source.chosen_type
 		o.chosen_color = source.chosen_color
+		o.chosen_name = source.chosen_name
 	engine.state.objects[o.object_id] = o
 	engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).emblem_ids.append(o.object_id)
 	engine.layers.forget_grants()
@@ -413,6 +435,13 @@ static func _ability_object(engine: RulesEngine, pid: int, text: String, called:
 
 ## "Whenever a creature dies this turn, ..." (CR 603.7): a triggered ability of the one who controls this, until it ends. "~" in what it
 ## does is the card that made it (`watch_of`).
+## An ability a permanent gained for good: it works for its controller for as long as that permanent is there.
+static func watch_while(engine: RulesEngine, entry: StackEntry, source: GameObject, text: String) -> void:
+	var o := _ability_object(engine, entry.controller_id, text, "", source)
+	o.marks["watch_of"] = source.object_id
+	engine.state.watches.append({"object_id": o.object_id, "eot": false, "until_turn_of": -1, "while_here": source.object_id})
+
+
 static func _watch(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var text := str(fx.params["text"])
 	var o := _ability_object(engine, entry.controller_id, text, "", source)
@@ -421,7 +450,8 @@ static func _watch(engine: RulesEngine, entry: StackEntry, source: GameObject, f
 	if bool(fx.params.get("once", false)):
 		o.marks["watch_once"] = true
 	var next_turn := str(fx.params.get("until", "")) == "UNTIL_YOUR_NEXT_TURN"
-	engine.state.watches.append({"object_id": o.object_id, "eot": not next_turn, "until_turn_of": entry.controller_id if next_turn else -1, "text": text})
+	engine.state.watches.append({"object_id": o.object_id, "eot": not next_turn and str(fx.params.get("until", "")) != "EVER", "until_turn_of": entry.controller_id if next_turn else -1, "text": text,
+		"combat": str(fx.params.get("until", "")) == "COMBAT"})
 
 
 static func _emblem(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
@@ -443,7 +473,7 @@ static func _emblem(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -
 # --- Gift (CR 702.174) --------------------------------------------------------------------------------
 
 ## The promised gift: the opponent draws a card (gift a card) or gets the token.
-static func _gift(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
+static func _gift(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var kind := str(fx.params.get("kind", "card"))
 	for p in engine.state.players:
 		if p.player_id == entry.controller_id or p.lost:
@@ -456,6 +486,16 @@ static func _gift(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> 
 				var t: GameObject = engine.state.zones.create(p.player_id, EngineEnums.ZoneId.BATTLEFIELD, {definition = d, is_token = true, controller_id = p.player_id})
 				if t != null:
 					_log_enter(engine, p.player_id, t)
+					engine.executor.more_tokens(engine, p.player_id, d)
+			"tapped fish", "octopus":
+				var fish := kind == "tapped fish"
+				var made := AbilityEffect.new()
+				made.kind = &"CREATE_TOKEN"
+				made.params = {"spec": {"p": "1" if fish else "8", "t": "1" if fish else "8", "colors": ["U"], "subtypes": ["Fish" if fish else "Octopus"], "keywords": [], "artifact": false},
+					"count": 1, "tapped": fish, "for": "PID_%d" % p.player_id}
+				ex._apply(engine, entry, source, made)
+			"extra turn":
+				engine.state.extra_turns.insert(0, {"pid": p.player_id, "lose": false, "skip": []})
 		break
 
 
@@ -555,12 +595,7 @@ static func _put_from_hand_attacking(ex: AbilityExecutor, engine: RulesEngine, e
 		return
 	engine.land_tapped(landed)
 	if engine.state.combat is CombatState:
-		var cs := engine.state.combat as CombatState
-		cs.attacker_ids.append(landed.object_id)
-		var defender := cs.defending_player_id
-		if source != null and cs.defenders.has(source.object_id):
-			defender = int(cs.defenders[source.object_id])
-		cs.defenders[landed.object_id] = defender
+		(engine.state.combat as CombatState).join(landed.object_id, source.object_id if source != null else 0)
 
 
 ## "Return ~ to its owner's hand": Angelic Destiny from the graveyard; a resolving spell (Research the Deep: "If you win, return ~
@@ -634,6 +669,9 @@ static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int, 
 		def = spell.ctx["copy_def"]
 	if def == null:
 		def = engine.state.left_defs.get(spell.object_id) as CardDefinition
+	## "~ can't be copied." (Display of Power)
+	if def != null and def.abilities.any(func(a: Ability) -> bool: return a.kind == &"STATIC" and bool(a.static_spec.get("cant_copy", false))):
+		return null
 	var first_id := spell.object_id if spell.object_id != 0 else spell.source_id
 	var copy := StackEntry.new()
 	copy.stack_id = engine.state.next_stack_id
@@ -680,11 +718,27 @@ static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int, 
 			copy.targets.append(tid)
 			copy.target_slots.append(slot)
 	(engine.state.stack as MagicStack).push(copy)
+	_one_more_copy(engine, spell, controller)
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, controller, {object_id = spell.object_id, stack_id = copy.stack_id, copy = true})
 	if engine.triggers != null:
 		engine.triggers.on_spell_copied(engine, obj, controller, copy.stack_id)
 		RulesEngine.Events.tell(engine, "EV_COPIED", {"player": controller, "objs": [obj] if obj != null else [], "ctx": {"spell_stack_id": copy.stack_id}})
 	return copy
+
+
+## "If you would copy a spell one or more times, instead copy it that many times plus an additional time. You may choose new targets for the
+## additional copy." (Twinning Staff): once for each effect that makes copies.
+static func _one_more_copy(engine: RulesEngine, spell: StackEntry, controller: int) -> void:
+	var by: StackEntry = engine.state.acting.back() if not engine.state.acting.is_empty() else null
+	var now := "%d:%d:%d:%d" % [spell.stack_id, controller, by.stack_id if by != null else 0, by.cursor if by != null else 0]
+	if engine.state.copied_by == now:
+		return
+	var more := RulesEngine.RuleWords.standing(engine.state, "copy_more").filter(func(p: Array) -> bool: return (p[0] as GameObject).controller_id == controller).size()
+	if more == 0:
+		return
+	engine.state.copied_by = now
+	for _i in more:
+		copy_spell(engine, spell, controller)
 
 
 # --- Sagas: read ahead (CR 714.3d) --------------------------------------------------------------------
@@ -762,26 +816,34 @@ static func _tuck(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, f
 	var obj: GameObject = null
 	if bool(fx.params.get("self", false)):
 		obj = engine.state.objects.get(entry.source_id)
+	elif bool(fx.params.get("attached", false)):
+		var on: GameObject = engine.state.objects.get(entry.source_id)
+		obj = engine.state.objects.get(on.attached_to) if on != null else null
 	else:
 		var idx := int(fx.params.get("target", 0))
 		if idx < 0 or idx >= entry.targets.size() or int(entry.targets[idx]) < 0:
 			return
 		obj = engine.state.objects.get(int(entry.targets[idx]))
-	if obj == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
+	## ("When ~ dies, put it on top of its owner's library.": from the graveyard it's in by now)
+	if obj == null or obj.is_token or (obj.zone != EngineEnums.ZoneId.BATTLEFIELD and not (bool(fx.params.get("self", false)) and obj.zone == EngineEnums.ZoneId.GRAVEYARD)):
+		if obj != null and obj.is_token and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
+			engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.LIBRARY, obj.owner_id)
 		return
 	var owner := obj.owner_id
 	var where := str(fx.params.get("where", ""))
-	if where == "":
-		var ans := ex._ask(engine, entry, owner, "tuck", "Put %s on the top or the bottom of your library?" % ex._name_of(engine, obj.object_id),
-			[{"value": "top", "label": "Top of library"}, {"value": "bottom", "label": "Bottom of library"}])
+	if where in ["", "second"]:
+		var ans := ex._ask(engine, entry, owner, "tuck", "Put %s %s or on the bottom of your library?" % [ex._name_of(engine, obj.object_id), "on the top" if where == "" else "second from the top"],
+			[{"value": "top" if where == "" else "second", "label": "Top of library" if where == "" else "Second from the top"}, {"value": "bottom", "label": "Bottom of library"}])
 		if ans.s == "paused":
 			return
-		where = str(ans.value) if ans.s == "picked" else "top"
+		where = str(ans.value) if ans.s == "picked" else ("top" if where == "" else "second")
 	var moved: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.LIBRARY, owner)
-	if moved != null and where == "bottom":
+	if moved != null and where == "shuffle":
+		engine.shuffle_library(owner)
+	if moved != null and where in ["bottom", "second"]:
 		var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, owner)
 		lib.object_ids.erase(moved.object_id)
-		lib.object_ids.append(moved.object_id)
+		lib.object_ids.insert(mini(1, lib.object_ids.size()) if where == "second" else lib.object_ids.size(), moved.object_id)
 
 
 ## "Return target spell or creature to its owner's hand."

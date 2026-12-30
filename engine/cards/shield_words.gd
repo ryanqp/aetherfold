@@ -9,7 +9,7 @@ const DMG := "(combat |noncombat |)damage"
 const StackWords = preload("res://engine/cards/stack_words.gd")
 
 const PLAIN_KINDS := ["PUT_COUNTER", "REMOVE_COUNTERS", "TAKE_COUNTERS", "GAIN_LIFE", "LOSE_LIFE", "CREATE_TOKEN", "MILL", "DRAW", "DEAL_DAMAGE", "EXILE_TOP",
-	"POISON", "ADD_POISON", "RAD", "GET_RAD", "GIVE_COUNTERS", "PLAYER_COUNTERS", "DESTROY", "SHUFFLE_INTO_LIBRARY"]
+	"POISON", "ADD_POISON", "RAD", "GET_RAD", "GIVE_COUNTERS", "PLAYER_COUNTERS", "DESTROY", "SHUFFLE_INTO_LIBRARY", "GAIN_CONTROL"]
 
 ## While a sentence that comes with a prevention is read: "the damage prevented this way" is the event's amount.
 static var inside: bool = false
@@ -561,7 +561,9 @@ static func _follow(r: OracleIr, text: String, header: String, now: bool) -> Var
 		s = "remove a %s counter from %s" % [gone.get_string(1), gone.get_string(2)]
 	var had := inside
 	inside = true
-	var effects := _read(r, s, header, now, out, when)
+	## "If damage would be dealt to ~, sacrifice that many permanents instead."
+	var effects: Array = [{"kind": "SACRIFICE", "params": {"n": {"expr": "EVENT_AMOUNT"}, "query": {"permanent": true}, "who": "CONTROLLER"}}] if s.to_lower() == "sacrifice that many permanents" \
+		else _read(r, s, header, now, out, when)
 	inside = had
 	if effects.is_empty() and not out.has("ability"):
 		return null

@@ -8,14 +8,20 @@ var b: int = 0
 var r: int = 0
 var g: int = 0
 var colorless: int = 0
+## Cost side only: {S} symbols, each paid with one mana of any type that came from a snow source (CR 107.4h).
+var snow: int = 0
 ## Produced mana only: one entry per mana whose color is picked when it is made. Each entry lists the
 ## allowed colors ("W","U","B","R","G"), or ["CI"] for "a color in your commander's color identity".
 var choices: Array = []
 ## Cost side only: hybrid and Phyrexian symbols. One entry per symbol, each a list of the ways to pay it:
 ## a color letter, "2" (two generic, {2/W}) or "P" (2 life, {B/P}). Resolved to plain pips by RulesEngine.
 var hybrid: Array = []
+## Produced mana only: no two of the picked colors are the same ("Add two mana of different colors"), written {DIFF} in the mana text.
+var differ := false
 ## Cost side only: number of {X} symbols (an activated ability's X is chosen as it is activated).
 var x: int = 0
+## Cost side only: the one color X may be paid with ("Spend only black mana on X."), "" for any mana.
+var x_only := ""
 
 
 static func parse(s: String) -> ManaCost:
@@ -54,16 +60,17 @@ static func parse(s: String) -> ManaCost:
 					c.colorless += 1
 				"X":
 					c.x += 1
-				## Snow mana (CR 107.4h) is paid as one generic: the pool doesn't track which mana came from snow sources.
+				"DIFF":
+					c.differ = true
 				"S":
-					c.generic += 1
+					c.snow += 1
 				_:
 					pass
 	return c
 
 
 func cmc() -> int:
-	var n := generic + w + u + b + r + g + colorless + choices.size()
+	var n := generic + w + u + b + r + g + colorless + snow + choices.size()
 	for h in hybrid:
 		n += 2 if (h as Array).has("2") else 1
 	return n
@@ -93,8 +100,8 @@ func less(n: int, colored: String = "") -> ManaCost:
 
 
 ## This cost reduced by a whole mana cost: each colored mana takes away one of its color, or a generic one when the cost asks for none
-## (CR 118.7c).
-func minus(off: ManaCost) -> ManaCost:
+## (CR 118.7c). `only_colored`: "This effect reduces only the amount of colored mana you pay."
+func minus(off: ManaCost, only_colored: bool = false) -> ManaCost:
 	var c := duplicate_cost()
 	var spare := off.generic
 	var pips: Array = []
@@ -116,8 +123,24 @@ func minus(off: ManaCost) -> ManaCost:
 				break
 		if not hit:
 			spare += 1
-	c.generic = maxi(0, c.generic - spare)
+	if not only_colored:
+		c.generic = maxi(0, c.generic - spare)
 	return c
+
+
+## `n` more mana, for the X that was named (CR 107.3).
+## Whether each color may pay for at most one of the hybrid symbols ("No more than one mana of each color may be spent this way.")
+var apart: bool = false
+
+
+func name_x(n: int) -> void:
+	if x_only.length() > 1:
+		for i in n:
+			hybrid.append(Array(x_only.to_upper().split("")))
+	elif x_only != "":
+		set(x_only.to_lower(), int(get(x_only.to_lower())) + n)
+	else:
+		generic += n
 
 
 func is_zero() -> bool:
@@ -134,9 +157,13 @@ func absorb(other: ManaCost) -> void:
 	r += other.r
 	g += other.g
 	colorless += other.colorless
+	snow += other.snow
 	choices.append_array(other.choices)
+	differ = differ or other.differ
 	hybrid.append_array(other.hybrid)
 	x += other.x
+	if other.x_only != "":
+		x_only = other.x_only
 
 
 func to_text() -> String:
@@ -155,6 +182,8 @@ func to_text() -> String:
 		s += "{G}"
 	for _i in colorless:
 		s += "{C}"
+	for _i in snow:
+		s += "{S}"
 	return s
 
 
@@ -167,7 +196,11 @@ func duplicate_cost() -> ManaCost:
 	c.r = r
 	c.g = g
 	c.colorless = colorless
+	c.snow = snow
 	c.choices = choices.duplicate(true)
 	c.hybrid = hybrid.duplicate(true)
+	c.differ = differ
 	c.x = x
+	c.x_only = x_only
+	c.apart = apart
 	return c

@@ -214,9 +214,10 @@ static func legality_errors(
 	for entry in list.library:
 		var n := str(entry.get("name", ""))
 		var c := int(entry.get("count", 1))
-		total += c
-		copies[n] = int(copies.get(n, 0)) + c
 		var def: CardDefinition = p_db.definition_for(n)
+		if def == null or not (def.type_line == "Stickers" or def.type_line.contains("Attraction")):
+			total += c
+		copies[n] = int(copies.get(n, 0)) + c
 		if def == null:
 			errors.append("unknown card: %s" % n)
 			continue
@@ -263,6 +264,13 @@ func _deal(
 			var entry := "%s: %s" % [who, ln]
 			if not missing_cards.has(entry):
 				missing_cards.append(entry)
+			continue
+		## (an Attraction deck and sticker sheets start the game apart from the library)
+		if KeywordRules.Fair.is_attraction(def):
+			engine.state.players[player_id].attraction_names.append(def.name)
+			continue
+		if def.type_line == "Stickers":
+			engine.state.players[player_id].sheet_names.append(def.name)
 			continue
 		engine.state.zones.create(player_id, EngineEnums.ZoneId.LIBRARY, {
 			definition = def,

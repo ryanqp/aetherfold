@@ -43,7 +43,7 @@ The brief described an older layout (`USE_ENGINE`, `match_state.gd`). Those were
   legal target isn't offered (CR 601.2c, `RulesEngine._missing_required_target`).
 - Cost choices: `CostManager.choices` lists each choosing cost and its candidates; `GameAction.extra.cost_picks` carries the
   player's picks; `GameSession.cost_prompt` asks a person. The bot keeps the engine's pick.
-- Mana abilities per CR 605.1a: activated abilities whose effects are all `ADD_MANA` with no target are `MANA` abilities.
+- Mana abilities per CR 605.1a (as of 2026-09-25): no target, could add mana, not a loyalty ability, and nothing in it moves a card to or from a library (`IrLoader.is_mana_ability`).
   Auto-pay skips ones that consume cards (`_consumes_cards`); the card menu offers them by hand.
 - `you may <effect>` is wrapped in `MAY {people_only}`; a person is asked, the bot says yes.
 - Replacements (CR 614.1a, 616.1): `token_mult` (x2 / x3, creature-only, yours) and `counter_repl` (x2, +1, also counters a

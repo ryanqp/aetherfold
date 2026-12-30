@@ -35,7 +35,7 @@ static func words(r: OracleIr, phrase: String, land: bool) -> Dictionary:
 	var t := phrase.strip_edges().trim_suffix(".")
 	var adds := false
 	var tints := false
-	var m := _m("^(.+?) in addition to (?:its|their) other (?:(?:(?:card|creature|land) )?(types)|(colors)(?: and types)?)$", t)
+	var m := _m("^(.+?) in addition to (?:its|their|his|her) other (?:(?:(?:card|creature|land) )?(types)|(colors)(?: and types)?)$", t)
 	if m != null:
 		t = m.get_string(1)
 		adds = true
@@ -404,11 +404,22 @@ static func _said(r: OracleIr, text: String, land: bool) -> Dictionary:
 				return {}
 			out["keywords"] = (out["keywords"] as Array) + kws
 			continue
+		elif low == "has no abilities":
+			out["lose_all"] = true
+			continue
+		elif low.begins_with("has ") and not low.contains("base ") and not (r._keywords(pt.substr(4)) as Array).is_empty():
+			## ("It has flying and is an Angel in addition to its other types.")
+			out["keywords"] = (out["keywords"] as Array) + (r._keywords(pt.substr(4)) as Array)
+			continue
 		elif low.begins_with("has "):
-			now = clause(r, pt, "")
+			now = clause(r, pt.replace("base power and base toughness", "base power and toughness"), "")
 			now.erase("scope")
 		elif low in ["becomes the basic land type of your choice", "becomes a basic land type of your choice"]:
 			now = {"land_set": ["PICK"]}
+		elif low == "becomes the basic land type of your choice in addition to its other types":
+			now = {"land_add": ["PICK"]}
+		elif low == "becomes the creature type of your choice":
+			now = {"creature_set": ["PICK"]}
 		elif low == "becomes the color of your choice":
 			now = {"color_set": ["PICK"]}
 		elif low == "becomes the color or colors of your choice":

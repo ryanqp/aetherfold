@@ -17,9 +17,12 @@ const PLAIN := [
 	["can't be blocked by more than one creature", ["Can't be blocked by more than one creature"]],
 	["can't be blocked by creatures with (?:greater power|power greater than (?:its|~'s) power)", ["Can't be blocked by creatures with greater power"]],
 	["can't be blocked unless all creatures defending player controls block it", ["Can't be blocked unless every creature blocks it"]],
-	["can't attack you(?: or (?:planeswalkers|permanents) you control)?", ["Can't attack you"]],
+	["can't attack you", ["Can't attack you"]],
+	["can't attack you or (?:planeswalkers|permanents) you control", ["Can't attack you or your planeswalkers"]],
+	["can't attack planeswalkers you control", ["Can't attack your planeswalkers"]],
 	["can't attack you or block creatures you control", ["Can't attack you", "Can't block creatures you control"]],
-	["can't attack its owner(?: or planeswalkers its owner controls)?", ["Can't attack its owner"]],
+	["can't attack its owner", ["Can't attack its owner"]],
+	["can't attack its owner or planeswalkers its owner controls", ["Can't attack its owner or their planeswalkers"]],
 	["can't attack alone", ["Can't attack alone"]],
 	["can't block alone", ["Can't block alone"]],
 	["can't attack or block alone", ["Can't attack alone", "Can't block alone"]],
@@ -29,6 +32,8 @@ const PLAIN := [
 	["attacks?(?: each (?:combat|turn))? if able", ["Must attack"]],
 	["attacks? or blocks? each (?:combat|turn) if able", ["Must attack or block"]],
 	["can attack as though (?:it|they) didn't have defender", ["Can attack despite defender"]],
+	["can attack as though (?:it|they) had haste", ["Can attack as though it had haste"]],
+	["can assign (?:its|their) combat damage as though (?:it|they) weren't blocked", ["Can assign damage as though unblocked"]],
 	["assigns? combat damage equal to (?:its|their) toughness rather than (?:its|their) power", ["Deals combat damage by toughness"]],
 	["assigns? no combat damage", ["Assigns no combat damage"]],
 	["can block any number of creatures", ["Can block any number of creatures"]],
@@ -39,6 +44,17 @@ const PLAIN := [
 	["can't become untapped", ["Can't become untapped"]],
 	["can't have counters put on (?:it|them)", ["Can't have counters put on it"]],
 	["(?:is|are) goaded", ["Goaded"]],
+	["can't block creatures with power greater than (?:~'s|its|their) power", ["Can't block stronger creatures"]],
+	["can't attack a player it has already attacked this turn", ["Can't attack the same player twice"]],
+	["can't be equipped", ["Can't be equipped"]],
+	["can't be enchanted", ["Can't be enchanted"]],
+	["can't be enchanted by other auras", ["Can't be enchanted by other Auras"]],
+	["can't be equipped or enchanted|can't be enchanted or equipped", ["Can't be equipped", "Can't be enchanted"]],
+	["can't be turned face up", ["Can't be turned face up"]],
+	["can block as though (?:it|they) were untapped", ["Can block while tapped"]],
+	["must be blocked by two or more creatures if able", ["Must be blocked by two or more"]],
+	["can't phase out", ["Can't phase out"]],
+	["must be blocked by exactly one creature if able", ["Must be blocked", "Can't be blocked by more than one creature"]],
 	["can't attack, block, or crew vehicles", ["Can't attack", "Can't block", "Can't crew"]],
 	["can't crew vehicles", ["Can't crew"]],
 	["can't attack, block, or transform", ["Can't attack", "Can't block", "Can't transform"]],
@@ -47,7 +63,7 @@ const PLAIN := [
 ]
 
 ## Where a rule's words begin in a sentence.
-const START := "(?:(?:is|are) goaded|(?:doesn't|don't) untap during (?:your|its|their)|assigns? no combat damage|can't be blocked|can't attack|can't block|can't be sacrificed|can't become untapped|can't have counters|can't be the target of|must be blocked|blocks? (?:each|this)|attacks? (?:each|this)|attacks? or blocks? each|can block|can attack (?:this turn )?as though|can only attack alone|assigns? combat damage equal)"
+const START := "(?:(?:is|are) goaded|(?:doesn't|don't) untap during (?:your|its|their)|assigns? no combat damage|can be blocked as though|can't be blocked|can't attack|can't block|can't be sacrificed|can't become untapped|can't have counters|can't be the target of|can't be equipped|can't be enchanted|can't be turned face up|must be blocked|blocks? (?:each|this)|attacks? (?:each|this)|attacks? or blocks? each|can block|can attack (?:this turn )?as though|can only attack alone|can assign (?:its|their) combat|assigns? combat damage equal)"
 
 const COLORS := {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
 
@@ -94,7 +110,7 @@ static func _price(words: String) -> String:
 			x = OracleIr.new()._amount_phrase(amount.get_string(2))
 			if x == null or (x is Dictionary and (x as Dictionary).is_empty()):
 				return ""
-	w = RegEx.create_from_string("(?i) for each (?:of (?:those creatures|them)|(?:attacking |blocking )?creatures? they control(?: that's (?:attacking|blocking)(?: you| it)?(?: or (?:a )?planeswalkers? you control)?)?|attacking creature|blocking creature)$").sub(w, "")
+	w = RegEx.create_from_string("(?i) for each (?:of (?:those creatures|them)|(?:attacking |blocking )?creatures? they control(?: that's (?:attacking|blocking)(?: you| it| a planeswalker you control)?(?: or (?:a )?planeswalkers? you control)?)?|attacking creature|blocking creature)$").sub(w, "")
 	if _m("^\\{x\\}$", w) != null:
 		if x is String:
 			return "{1} " + str(x)
@@ -123,12 +139,12 @@ static func _many(one: String) -> String:
 
 static func _one_rule(p: String) -> Array:
 	## "can't attack you unless their controller pays {2} for each creature they control that's attacking you"
-	var toll := _m("^can't (attack or block|attack|block|be blocked)( you(?: or planeswalkers you control)?| creatures .+?)? unless (?:its controller|their controller|you|defending player|that player|they) pays? (.+)$", p)
+	var toll := _m("^can't (attack or block|attack|block|be blocked)( you(?: or planeswalkers you control)?| planeswalkers you control| creatures .+?)? unless (?:its controller|their controller|you|defending player|that player|they) pays? (.+)$", p)
 	if toll != null:
 		var price := _price(toll.get_string(3))
-		var whom := RegEx.create_from_string("(?i)^( you) or .+$").sub(toll.get_string(2).to_lower(), "$1")
+		var whom := toll.get_string(2).to_lower().replace(" you or planeswalkers you control", " you or your planeswalkers").replace(" planeswalkers you control", " your planeswalkers")
 		var acts: Array = toll.get_string(1).to_lower().split(" or ")
-		if price == "" or (whom.begins_with(" creatures") and (acts != ["block"] or group(_no_side(whom.strip_edges())).is_empty())) or (whom == " you" and acts != ["attack"]):
+		if price == "" or (whom.begins_with(" creatures") and (acts != ["block"] or group(_no_side(whom.strip_edges())).is_empty())) or (whom.begins_with(" you") and acts != ["attack"]):
 			return []
 		return acts.map(func(a: String) -> String: return "Can %s%s only for %s" % [a, whom, price])
 	## "can't attack unless at least two other creatures attack", "... unless a creature with greater power also attacks"
@@ -141,6 +157,10 @@ static func _one_rule(p: String) -> Array:
 	for pair in PLAIN:
 		if _m("^(?:%s)$" % str(pair[0]), p) != null:
 			return (pair[1] as Array).duplicate()
+	## "Creatures with islandwalk can be blocked as though they didn't have islandwalk." (Undertow)
+	var seen := _m("^can be blocked as though (?:it|they) didn't have (land|plains|island|swamp|mountain|forest)walk$", p)
+	if seen != null:
+		return ["Can be blocked despite %swalk" % seen.get_string(1).to_lower()]
 	var m := _m("^can block an additional (?:([a-z-]+) )?creatures?(?: each combat)?$", p)
 	if m != null:
 		var n := 1 if m.get_string(1) == "" else (99 if m.get_string(1) == "ninety-nine" else _num(m.get_string(1)))
@@ -149,6 +169,16 @@ static func _one_rule(p: String) -> Array:
 	if m != null:
 		var need := _num(m.get_string(1))
 		return ["Can't be blocked except by %d or more creatures" % need] if need > 0 else []
+	## "can block Dragons as though it had reach"
+	m = _m("^can block (.+?) as though (?:it|they) had reach$", p)
+	if m != null:
+		return ["Can block as though reach " + m.get_string(1)] if not group(m.get_string(1)).is_empty() else []
+	## "can't attack unless you sacrifice two Islands", "... unless their controller sacrifices a land of their choice for each green creature
+	## they control that's attacking"
+	m = _m("^can't attack unless (?:you|its controller|their controller) sacrifices? (an?|two|three|four) (.+?)(?: of their choice)?(?: for each .+? they control that's attacking)?$", p)
+	if m != null:
+		var of := m.get_string(2) if m.get_string(2).ends_with("s") else m.get_string(2) + "s"
+		return ["Can attack only by sacrificing %d %s" % [_num(m.get_string(1)) if not m.get_string(1).to_lower() in ["a", "an"] else 1, of]] if not group(of).is_empty() else []
 	m = _m("^must be blocked by (an?) ([a-z' -]+) if able$", p)
 	if m != null:
 		return ["Must be blocked by %s %s" % [m.get_string(1), m.get_string(2)]] if not group(m.get_string(2) + "s").is_empty() else []
@@ -180,7 +210,15 @@ static func group(who: String) -> Dictionary:
 	if _groups.has(p):
 		return _groups[p]
 	var out := {}
-	if not (p.contains(" and/or ") or (p.contains(", ") and p.contains(" and "))):
+	if p == "creatures that don't have a name":
+		## (only what's face down has none, CR 708.2a)
+		out = {"type": "creature", "face_down": true}
+	elif p.ends_with(" the monarch controls"):
+		var theirs := group(p.trim_suffix(" the monarch controls"))
+		if not theirs.is_empty():
+			out = theirs.duplicate(true)
+			out["of_monarch"] = true
+	elif not (p.contains(" and/or ") or (p.contains(", ") and p.contains(" and "))):
 		out = OracleIr.new()._event_subject(p, false)
 		if not out.is_empty() and not OracleIr.words_known(out):
 			out = {}
@@ -250,18 +288,50 @@ static func parse(kw: String) -> Dictionary:
 			out = {"one_blocker": true}
 		"Can't be blocked by creatures with greater power":
 			out = {"not_by_stronger": true}
+		"Can't block stronger creatures":
+			out = {"wont_block_stronger": true}
+		"Can't attack the same player twice":
+			out = {"no_attack_again": true}
+		"Can't be equipped":
+			out = {"no_equip": true}
+		"Can't be enchanted":
+			out = {"no_enchant": "ANY"}
+		"Can't be enchanted by other Auras":
+			out = {"no_enchant": "OTHERS"}
+		"Can't become enchanted":
+			out = {"no_new_enchant": true}
+		"Can't change hands":
+			out = {"no_steal": true}
+		"Can't be turned face up":
+			out = {"no_turn_up": true}
+		"Can block while tapped":
+			out = {"block_tapped": true}
 		"Can't be blocked unless every creature blocks it":
 			out = {"all_block": true}
 		"Can't attack its owner":
 			out = {"no_attack_owner": true}
+		"Can't attack its owner or their planeswalkers":
+			out = {"no_attack_owner": true, "reach": "BOTH"}
 		"Can't attack alone", "Can only attack alone", "Can't block alone":
 			out = {{"Can't attack alone": "not_lone_attacker", "Can only attack alone": "lone_attacker", "Can't block alone": "not_lone_blocker"}[kw]: true}
 		"Must be blocked":
 			out = {"must_be_blocked": {}}
+		"Must be blocked by two or more":
+			out = {"block_crowd": 2}
+		"Can't phase out":
+			out = {"no_phase": true}
 		"Must block", "Must attack", "Must attack or block":
 			out = {"must": kw.substr(5)}
 		"Can attack despite defender":
 			out = {"ignores_defender": true}
+		"Can attack as though it had haste":
+			out = {"as_haste": true}  ## (RulesEngine._legal_attacker_ids asks for the word)
+		"Can assign damage as though unblocked", "Assigns damage as though unblocked":
+			out = {"past_blockers": true}  ## (RulesEngine._assigns_as_unblocked asks for the word)
+		"May strike a creature unblocked":
+			out = {"strikes_creature": true}  ## (RulesEngine._combat_damage_prepare asks for the word)
+		"Can't block creatures with power at least its toughness":
+			out = {"wont_block_tougher": true}
 		"Deals combat damage by toughness":
 			out = {"by_toughness": true}
 		"Assigns no combat damage":
@@ -270,6 +340,9 @@ static func parse(kw: String) -> Dictionary:
 			out = {"more_blocks": 99}
 		"Can block creatures with shadow", "Can block creatures with landwalk":
 			out = {"blocks_despite": kw.get_slice(" with ", 1)}
+		"Can be blocked despite landwalk", "Can be blocked despite plainswalk", "Can be blocked despite islandwalk", "Can be blocked despite swampwalk", \
+				"Can be blocked despite mountainwalk", "Can be blocked despite forestwalk":
+			out = {"walk_off": kw.get_slice(" despite ", 1).trim_suffix("walk")}
 		"Can't be sacrificed":
 			out = {"no_sacrifice": true}
 		"Must be blocked by all":
@@ -282,18 +355,40 @@ static func parse(kw: String) -> Dictionary:
 			out = {"no_counters": true}
 		"Can't crew":
 			out = {"no_crew": true}
+		## ("attacks a player other than you if able": with two seats there is no one else, CR 508.1d)
+		"Attacks others":
+			out = {"others": true}
 		"Can't transform":
 			out = {"no_transform": true}
 		_:
 			var m := _m("^Can block (\\d+) more$", kw)
 			if m != null:
 				out = {"more_blocks": int(m.get_string(1))}
+			m = _m("^Can block as though reach (.+)$", kw)
+			if m != null:
+				out = {"reach_for": group(m.get_string(1))}
+			m = _m("^Must be blocked by all (.+)$", kw)
+			if m != null:
+				out = {"lure_by": group(m.get_string(1))}
+			m = _m("^Can attack only by returning (\\d+) (.+)$", kw)
+			if m != null:
+				out = {"toll": {"on": "attack", "seat": -1, "mana": "", "life": 0, "per": "", "query": {}, "sac": {"n": int(m.get_string(1)), "q": group(m.get_string(2)), "back": true}}}
+			m = _m("^Can (attack|block) only by tapping (\\d+) (.+)$", kw)
+			if m != null:
+				out = {"toll": {"on": m.get_string(1).to_lower(), "seat": -1, "mana": "", "life": 0, "per": "", "query": {}, "sac": {"n": int(m.get_string(2)), "q": group(m.get_string(3)), "tap": true}}}
+			m = _m("^Can attack only by sacrificing (\\d+) (.+)$", kw)
+			if m != null:
+				out = {"toll": {"on": "attack", "seat": -1, "mana": "", "life": 0, "per": "", "query": {}, "sac": {"n": int(m.get_string(1)), "q": group(m.get_string(2))}}}
 			if out.is_empty():
-				m = _m("^Can (attack|block|be blocked)(?: seat (\\d+)| (creatures .+?))? only for (\\S+?|\\d+ life)(?: per (?:(\\S+) )?(counter))?$", kw)
+				var reach := "BOTH" if kw.contains(" or its planeswalkers only ") else ("WALKERS" if kw.contains(" planeswalkers of seat ") else "")
+				m = _m("^Can (attack|block|be blocked)(?: seat (\\d+)| (creatures .+?))? only for (\\S+?|\\d+ life)(?: per (?:(\\S+) )?(counter))?$",
+					kw.replace(" or its planeswalkers only ", " only ").replace(" planeswalkers of seat ", " seat "))
 				if m != null:
 					var toll := {"on": {"attack": "attack", "block": "block", "be blocked": "blocked"}[m.get_string(1).to_lower()], "seat": -1 if m.get_string(2) == "" else int(m.get_string(2)),
 						"mana": "" if m.get_string(4).ends_with(" life") else m.get_string(4), "life": int(m.get_string(4)) if m.get_string(4).ends_with(" life") else 0,
 						"per": "" if m.get_string(6) == "" else ("*" if m.get_string(5) == "" else m.get_string(5)), "query": {}}
+					if reach != "":
+						toll["reach"] = reach
 					if m.get_string(3) != "":
 						toll["query"] = (parse("Can't block " + m.get_string(3)) as Dictionary).get("wont_block", {})
 					if m.get_string(3) == "" or not (toll["query"] as Dictionary).is_empty():
@@ -308,13 +403,20 @@ static func parse(kw: String) -> Dictionary:
 				if m != null:
 					out = {"min_blockers": int(m.get_string(1))}
 			if out.is_empty():
-				m = _m("^Must attack seat (\\d+)$", kw)
+				m = _m("^Must attack seat (\\d+)( or its planeswalkers)?$", kw)
 				if m != null:
 					out = {"must": "attack", "at": int(m.get_string(1))}
+					if m.get_string(2) != "":
+						out["reach"] = "BOTH"
 			if out.is_empty():
-				m = _m("^Can't attack seat (\\d+)$", kw)
+				m = _m("^Can't attack (\\S+) planeswalkers of seat (\\d+)$", kw)
 				if m != null:
-					out = {"no_attack_seat": int(m.get_string(1))}
+					out = {"no_attack_seat": int(m.get_string(2)), "reach": "WALKERS", "walker": m.get_string(1)}
+				m = _m("^Can't attack (planeswalkers of )?seat (\\d+)( or its planeswalkers)?$", kw)
+				if m != null:
+					out = {"no_attack_seat": int(m.get_string(2))}
+					if m.get_string(1) + m.get_string(3) != "":
+						out["reach"] = "WALKERS" if m.get_string(1) != "" else "BOTH"
 			if out.is_empty():
 				m = _m("^Must be blocked by an? (.+)$", kw)
 				if m != null:
@@ -339,7 +441,10 @@ static func parse(kw: String) -> Dictionary:
 
 ## A rule given by something `seat` controls: "you" in it is that player.
 static func settle(kw: String, seat: int, src: GameObject = null) -> String:
-	var s := kw.replace("Can't attack you", "Can't attack seat %d" % seat).replace("Can attack you ", "Can attack seat %d " % seat)
+	var s := kw.replace(" attack your planeswalkers", " attack planeswalkers of seat %d" % seat).replace(" or your planeswalkers", " or its planeswalkers")
+	## "... can't attack Jaces you control"
+	s = RegEx.create_from_string("^Can't attack your ([A-Z][a-z]+) planeswalkers$").sub(s, "Can't attack $1 planeswalkers of seat %d" % seat)
+	s = s.replace("Can't attack you", "Can't attack seat %d" % seat).replace("Can attack you ", "Can attack seat %d " % seat)
 	## (a price that counts something: what it is now)
 	var counted := s.find("{X}=")
 	if counted >= 0:
@@ -347,6 +452,11 @@ static func settle(kw: String, seat: int, src: GameObject = null) -> String:
 		var n := int(gs.zones.amount_fn.call(src, JSON.parse_string(s.substr(counted + 4)))) if gs != null and gs.zones.amount_fn.is_valid() else 0
 		s = s.left(counted) + "{%d}" % maxi(0, n)
 	s = RegEx.create_from_string(" you control(?=$| only for )").sub(s, " seat %d controls" % seat)
+	## "All creatures attack enchanted creature's controller each combat if able.", "... attack enchanted player ..."
+	if s.begins_with("Must attack enchanted "):
+		var on: GameObject = (src.game.get_ref() as GameState).objects.get(src.attached_to) if src != null and src.game != null and src.game.get_ref() != null else null
+		var foe := on.controller_id if on != null and s.ends_with("'s controller") else (TargetingManager.decode_player(src.attached_to) if src != null and s.ends_with(" player") else -1)
+		return "Must attack seat %d" % foe if foe >= 0 else ""
 	return s if s.begins_with("Can't be the target of ") else RegEx.create_from_string(" your opponents control$").sub(s, " not seat %d controls" % seat)
 
 
@@ -364,7 +474,9 @@ static func printed(def: CardDefinition) -> Array:
 
 static func line_rules(line: String) -> Array:
 	var m := _m("^(?:~|this token|this creature) (" + START + ".*)\\.$", line.strip_edges())
-	if m == null or m.get_string(1).contains(" as long as ") or m.get_string(1).contains(" this turn") or m.get_string(1).contains(". ") or m.get_string(1).contains("{X}"):
+	if m == null or m.get_string(1).contains(" as long as ") or m.get_string(1).contains(". ") or m.get_string(1).contains("{X}"):
+		return []
+	if m.get_string(1).contains(" this turn") and not m.get_string(1).ends_with("already attacked this turn"):
 		return []
 	return rules(m.get_string(1))
 
@@ -429,7 +541,8 @@ static func line(def: CardDefinition, text: String, asked: bool = false) -> Arra
 		var out: Array = _swapped(read, by, count)
 		if int(count.get("n", 0)) == read.size():
 			return out
-	return []
+	## ("~ can't attack unless you control another artifact": the half before the condition, IfWords)
+	return [OracleIr._st({"scope": "SELF", "keywords": by})] if asked and who == "~" and lead == "" else []
 
 
 ## A sentence of an effect: "Target creature can't be blocked this turn except by Walls.", "It gets +2/+2 until end of turn and must be blocked

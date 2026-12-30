@@ -487,7 +487,7 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
   plus_counters}` ("You may have ~ enter as a copy of any creature on the battlefield[, except ...]", CR 707.2 / 614.1c). The copy
   is made as it enters (`ZoneManager._enter_as_copy`, so the copied card's enter triggers fire); a person picks the permanent as
   the spell resolves (`enter_copy` decision), the bot takes the highest mana value. `GameObject.printed_def` keeps the card's own
-  definition while it's a copy, so it's itself again in any other zone (also for `BECOME_COPY`). "Enters with N counters" lines
+  definition while it's a copy, so it's itself again in any other zone. "Enters with N counters" lines
   are no longer triggers: abilities marked `trigger.enters_with` run as the permanent enters (CR 614.1c), so a 0/0 survives and
   Torpor Orb / Panharmonicon don't touch them (`TriggerManager._apply_enters_with`). Also `SKIP_TURN` ("you skip your next turn",
   `PlayerState.turns_to_skip`), "Creatures don't untap during their controllers' untap steps", "Prevent all damage that would be
@@ -803,6 +803,190 @@ Batches 10 and 11 (`test_engine_oracle_batch10.gd`, `batch11.gd`):
 - "You may X. If you do, Y": when X can turn out to do nothing (`OracleIr.CAN_FAIL`), Y waits for `did_link` (it really happened), not for the
   yes. `PAY_OPTIONAL.opt_cost` takes `or` for "sacrifice an artifact or discard a card".
 
+### Added in the second half of December 2026
+
+Each helper file says in its header which kinds, keys and words are its own; this is the map.
+
+- **Copies** (`cards/copy_words.gd`, `CardEffects._copy_permanent`, `AbilityExecutor._copy_model`): `COPY_PERMANENT {<who>, of, choose, duration, except}`.
+  `of` is a target's number or a word also used by `CREATE_TOKEN.copy_of`: `SELF`, `HOST`, `TRIGGER_OBJECT`, `PAID`, `SACRIFICED`, `CARD` (just exiled),
+  `CARD_WITH` (exiled with ~), `MOVED`, `SHOWN` (just revealed), `CHOSEN` (+ `choose: {query}`). `duration`: nothing (for good), `END_OF_TURN`,
+  `UNTIL_YOUR_NEXT_TURN` or a `Lasting` spec (`{while: ATTACHED}`, `{while: MODEL_TAPPED}`, `{until: END_STEP}`). `except` keys come from
+  `OracleIr._copy_exceptions`, among them `name: "~"`, `this_ability`, `keep_colors`, `base_pt`, `rules`. `BECOME_COPY` is gone: it kept the name of
+  what became the copy, which Mirage Mirror doesn't.
+- **Entering as a copy**: static `enter_as_copy {query, zone: GRAVEYARD|EXILE, cond, max_mv, enters_with: [{name, n, type|yours}], own_abilities, ...exceptions}`.
+- **Rooms** (`keywords/rooms.gd`): `DOOR` effects, half cards, "when you unlock this door". A Room can't be turned face down yet.
+- **Turn rules** (`cards/turn_words.gd`, `turn/turn_rules.gd`): `SKIP`, `HOLD_TAPPED`, `UNTAP_PICK`, `ATTACK_NEXT`, `FREEZE {n|each, duration}`, `END_TURN {combat}`,
+  `EXTRA_TURN {skip}`; statics `skip_step`, `untap_limit`, `untap_kind`, `untap_others`, `no_extra_turns`.
+- **Drawing and searching** (`cards/draw_words.gd`, `replacement/draw_rules.gd`): statics `draw_limit`, `draw_rule`, `no_search`, `search_top`; effects `DRAW_RULE`,
+  `NO_SEARCH`, `SHOW_DRAWN`, `DISCARD_SHOWN`.
+- **Dice, coins, votes** (`cards/dice_words.gd`, `abilities/dice_effects.gd`): `ROLL_DIE`, `ROLL_AGAIN`, `FLIP_COIN`, `VOTE` and their results as amounts and conditions; seats
+  `AGREED`, `DISAGREED`, `NO_VOTES`, `BLED_n`.
+- **Casting from odd places** (`costs/own_casts.gd`, `costs/zone_casts.gd`, `cards/zone_words.gd`): static `cast_me` / `zone_play`, effect `ZONE_PLAY`, and
+  `SPELL_RIDER {rider: {then: [effects]}}`: what happens to the permanent a spell becomes ("Whenever you cast a Dragon spell, it gains haste": the spell, never the
+  permanent with the ability).
+- **What happened this turn** (`cards/tally_words.gd`, `triggers/turn_log.gd`): amount `{expr: TURN, of: ...}`, conditions with `{amount, n_min, n_max}`; `memo` works an
+  amount out once per ability, and "if A, B. If A, C" asks A once.
+- **Costs that change** (`cards/cost_words.gd`, `costs/cost_changes.gd`): static `cost_change`; `COST_NOW` is "the next spell you cast this turn costs ...".
+- **Snow mana**: `{S}` in a cost takes mana from a snow source (CR 107.4h); amount `SNOW_SPENT`, condition `spent_snow`.
+- **Comma lists** (`cards/list_words.gd`): "A, B, then C" is read part by part with the same subject and the same "if". `SEEK` with `zones: ["HAND", "GRAVEYARD"]`
+  is "put a creature card from your hand or graveyard onto the battlefield"; `EXILE_TOP {counters: {name: n}}` marks the cards.
+- **Shuffling away**: `SHUFFLE_IN {parts: [{zone, filter, n, must}], who}` and the amount `SHUFFLED_IN`; `TUCK {where: "second"}`; seat `SOURCE_OWNER` ("~'s owner").
+- A `SPELL_CAST` trigger's `filter` knows only its own keys (`controller`, `types`, `nth`, `from_zone`, `from_hand`, `aim`, `targets_query` ...): anything else about the
+  spell goes in `filter.query`.
+- Chapter names ("I — Gungnir — Destroy ...") and flavour labels in front of a line are dropped before it is read.
+- **Mana for one purpose** (`cards/mana_words.gd`, CR 106.6): restriction `{spend_only: spec}` on a mana ability, or `spend_only` on an `ADD_MANA`. A spec with
+  `uses: [use]` can only pay for one of them: `{cast: query, from, not_own, has_kw, mode, no_x}`, `{ability: query, kw}`, `{act: turn_up|foretell|unlock|cumulative}`,
+  `{cost_has: "X"|"C"}` (`RulesEngine._use_fits`). `{any_use: true, then: {on: use, ability: {...}, now}}` is "when you spend this mana to cast ..., ..."
+  (`RulesEngine._mana_did`). Mana that can't be spent on just anything can only be made while paying for something it fits.
+- **Offers** (`cards/offer_words.gd`): "any player may ...", "you may pay {2}{R} any number of times" (`PAY_ANY`, the number is `PAID_BY`), "recruit", "one or more target ...".
+  `BALANCE` is "each player ... the same number of ... as the player who has the fewest". `AS_PLAYERS {first}` stops at the first player who does it.
+- **What a cost used up**: tally key `cost`. "If a Saproling was sacrificed this way", "the power of the creature tapped this way" on an activated ability or a spell with an
+  additional cost ask `entry.ctx.tally_cost` (`MoreEffects.moved`), which holds what was sacrificed, exiled, discarded, returned or tapped as it last was.
+- Query keys `typed` (has a creature type at all) and `no_abilities` (true: none, a permanent also counts what it was given; false: at least one).
+- Amount `COMMANDER_CASTS {this: true}`: only the commander the ability is about. Tally stats `same color` / `same card type`: how many share the most common one.
+- `SPELL_RIDER {rider: {ask: true}}` puts what follows on the stack (riot) instead of just doing it.
+- "You may have ~ assign its combat damage as though it weren't blocked" is the rule `Can assign damage as though unblocked` (`cards/combat_words.gd`), so it can be given.
+
+### Added in the last stretch of December 2026
+
+- **Attacking planeswalkers and battles** (`combat/attack_targets.gd`, `cards/attack_words.gd`, CR 508.1b, 310): `DECLARE_ATTACKERS` takes
+  `extra.at: {attacker id: planeswalker or battle id}`. `CombatState.defenders` is still the *defending player*; `CombatState.attacked` says what is really
+  attacked, so ask `AttackTargets.player_of / attacks / thing`, not `defender_of`, when a rule is about the player being attacked.
+  - Triggers: `walkers: true` ("... you or a planeswalker you control"), `at_type: PLANESWALKER | BATTLE`, `or_to: PLANESWALKER | BATTLE` on combat damage to a player.
+    Without them a trigger is about the player alone. `EV_ATTACK` is told once for all attackers and once for each thing attacked (`at`, `at_type` ask for the second).
+  - Rules: `Can't attack you`, `Can't attack you or your planeswalkers`, `Can attack your planeswalkers only for {1}`; `most_fighters.reach: BOTH`, `at: SELF`.
+  - `DEAL_DAMAGE {who: "ATTACKED"}` hits whatever the trigger's creature attacks. Query `attacks` + `walkers`; `attacks: SAME`. Conditions `attacked_a`, `you_defend`.
+  - A battle enters with `CardDefinition.defense` counters; a Siege with none left triggers `DEFEATED` (exile it, cast its back face: cast mode `siege`).
+- **Choices as a permanent enters** (`cards/chosen_words.gd`, `abilities/choose_effects.gd`): `CHOOSE_AS`. Looking back at them: condition `chosen_word`, query keys
+  `mv_parity: "$chosen"`, `chosen_number`, `subtype / name / color: "$chosen"`, scope `CHOSEN`, token spec `colors / subtypes: ["$chosen"]`.
+- **What players have** (`cards/ward_words.gd`, `keywords/player_wards.gd`): static `player_has`, effect `PLAYER_GAINS`.
+- **Abilities and mana borrowed from elsewhere** (`keywords/borrowed.gd`, `mana/loose_mana.gd`): statics `borrow` and `loose`.
+- **Rules without a shape of their own** (`cards/fixed_words.gd`, `rare_words.gd`): statics `no_legend_rule`, `hands_shown`, `most_fighters`, `regenerates`, `cant_copy`, `no_cycling`,
+  `no_phase_in`, `keeps_damage`, `proliferates`, `cant_enter`, `no_counters`, `no_grave_targets`, `life_gain_loses`, `life_gain_draw`, `peek`, `top_shown`, `enters_under`, `attack_along`,
+  `one_attacks`, `extra_land_who`, `spells_have`, `all_wither`, `scry_draws`, `surveil_more`, `no_attack_after_cast`, `rad_heals`, `split_second_if`, `ward_x`, `aims_tapped`,
+  `uncast_exiled`, `fast_acts`, `sorcery_only`, `stuns_stay`, `crew_toughness`, `cant_win`, `foes_cant_lose`.
+- **Keywords given with a price or text** (`cards/grant_words.gd`): `grant_kw` (crew, ninjutsu, disturb ...), `grant_text`. A quoted *static* ability can only use
+  `OracleIr.HANDED_KEYS`.
+- **One-off effects**: `RareEffects`, `SpareEffects`, `ExtraEffects`; each file's header lists its kinds and params.
+- **Rewording before reading**: `ExtraWords.TEXT_SAME` works on the whole card's text (`OracleIr.normalize`), `MoreWords.LINE_SAME` on one line. A row may only say the same thing in
+  other words; if it changes what a player may do, it's wrong.
+- **Alternative prices**: static `zone_play` with a price, own casts with `paid_mode: own_cast | alt_cost`, `flash_if {x_max | targets | teamwork}`, `x_most`.
+- **Things that look at the turn or the past**: `foe_attacked_last_turn`, `played_land`, `marked_turn: dealt_turn | blocked_turn`, `entered_since_yours`, `lost_life_turn`, `nth_cast`.
+- **Amounts**: `TARGET_COLORS`, `TWO_TO_X`, `POWER_TIMES_X`, `PLAYERS_OUT`, `PLAYERS_LEFT`, `CONVOKED`, `SPELL_TARGETS`, `ATTACKING_YOU {walkers}`; a limit on a target may
+  look at the target itself: `limits: {power_max: {expr, "its": "GRAVEYARD"}}`.
+- **Text changes** (CR 612): `CHANGE_TEXT` (needs `RulesEngine.cards`).
+- **Random picks**: `PICK_OBJECT {random}`, `ONE_AT_RANDOM`, slot key `random`.
+- **Foretold cards** are face down in exile whatever put them there; only their owner may look (`looker`).
+- **Helpers asked one after another** (each header says what it reads or does): `Late`, `Tail`, `Fair`, `Far`, `Edge`, `Rim`, `Hem`, `Nook`, `Brim` `*_words.gd` in `cards/`, and the
+  `*_effects.gd` next to the executor. `HemWords` asks `NookWords`, which asks `BrimWords`; the effects and the amounts go the same way (`HemEffects.value` is what
+  `AbilityExecutor._value` asks about an `expr` it doesn't know; one that nobody knows is reported with `push_error`).
+- **Choose some, the rest goes**: `KEEP_SOME {picks | n | total | by_power | greatest, who, yours, up_to, then}` (Cataclysm, Slaughter the Strong, Celestial Judgment);
+  `SPLIT_UP {who, query, then}` for piles on the battlefield. One permanent can be the pick for two kinds (an artifact creature).
+- **Tokens that come as something else**: static `tokens_into {of, token | spec}` ("that many 4/4 Angel tokens are created instead"), applied in `ZoneManager.create`, so it holds
+  for every way a token is made. `tokens_too` is for "those tokens plus ...", `token_mult` for "twice that many".
+- **As it was when the spell was cast**: amount `AT_CAST {of}`. **What a search or a `PLAY_*` effect put onto the battlefield**: query `landed`. **What a `DO_SOME {act: PICK}` picked**: query `picked`,
+  `cards: PICKED`.
+- A target slot with `chosen` isn't a target: something picks it as the ability resolves (`PICK_OBJECT`, `PICK_PLAYER`). `picker` says who chooses a target that isn't yours to choose.
+- More statics: `counters_taken`, `life_from_library`, `through_hexproof`, `no_attack_idle`, `soaks`, `cast_me {flash, parts}`.
+- **The helpers after `Brim`**: `Crest`, `Dune`, `Mire`, `Lark`, `Wren` (`*_words.gd` / `*_effects.gd`), each asked by the one before it. Every kind they carry out is listed with its
+  params in the header of the effects file; that list is the reference, this page only names the traps:
+  - An effect param may not be called what a *gate* is called (`IrLoader.GATE_KEYS`: `onto`, `tally`, `hurt`, `tells`, `if_...`): the executor acts on those for every kind.
+  - `AS_PLAYERS {do: [...]}`: an inner effect the *player* does needs `as_seat: true`, one you do because of them doesn't ("that player creates a token" / "you create a token").
+  - A query only knows the keys `Query` asks for; an unknown one matches everything. For the permanent something is attached to it's `is_host` / `not_host` (in effect params: `attached`).
+  - `MINUS` is never less than 0: "a is no more than b" is `{"done": {"expr": "MINUS", "of": [a, b]}, "min": 0, "max": 0}`.
+  - `if_target_matches` is `{"target": slot, "query": {...}}`, not a bare query.
+  - "Draw two. If more than four, draw three instead" must ask before the first draw: put the bigger condition first.
+- **What leaves together** (CR 603.10a): see `CLAUDE.md`. A trigger's event carries the object as it was (`old`), and a permanent that left in the same batch still sees the others go.
+- **Mana abilities** (CR 605.1a as of 2026-09-25): no target, could add mana, not a loyalty ability, and neither cost nor effect moves a card to or from a library
+  (`IrLoader.is_mana_ability`). What else such an ability may do is `IrLoader.MANA_RIDERS`; "Activate only as an instant" is the restriction `AS_INSTANT`.
+- **Colors made by hand**: `extra.color` is a list (`["R"]`); a person who made none yet is asked.
+- **Halves** (adventure, split, aftermath, omen): each half has its own targets, X, price and speed (`KeywordRules.cast_face`, `RulesEngine.show_half`); fuse and splice add their
+  targets after the first part's (`cast_slots`).
+- **After `Wren`**: `Finch`, `Robin`, `Swift`, `Tern`, `Plover`, `Heron`, then `Ibis` (same rules, same place for the list of kinds). What they share is in `cards/reading.gd` (finding a target, a condition or an
+  effect in words) and `abilities/doing.gd` (asking a player to pick, doing another effect); `Swift` and everything after it extend those two files, so a new helper starts from there.
+- **Token swaps** (Esix, Divine Visitation with a choice): static `token_swap {first: TURN | YOURS, host + on, pick, specs}`, asked before the effect makes its tokens
+  (`SwiftEffects.before`). `tokens_into` is for swaps nobody chooses.
+- **Damage that is dealt all the same but brings something with it**: `shield` / `SHIELD` with `passes: true` (Eye for an Eye).
+- **A size that keeps changing**: `PUMP {base_pt: [p, t], live: true}` works both numbers out again whenever they're asked.
+- **Detained**, turned to stone ...: `PUMP {keywords: ["Can't activate abilities"]}`; `RulesEngine.activation_locked` asks for it, mana abilities included.
+- **Flagbearers**: static `flagbearer`; `RulesEngine.flag_first` narrows the targets somebody may choose while casting or activating (triggers don't ask it).
+- **Who divides combat damage**: `RulesEngine._divider` (the defending player with a banding blocker or the static `guard_assigns`).
+- **A condition about the event's object** (`of_trigger`) is asked by the ability's own permanent: "if it entered from your graveyard" is *your* graveyard.
+- **A copy of a card isn't a card** (CR 707.10): query `nontoken` leaves spell copies out too, which is how "whenever a player casts a card" is read.
+- **"If the additional cost was paid"** is the condition `cost_paid`; `extra_paid` is only for waterbend.
+- **Costs in words** (`SACRIFICE`, `TAP_PERMANENTS`, `RETURN_OWN`): `CostManager._cost_ways` reads "artifact or another creature", "red or white creature", "other creatures",
+  "creature of the chosen type"; `CostManager.words_fine` says whether it can. What it can't goes to `AbilityCosts.read` ("a creature and a Swamp", "three artifact tokens with
+  different names"), and a cost neither reads leaves the line unread: it could never be paid.
+- **Tokens leave nothing behind**: `zones.move` and `zones.sacrifice` give null for a token. Ask `zones.gave_up(id)` whether it's gone.
+- **Counters** always go through `RulesEngine.add_counters` (permanents) or `give_player_counters` (players), or doublers and "whenever counters are put on" miss them.
+- **The card a stack entry is about** is `AbilityExecutor._own(engine, entry)`: `state.objects.get(entry.source_id)` is null for a spell.
+- **No mana cost isn't {0}** (CR 118.6): `KeywordRules.unpriced`; such a card needs suspend, an alternative cost or "without paying its mana cost".
+- **Who the bot aims at**: `TargetingManager.effects_hostile`. A new kind that's good for its target belongs in `KIND` (permanents) or `SEAT_KIND` (players).
+- **Mana of a permanent's own colors**: `{OWN_SELF}`; the other marks are listed at `RulesEngine.own_marks`.
+- **Who pays (CR 602.2a)**: whoever uses an ability, also one of somebody else's permanent. In `CostManager` that's `_pid(obj)`, never `obj.controller_id`; `RulesEngine.cost_choices`
+  takes the player as its last argument.
+- **Restrictions about who and when**: `NO_STACK` (a special action, CR 116.2d: Leonin Arbiter's {2}), `{"host_seat": true}` (only the enchanted permanent's controller),
+  `{"only_seat": n}`. A cost part with `mv_sum` must add up in mana value (Fabrication Foundry).
+- **Targets**: slot key `still` (the ability resolves even when the target is gone), PLAYER query `active` (whose turn it is).
+- **Overload** runs the spell's effects once for each object, each time from the effects as they were printed (`_resolve_overload`): what a step adds or counts is gone by the next.
+- **Damage both ways that isn't a fight**: `FIGHT` with `quiet`.
+- **Permits**: `land_tapped` (the land comes in tapped), `less`, `CAST_EXILED` with `must` (a person can't say no); `COUNTER_SPELL` with `exile_if` (a query);
+  `RETURN_FROM_GRAVEYARD` with `under_of` (a player word); `ZONE_PLAY` specs with `yard_of` and `any`.
+- **A spell that would do nothing** is never counted as read: `CardDatabase._face_lines` leaves its last line unread when no `SPELL` ability with effects came out of it.
+- **Text a card leaves behind** (`WATCH`, `EMBLEM`) must be readable all by itself: check with `OracleIr.emblem_reads(text)`. Quoted text goes in as printed (`_big` in `reading.gd`);
+  `OracleIr._cap` lower-cases the rest, and "{t}" isn't a tap symbol.
+- **Effects run inside another effect** (`_do` in `doing.gd`): the executor only counts what they moved once the *whole* effect is done, so `just_moved`, "the card exiled this way" and
+  `created` find nothing in between. Use `_made_since(engine, from, zone)` (ids) or `_exile_tops` (exiles the top cards and lets the next effect know them).
+- **`_worth` isn't mana value**: it's how much the bot wants a card. Amounts printed on a card use `RulesEngine.mana_value`.
+- **"When you do" after something optional**: `OracleIr._reflexive` ties the reflexive ability to the choice before it; an ability written by hand needs `if_link` for the same reason.
+- **Cards from somebody else's hand** (Sen Triplets): `ZONE_PLAY` spec with `hand_of` (a player word). That hand is shown, its cards are offered and cast like your own.
+- **Which cards**: `CAST_EXILED` / `PERMIT` know `EVENT` (what the trigger saw going to exile) and `BINNED` (what was just discarded, wherever it went); triggers about moved cards know
+  `by_me` ("a spell or ability you control"), and `EVENT_OWNER` is the player whose card it was.
+- **How long**: a lasting effect with `{while: "WORN"}` ends when that Aura or Equipment comes off, `PHASE_OUT` with `held: "TAPPED"` when ~ untaps or leaves.
+- **Coming in**: `PUT_FROM_HAND` with `raids` (a query: such cards enter tapped and attacking), `RETURN_MOVED` with `tapped_on` / `counters_on` (only what fits comes back tapped / with counters).
+- **Copy exceptions**: `snow`, `drop_keywords`, `if_creature {...}` (only when what's copied is a creature).
+- **Counted this turn**: `{"expr": "TURN", "of": "PLAYERS", "did": "LANDED"}` (lands that came in under a player's control), the fact `took_off_<counter>` (counters that player's permanents lost).
+- **Costs by mana symbols**: a cost part with `pips: "B"` adds up the black symbols of what you pay with (Baron Helmut Zemo).
+- **Keywords in plain words**: "Can't become enchanted" refuses new Auras only, "Can't change hands" stops anyone else from gaining control (Guardian Beast).
+- **What a card has and what it only mentions**: Scryfall's keyword list also names what a card hands out ("creatures you control gain vigilance") or offers as a choice. A
+  single-faced card has an evergreen keyword only when it stands in a keyword line of its text (`CardDefinition.BARE`, `_plainly`).
+- **Choices "as ~ is turned face up"** (`AS_TURNED_UP`): a person's are asked right away without using the stack (`KeywordRules.turned_up`, `RulesEngine.do_at_once`, ctx `at_once`), and
+  priority goes back to whoever had it.
+- **One effect done for several targets** gets a link of its own for each (`<link>_t<n>`); `any_link` tells the plain link when any of them worked, for "when you do ... this way".
+- **Coming back later**: a row in `state.delayed` needs `step` as a word ("END") and `step_index` as a number. `HOMEWARD` (ctx `homeward`) sends a resolving spell to exile and back to hand.
+- **Tolls for entering**: static `enter_toll {act: SACRIFICE | DISCARD | EXILE_GY, n, query, may}`; with `each_with` the permanent gets those counters for what was given.
+- **Casts from exile that a permanent allows for good**: `ZoneCasts` spec with zone `MY_EXILE` (your exiled cards), `spell_kinds: true` (one of each type).
+- **Players who lose more**: statics `foes_lose_double`, `host_loses_double` (`RulesEngine.life_to_lose`); damage: marks `sure_hurt` (can't be prevented this turn), `next_doubled`.
+- **What is asked about something that's gone**: `RulesEngine.as_it_left(id)`; `SELF_COUNTERS` uses it by itself. A target's "mana value X or less" is asked through the ability's source, and
+  through a stand-in (`AbilityExecutor._stand_in`) when that has left.
+- **Tokens attached to a player**: `CREATE_TOKEN` with `attach_to: {"target": n}` where that slot holds a player (Selenia's Curse).
+- **"Return another target card" when something died**: `other: true` on a graveyard query leaves out ~ and the card the trigger is about.
+- **Cards told as one sentence** (`Kite`, asked last): a card whose text only makes sense as a whole is a *row* in `cards/kite_rows.gd` or `cards/linnet_rows.gd`:
+  `[printed sentences with $1..$9, one plain sentence, effects, targets]`. `KiteWords` swaps the printed sentences for the plain one (that's what the menus show) and `_fill` puts in the
+  numbers (`"$1"`), words (`"$w1"`), subtypes (`"$k1"`) and target slots (`"#0"`). The plain sentence must hold no ": ", not start with "If" and not end in "if ...". Rows are about
+  wording, never about a card's name. Their effects are in `abilities/kite_effects.gd`, `linnet_effects.gd` (libraries, piles, secret numbers, luck) and `siskin_effects.gd`
+  (battlefield and combat), each with its kinds in its header.
+- **A shield needs a `to`**: `SHIELD` without one covers nothing. "All damage" is `"to": {"object": {}, "player": "ANY"}`.
+- **`SHOW` with `found`** keeps the cards as a tally and answers `if_link` with the same name.
+- **"X or less"**: a condition `{"done": amount, "max": n}` holds for 0 as well (a token's mana value); without `max` the default `min` is 1.
+- **"One or more creatures deal combat damage"** (`once_per_damage`) is one trigger for the whole batch: its amount is the total, and its targets are chosen for that.
+- **"As ~ transforms"** (`TRANSFORMED` with `at_once`) is done by `KeywordRules.does_at_once` alone; it never becomes a trigger.
+- **Face down** (CR 708.2): nothing printed on the card counts, but what other things give it does (`LayerManager.abilities_for`).
+- **Casting off someone else's library** (Xanathar): `ZONE_PLAY` spec with `top_of` (a player word); `RulesEngine.tops_lent`. With `dearer` a spell costs that much more.
+- **More on permits**: `until: "STAYS"` (for as long as ~ stays on the battlefield), `less: "OPPONENTS"` (undaunted), `instead: "MV"` ({X} rather than the mana cost, X being its mana value).
+- **Fewer triggers**: `only_when {first_of: [queries]}` ("your first creature, instant or sorcery spell this turn"); it doesn't count the thing itself.
+- **Draws replaced by a card's cycling**: static `draw_rule` with `cycled` (a query for the cycled card).
+- **"Mana value less than that"** is `limits {mv_below: amount}`, not `mv_max` of one less: with 0 there is nothing lesser.
+- **What the bot exiles**: with a `CAST_EXILED` or `PERMIT` later in the same effect list it exiles its best card, otherwise its worst.
+- **`Dipper` and `Merlin`** are asked after Kite, in the same two forms: rows (`dipper_rows.gd`, `merlin_rows.gd`) and whole lines (`dipper_lines.gd`, `merlin_lines.gd`; a line that is only a
+  static goes in the table `SAID`). Their effects are in `dipper_effects.gd` and `merlin_effects.gd`, kinds and statics in the header.
+- **"Other than ~"** in a query is `other: true`. An unknown query key matches everything, silently.
+- **Amounts in a loss of life** are dictionaries too: half a player's life is `{"expr": "HALF_LIFE_UP"}`.
+- **"Not attacking or blocking"** is `in_combat: false`; a type something has from its printed line only is asked with `not_printed`.
+- **X that costs no {X}** ("As an additional cost to cast ~, exile X cards"): static `x_named`, with `x_most` for its limit.
+- **A debt** ("... unless they pay {1} before their next upkeep"): `DEBT {who, cost, effects}` puts something the player can click beside their commander, and `state.delayed` holds what happens otherwise.
+- **Every setting must be read by something**: `IrLoader` only checks that a key is allowed. A key nothing asks for is silently ignored, so take it out of the list when you stop using it.
+
 ## 6c. Effects in `engine/abilities/card_effects.gd`
 
-Effect kinds added for cards that need more than the basic list: `MODAL` (choose N modes at resolution; `choose`, `repeat`, `both_if_commander`, `any_up_to`, `modes`), `POWER_DAMAGE_EACH`, `CAST_FREE_FROM_HAND` (`max_mv`), `PAY_OPTIONAL` (+ `if_link` gate on later effects), `GRANT_FLASH`, `GAIN_KEYWORD_CHOICE`, `BECOME_COPY`, `EXILE_CARD`, `GRAVEYARD_EXILED_WITH`, `REVEAL_TOP_CAST_FREE`, `EXILE_TOP_EACH_CAST_FREE`, `RIOT`. Value expressions also include `X`, `GREATEST_POWER` and `TARGET_POWER`. New gates: `if_link`, `if_exiled_creature`, `if_exiled_noncreature`, `if_trigger_subtype`. Rules read straight from Oracle text (no IR): "can't be countered" (`RulesEngine.cant_be_countered`), riot, Wayta's doubled damage triggers, Temple Altisaur's damage prevention, finality counters (`ZoneManager.move`).
+Effect kinds added for cards that need more than the basic list: `MODAL` (choose N modes at resolution; `choose`, `repeat`, `both_if_commander`, `any_up_to`, `modes`), `POWER_DAMAGE_EACH`, `CAST_FREE_FROM_HAND` (`max_mv`), `PAY_OPTIONAL` (+ `if_link` gate on later effects), `GRANT_FLASH`, `GAIN_KEYWORD_CHOICE`, `COPY_PERMANENT`, `EXILE_CARD`, `GRAVEYARD_EXILED_WITH`, `REVEAL_TOP_CAST_FREE`, `EXILE_TOP_EACH_CAST_FREE`, `RIOT`. Value expressions also include `X`, `GREATEST_POWER` and `TARGET_POWER`. New gates: `if_link`, `if_exiled_creature`, `if_exiled_noncreature`, `if_trigger_subtype`. Rules read straight from Oracle text (no IR): "can't be countered" (`RulesEngine.cant_be_countered`), riot, Wayta's doubled damage triggers, Temple Altisaur's damage prevention, finality counters (`ZoneManager.move`).

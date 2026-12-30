@@ -5,15 +5,17 @@ extends RefCounted
 ##
 ## A part: {"kind", "n", "query", "text"} and what its kind needs.
 ##   cards       sacrifice / discard / exile (a permanent) / exile_gy / exile_hand / return / tap / untap / reveal / hand_top / gy_bottom /
-##               process (to its owner's graveyard from exile) / exiled_with (the same, for a card ~ exiled)
+##               process (to its owner's graveyard from exile) / exiled_with (the same, for a card ~ exiled) /
+##               material (exile permanents you control and/or cards in your graveyard: craft, CR 702.167; `yard_only`)
 ##   n           a number, "X" (named as it's activated), "any" (any number), "some" (one or more), "upto" (up to `max`), "all"
 ##   counters    uncounter: `name` ("" = any kind), `from` self / one (a permanent of yours) / among; counter: -1/-1 counters on a creature
 ##   ~ itself    exile_self / return_self / bottom_self (they go once the ability is on the stack), exert, unattach;
 ##               discard_self / reveal_self / exile_self_hand (activated from the hand); yard_self (from the graveyard to the library)
-##   others      mill / exile_top / exile_top_gy / energy / life / evidence / tap_host / sac_host / giver (`act`: sacrifice, unattach, exile
+##   others      mill / exile_top / exile_top_gy / energy / life / evidence / roll (`sides`: a die) / tap_host / sac_host / giver (`act`: sacrifice, unattach, exile
 ##               or tap the permanent `id` that gave the ability)
 ## Flags: `other` (not ~), `mv_x` (each has mana value X), `random`, `share` ("subtype", "color", "name", "no_name": what the cards have in
-## common), `yard` ("ANY", "SAME": from any graveyard, a single one), `power` (tap any number with that much total power).
+## common), `yard` ("ANY", "SAME": from any graveyard, a single one), `power` (tap any number with that much total power), `mv_sum` (any
+## number, and X is their total mana value).
 ##
 ## What was paid is kept for the effects: the ability's ctx has `cost` {n, power, toughness, mv}, `amount` (how many: "that many") and the
 ## exiled cards ("the exiled card").
@@ -27,11 +29,12 @@ const LIB := EngineEnums.ZoneId.LIBRARY
 const EX := EngineEnums.ZoneId.EXILE
 
 const NUM := "(any number of|one or more|up to three|a|an|another|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fifteen|twenty|fifty|x|all|\\d+)"
-const CARD_KINDS := ["sacrifice", "discard", "exile", "exile_gy", "exile_hand", "return", "tap", "untap", "reveal", "hand_top", "gy_bottom", "process", "exiled_with"]
+const CARD_KINDS := ["sacrifice", "discard", "exile", "exile_gy", "exile_hand", "return", "tap", "untap", "reveal", "hand_top", "gy_bottom", "process", "exiled_with", "material", "unhitch", "exile_spell"]
 ## ~ goes away as these are paid, after the ability is on the stack.
 const LEAVES := ["exile_self", "return_self", "bottom_self", "discard_self", "exile_self_hand", "yard_self"]
 const FROM_HAND := ["discard_self", "reveal_self", "exile_self_hand"]
 const COUNTED := ["X", "any", "some", "upto"]
+const Siskin := preload("res://engine/abilities/siskin_effects.gd")
 
 
 static func _m(pattern: String, s: String) -> RegExMatch:
@@ -51,6 +54,11 @@ static func read(text: String) -> Array:
 	var m := _m("^pay (\\d+) life or (" + CastCosts.MANA + ")$", p)
 	if m != null:
 		return [[{"kind": "life", "n": int(m.get_string(1)), "text": "pay %s life" % m.get_string(1)}], [{"kind": "mana", "cost": m.get_string(2).to_upper()}]]
+	## "Sacrifice an artifact or discard a nonland card"
+	m = _m("^(sacrifice .+?) or (discard .+)$", p)
+	if m != null:
+		var two := [_parts(m.get_string(1)), _parts(m.get_string(2))]
+		return two if not two.any(func(w: Array) -> bool: return w.is_empty()) else []
 	var parts := _parts(p)
 	return [parts] if not parts.is_empty() else []
 
@@ -106,6 +114,9 @@ static func _one(p: String) -> Dictionary:
 	var m := _m("^(sacrifice|unattach|exile|tap) @(\\d*)$", p)
 	if m != null:
 		return {"kind": "giver", "act": m.get_string(1), "id": int(m.get_string(2)), "text": p}
+	## "Unattach an Equipment from ~" (that stays on the battlefield)
+	if p == "unattach an equipment from ~":
+		return {"kind": "unhitch", "n": 1, "query": {"subtype": "Equipment"}, "attached": true, "text": p}
 	m = _m("^tap enchanted (?:creature|land|artifact|permanent)$", p)
 	if m != null:
 		return {"kind": "tap_host", "text": p}
@@ -123,6 +134,9 @@ static func _one(p: String) -> Dictionary:
 		return {"kind": "energy", "n": _count(m.get_string(1)), "text": p}
 	if p == "pay x life":
 		return {"kind": "life", "n": "X", "text": p}
+	m = _m("^roll a d(\\d+)$", p)
+	if m != null:
+		return {"kind": "roll", "sides": int(m.get_string(1)), "text": p}
 	if p == "pay half your life, rounded up":
 		return {"kind": "life", "n": "half", "text": p}
 	m = _m("^pay (\\d+) life for each ([a-z0-9+/-]+) counter on ~$", p)
@@ -149,6 +163,14 @@ static func _one(p: String) -> Dictionary:
 
 ## "Remove X storage counters from ~", "Remove a counter from a creature you control", "Remove two +1/+1 counters from among creatures you control"
 static func _counters(p: String) -> Dictionary:
+	## "Remove a +1/+1 counter or a charge counter from a permanent you control"
+	var either := _m("^(remove an? )([a-z0-9+/-]+) counter or an? ([a-z0-9+/-]+) (counter from .+)$", p)
+	if either != null:
+		var one := _counters(either.get_string(1) + either.get_string(2) + " " + either.get_string(4))
+		if not one.is_empty():
+			one["name"] = either.get_string(2) + "|" + either.get_string(3)
+			one["text"] = p
+		return one
 	var m := _m("^remove " + NUM + " (?:([a-z0-9+/-]+) )?counters? from (.+)$", p)
 	if m == null:
 		return {}
@@ -163,6 +185,9 @@ static func _counters(p: String) -> Dictionary:
 		out["from"] = "self"
 		out["id"] = int(gv.get_string(1))
 		return out
+	## "Remove a time counter from a permanent you control or suspended card you own"
+	if from == "a permanent you control or suspended card you own":
+		return out.merged({"from": "one", "query": {"permanent": true}, "suspended": true})
 	var am := _m("^among (other )?(.+?) you control$", from)
 	var one := _m("^(an?|another) (.+?) you control$", from)
 	if am == null and one == null:
@@ -197,6 +222,21 @@ static func _noun(text: String) -> Variant:
 static func _cards(p: String) -> Dictionary:
 	if p == "discard your hand" or p == "reveal your hand":
 		return {"kind": p.get_slice(" ", 0), "n": "all", "query": {}, "text": p}
+	## "Exile one or more other artifacts you control with total mana value X"
+	var heap := _m("^(exile|sacrifice) one or more (other )?([a-z ]+?)s you control with total mana value x$", p)
+	if heap != null:
+		var of: Variant = _noun(heap.get_string(3))
+		if not of is Dictionary:
+			return {}
+		return {"kind": heap.get_string(1), "n": "mv", "mv_sum": true, "query": of, "text": p}.merged({"other": true} if heap.get_string(2) != "" else {})
+	## "Discard a legendary card with the same name as a legendary permanent you control"
+	var twin := _m("^discard an? (?:([a-z ]+) )?card with the same name as (an? .+)$", p)
+	if twin != null:
+		var kind: Variant = OracleIr.new()._card_filter(twin.get_string(1)) if twin.get_string(1) != "" else {}
+		var like: Variant = OracleIr.new()._namesake(twin.get_string(2))
+		if not kind is Dictionary or not OracleIr.words_known(kind) or like == null:
+			return {}
+		return {"kind": "discard", "n": 1, "query": (kind as Dictionary).merged({"named_like": like}), "text": p}
 	## "Discard a land card or Shrine card", "Discard a Mountain card or a red card"
 	var m := _m("^discard an? ([a-z' -]+?) card or (?:an? )?([a-z' -]+?) card$", p)
 	if m != null:
@@ -213,6 +253,11 @@ static func _cards(p: String) -> Dictionary:
 			return {}
 		var kind: String = {"discard": "discard", "reveal": "reveal", "exile": "exile_hand", "put": "hand_top"}[verb]
 		return _card_part(p, kind, m.get_string(2), m.get_string(3), m.get_string(4) + m.get_string(6), m.get_string(7) != "")
+	## "Exile any number of black cards from your graveyard with fifteen or more black mana symbols among their mana costs"
+	m = _m("^exile any number of (white|blue|black|red|green) cards from your graveyard with (\\w+) or more \\1 mana symbols among their mana costs$", p)
+	if m != null and OracleIr._num(m.get_string(2)) > 0:
+		var hue := str(OracleIr.COLOR_LETTERS[m.get_string(1)])
+		return {"kind": "exile_gy", "n": "power", "power": OracleIr._num(m.get_string(2)), "pips": hue, "query": {"color": hue}, "text": p}
 	## From graveyards
 	m = _m("^(exile|put) " + NUM + " (?:([a-z' ,~-]+?) )?cards?( with mana value x| named ~)? from (your graveyard|a graveyard|a single graveyard)( on the bottom of your library)?$", p)
 	if m != null:
@@ -229,9 +274,19 @@ static func _cards(p: String) -> Dictionary:
 	m = _m("^put an? (?:([a-z' -]+?) )?card exiled with ~ into its owner's graveyard$", p)
 	if m != null:
 		return _card_part(p, "exiled_with", "a", m.get_string(1), "", false)
+	if p == "exile a spell you control":
+		return {"kind": "exile_spell", "n": 1, "query": {}, "text": p}
+	if p == "exile an instant or sorcery spell you control":
+		return {"kind": "exile_spell", "n": 1, "query": {"type_any": ["instant", "sorcery"]}, "text": p}
+	if p == "discard the last card you drew this turn":
+		return {"kind": "discard", "n": 1, "query": {"last_drawn": true}, "text": p}
 	## Permanents
 	if p == "untap a tapped land an opponent controls":
 		return {"kind": "untap", "n": 1, "query": {"type": "land"}, "whose": "OPPONENT", "text": p}
+	## "Sacrifice three artifact tokens with different names"
+	if p.begins_with("sacrifice ") and p.ends_with(" with different names"):
+		var apart := _cards(p.trim_suffix(" with different names"))
+		return apart.merged({"share": "no_name", "text": p}, true) if not apart.is_empty() else {}
 	m = _m("^sacrifice an? ([a-z' -]+?) attached to ~$", p)
 	if m != null:
 		var aq: Variant = _noun(m.get_string(1))
@@ -309,6 +364,50 @@ static func _card_part(p: String, kind: String, count: String, noun: String, tai
 	return out
 
 
+## What a permanent is crafted with (CR 702.167b): "artifact", "two creatures", "one or more Dinosaurs", "a Dinosaur, a Merfolk, a Pirate, and a
+## Vampire", "four or more red instant and/or sorcery cards", "two that share a card type". [] when it isn't understood.
+static func craft(materials: String) -> Array:
+	var text := materials.strip_edges().to_lower()
+	if text.contains(", "):
+		var each: Array = []
+		for one in text.replace(", and ", ", ").split(", "):
+			var part := craft(RegEx.create_from_string("^an? ").sub(str(one), ""))
+			if part.size() != 1:
+				return []
+			each.append(part[0])
+		return each
+	var m := _m("^(?:(one|two|three|four|five|six|seven)( or more)? ?)?(.*)$", text)
+	var least := maxi(1, OracleIr._num(m.get_string(1))) if m.get_string(1) != "" else 1
+	var out := {"kind": "material", "n": "some" if m.get_string(2) != "" else least, "query": {}, "text": "exile %s you control and/or from your graveyard" % (text if text != "one or more" else "one or more permanents")}
+	if m.get_string(2) != "" and least > 1:
+		out["min"] = least
+	var noun := m.get_string(3)
+	if noun == "that share a card type":
+		out["share"] = "type"
+		return [out]
+	if noun == "nonlands with activated abilities":
+		out["query"] = {"not_type": "land", "has_activated": true}
+		return [out]
+	if noun == "":
+		return [out] if m.get_string(1) != "" else []
+	var cards := _m("^(?:(white|blue|black|red|green) )?(instant and/or sorcery|creature|artifact) cards$", noun)
+	if cards != null:
+		out["yard_only"] = true
+		out["query"] = {"types": Array(cards.get_string(2).split(" and/or "))}
+		if cards.get_string(1) != "":
+			(out["query"] as Dictionary)["color"] = OracleIr.COLOR_LETTERS[cards.get_string(1)]
+		out["text"] = "exile %s from your graveyard" % text
+		return [out]
+	var single := OracleIr.MoreWords.singular(noun)
+	if single in ["artifact", "creature", "enchantment", "land", "planeswalker"]:
+		out["query"] = {"type": single}
+	elif SubtypeDb.canonical(single) != "":
+		out["query"] = {"subtype": SubtypeDb.canonical(single)}
+	else:
+		return []
+	return [out]
+
+
 static func _count(word: String) -> Variant:
 	if word == "up to three":
 		return "upto"
@@ -328,7 +427,35 @@ static func parts_of(ab: Ability) -> Array:
 
 ## Whether the player names how many of something the ability costs ("Sacrifice X lands", "Remove any number of ...", "a card with mana value X").
 static func counts(ab: Ability) -> bool:
-	return parts_of(ab).any(func(p: Dictionary) -> bool: return str(p.get("n", 1)) in COUNTED or bool(p.get("mv_x", false)))
+	return parts_of(ab).any(func(p: Dictionary) -> bool: return str(p.get("n", 1)) in COUNTED or bool(p.get("mv_x", false)) or p.has("mv_sum"))
+
+
+static func _total(engine: RulesEngine, ids: Array) -> int:
+	return ids.reduce(func(sum: int, id: Variant) -> int: return sum + _mv(engine, int(id)), 0)
+
+
+## The total mana values those cards can make: {total: the fewest cards for it, the first ones in the list when it's a tie}.
+static func sums(engine: RulesEngine, ids: Array) -> Dictionary:
+	var out := {}
+	for id in ids:
+		var with_it := {_mv(engine, int(id)): [id]}
+		for n in out:
+			var all_in: Array = (out[n] as Array) + [id]
+			var at: int = int(n) + _mv(engine, int(id))
+			if not with_it.has(at) or (with_it[at] as Array).size() > all_in.size():
+				with_it[at] = all_in
+		for n in with_it:
+			if not out.has(n) or (out[n] as Array).size() > (with_it[n] as Array).size():
+				out[n] = with_it[n]
+	return out
+
+
+## Which of `from` can still be added to what was picked, so that it all adds up to `x`.
+static func adds_up(engine: RulesEngine, got: Array, from: Array, x: int) -> Array:
+	var left := from.filter(func(id: Variant) -> bool: return not got.has(id))
+	return left.filter(func(id: Variant) -> bool:
+		var rest := x - _total(engine, got) - _mv(engine, int(id))
+		return rest == 0 or (rest > 0 and sums(engine, left.filter(func(o: Variant) -> bool: return o != id)).has(rest)))
 
 
 ## The same for an ability that's still IR.
@@ -336,7 +463,7 @@ static func counts_ir(costs: Array) -> bool:
 	for c in costs:
 		if c is Dictionary and (c as Dictionary).get("part") is Dictionary:
 			var p: Dictionary = c["part"]
-			if str(p.get("n", 1)) in COUNTED or bool(p.get("mv_x", false)):
+			if str(p.get("n", 1)) in COUNTED or bool(p.get("mv_x", false)) or p.has("mv_sum"):
 				return true
 	return false
 
@@ -356,11 +483,13 @@ static func numbers(engine: RulesEngine, obj: GameObject, ab: Ability, most: int
 			for id in pool(engine, obj, ab, part, -1):
 				have[_mv(engine, id)] = true
 			exact.append(have)
+		if part.has("mv_sum"):
+			exact.append(sums(engine, pool(engine, obj, ab, part, -1)))
 		var n := str(part.get("n", 1))
 		if not n in COUNTED:
 			continue
 		if n == "some":
-			low = maxi(low, 1)
+			low = maxi(low, int(part.get("min", 1)))
 		if n == "upto":
 			high = mini(high, int(part.max))
 		high = mini(high, available(engine, obj, ab, part))
@@ -389,8 +518,12 @@ static func available(engine: RulesEngine, obj: GameObject, ab: Ability, part: D
 	return pool(engine, obj, ab, part, -1).size()
 
 
+## Who pays right now when it isn't the permanent's controller (CostManager.payer); -1 otherwise.
+static var acting: int = -1
+
+
 static func payer(obj: GameObject) -> int:
-	return obj.controller_id if obj.controller_id >= 0 else obj.owner_id
+	return acting if acting >= 0 else obj.controller_id if obj.controller_id >= 0 else obj.owner_id
 
 
 static func _mv(engine: RulesEngine, id: int) -> int:
@@ -412,6 +545,8 @@ static func pool(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 			for yp in engine.state.players.size():
 				if yp == pid or part.has("yard"):
 					ids.append_array(engine.state.zones.get_zone(GY, yp).object_ids)
+		"exile_spell":
+			ids = Siskin.spells_of(engine, pid)
 		"process":
 			for xp in engine.state.players.size():
 				if xp != pid:
@@ -422,6 +557,13 @@ static func pool(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 					var eo: GameObject = engine.state.objects.get(eid)
 					if eo != null and PlayEffects.is_with(eo, obj):
 						ids.append(eid)
+		"material":
+			ids = engine.state.zones.get_zone(GY, pid).object_ids.duplicate()
+			if not bool(part.get("yard_only", false)):
+				for mid in engine.state.zones.get_zone(BF).object_ids:
+					var mo: GameObject = engine.state.objects.get(mid)
+					if mo != null and not mo.phased_out and mo.controller_id == pid:
+						ids.append(mid)
 		_:
 			var theirs := str(part.get("whose", "")) == "OPPONENT"
 			for bid in engine.state.zones.get_zone(BF).object_ids:
@@ -432,7 +574,7 @@ static func pool(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 	var out: Array = []
 	for id in ids:
 		var o: GameObject = engine.state.objects.get(int(id))
-		if o == null or not (o.definition is CardDefinition) or o.spell_copy:
+		if o == null or not (o.definition is CardDefinition) or (o.spell_copy and kind != "exile_spell"):
 			continue
 		if o.object_id == obj.object_id and (bool(part.get("other", false)) or (kind == "tap" and ab != null and ab.has_tap_cost()) or _goes_itself(ab)):
 			continue
@@ -441,6 +583,9 @@ static func pool(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 		if bool(part.get("attached", false)) and o.attached_to != obj.object_id:
 			continue
 		if bool(part.get("named_self", false)) and (o.definition as CardDefinition).name != (obj.definition as CardDefinition).name:
+			continue
+		## ("... and pay its mana cost": only a card whose cost can be paid)
+		if bool(part.get("pay_it", false)) and not engine._act_paying and not engine.can_afford(pid, RulesEngine.card_price(o)):
 			continue
 		if bool(part.get("mv_x", false)) and x >= 0 and (o.definition as CardDefinition).cmc != x:
 			continue
@@ -459,7 +604,10 @@ static func _goes_itself(ab: Ability) -> bool:
 
 
 static func _price(kr: KeywordRules, obj: GameObject, id: int, kind: String) -> int:
-	return CastCosts.price(kr, id, kind) + (1000 if id == obj.object_id else 0)
+	## (a card already in the graveyard goes before anything on the table)
+	var there := kr._obj(id)
+	var spare := 100 if kind == "material" and there != null and there.zone == GY else 0
+	return CastCosts.price(kr, id, kind) + (1000 if id == obj.object_id else 0) - spare
 
 
 ## The counters an uncounter part could take: [{value, oid, name, count}], the ones best rid of first. `value` is how a pick names them.
@@ -473,6 +621,11 @@ static func counter_values(engine: RulesEngine, obj: GameObject, part: Dictionar
 		wide["kind"] = "holder"
 		for id in pool(engine, obj, null, wide, -1):
 			holders.append(engine.state.objects[id])
+		if bool(part.get("suspended", false)):
+			for card in engine.state.zones.get_zone(EngineEnums.ZoneId.EXILE, payer(obj)).object_ids:
+				var waits: GameObject = engine.state.objects.get(card)
+				if waits != null and waits.cast_mode == "suspend" and int(waits.counters.get("time", 0)) > 0:
+					holders.append(waits)
 	var out: Array = []
 	for h in holders:
 		var o: GameObject = h
@@ -480,7 +633,7 @@ static func counter_values(engine: RulesEngine, obj: GameObject, part: Dictionar
 		names.sort()
 		for i in names.size():
 			var n := int(o.counters[names[i]])
-			if n > 0 and (str(part.name) == "" or str(names[i]) == str(part.name)):
+			if n > 0 and (str(part.name) == "" or str(names[i]) in str(part.name).split("|")):
 				out.append({"value": o.object_id * 64 + i, "oid": o.object_id, "name": str(names[i]), "count": n})
 	out.sort_custom(func(a, b) -> bool: return _counter_price(engine, a) < _counter_price(engine, b))
 	return out
@@ -504,7 +657,7 @@ static func need(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 		"X", "any":
 			return maxi(0, x)
 		"some":
-			return maxi(1, x)
+			return maxi(int(part.get("min", 1)), x)
 		"upto":
 			return clampi(x, 0, int(part.max))
 		"all":
@@ -526,6 +679,8 @@ static func plan(engine: RulesEngine, obj: GameObject, ab: Ability, x: int, pick
 		var part: Dictionary = c.part
 		var kind := str(part.kind)
 		var n := need(engine, obj, ab, part, x)
+		if part.has("mv_sum"):
+			part = part.merged({"mv_sum": x}, true)
 		if kind in CARD_KINDS or kind == "counter":
 			jobs.append({"i": i, "part": part, "n": 1 if kind == "counter" else n, "pool": pool(engine, obj, ab, part, x)})
 			continue
@@ -538,7 +693,7 @@ static func plan(engine: RulesEngine, obj: GameObject, ab: Ability, x: int, pick
 					return {"ok": false}
 				uses[i] = got
 			"evidence":
-				var ev: Array = engine.kw._evidence(payer(obj), obj.object_id, n)
+				var ev: Array = engine.kw._evidence(payer(obj), obj.object_id, n, part.get("query", {}))
 				if ev.is_empty():
 					return {"ok": false}
 				uses[i] = ev
@@ -586,29 +741,36 @@ static func _fits(engine: RulesEngine, part: Dictionary, want: Array, open: Arra
 		if not open.has(int(w)) or seen.has(int(w)):
 			return false
 		seen[int(w)] = true
+	if part.has("mv_sum"):
+		return not want.is_empty() and _total(engine, want) == int(part["mv_sum"])
 	if n < 0:
-		return _power(engine, want) >= int(part.power)
+		return _power(engine, want, str(part.get("pips", ""))) >= int(part.power)
 	return want.size() == n and _related(engine, part, want)
 
 
-static func _power(engine: RulesEngine, ids: Array) -> int:
+## (`pips`: how many mana symbols of that color are in their mana costs instead)
+static func _power(engine: RulesEngine, ids: Array, pips: String = "") -> int:
 	var total := 0
 	for id in ids:
-		total += maxi(0, engine.power_of(engine.state.objects[int(id)]))
+		var o: GameObject = engine.state.objects[int(id)]
+		total += maxi(0, engine.power_of(o)) if pips == "" else AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.pips(o, pips)
 	return total
 
 
 ## The least valuable cards that pay the part; null when there aren't enough.
 static func _automatic(engine: RulesEngine, part: Dictionary, open: Array, n: int) -> Variant:
+	if part.has("mv_sum"):
+		return sums(engine, open).get(int(part["mv_sum"]))
 	if n < 0:
+		var pips := str(part.get("pips", ""))
 		var crew: Array = open.duplicate()
-		crew.sort_custom(func(a, b) -> bool: return engine.power_of(engine.state.objects[a]) > engine.power_of(engine.state.objects[b]))
+		crew.sort_custom(func(a, b) -> bool: return _power(engine, [a], pips) > _power(engine, [b], pips))
 		var some: Array = []
 		for id in crew:
-			if _power(engine, some) >= int(part.power):
+			if _power(engine, some, pips) >= int(part.power):
 				break
 			some.append(id)
-		return some if _power(engine, some) >= int(part.power) else null
+		return some if _power(engine, some, pips) >= int(part.power) else null
 	if open.size() < n:
 		return null
 	if bool(part.get("random", false)):
@@ -649,6 +811,10 @@ static func _related(engine: RulesEngine, part: Dictionary, ids: Array) -> bool:
 				if SubtypeDb.is_creature_type(w):
 					words[w] = true
 		return words.keys().any(func(t: String) -> bool: return ids.all(func(tid: int) -> bool: return Query._matches(engine.state.objects[tid], null, {"subtype": t})))
+	if str(part.share) == "type":
+		var lines := ids.map(func(tid2: Variant) -> String: return str(engine.layers.snapshot(engine.state, engine.state.objects[int(tid2)]).get("type_line", "")).to_lower())
+		return ["artifact", "battle", "creature", "enchantment", "instant", "land", "planeswalker", "sorcery", "kindred"].any(func(t: String) -> bool:
+			return lines.all(func(l: String) -> bool: return l.get_slice("—", 0).contains(t)))
 	var common: Array = []
 	for k in ids.size():
 		var c: GameObject = engine.state.objects[int(ids[k])]
@@ -695,7 +861,7 @@ static func _held(engine: RulesEngine, oid: int, name: String) -> int:
 	var total := 0
 	var o: GameObject = engine.state.objects[oid]
 	for k in o.counters:
-		if name == "" or str(k) == name:
+		if name == "" or str(k) in name.split("|"):
 			total += int(o.counters[k])
 	return total
 
@@ -706,9 +872,11 @@ static func _enough(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dic
 		"energy", "mill", "exile_top", "uncounter":
 			return available(engine, obj, ab, part) >= n
 		"life":
-			return engine.state.players[payer(obj)].life >= n
+			return engine.state.players[payer(obj)].can_pay(n) and not (ab != null and engine.cant_pay_with("life", null, ab.is_mana()))
 		"exile_top_gy":
 			return _top_of_yard(engine, obj, part) != null
+		"roll":
+			return true
 		"exile_self", "return_self", "bottom_self", "exert":
 			return obj.zone == BF
 		"unattach":
@@ -776,16 +944,18 @@ static func choices(engine: RulesEngine, obj: GameObject, ab: Ability, x: int) -
 		if kind == "counter":
 			n = 1
 		var ids := pool(engine, obj, ab, part, x)
-		if n < 0:
-			out.append({"index": i, "kind": "PART", "need": -1, "power": int(part.power), "candidates": ids, "verb": "tap"})
+		if part.has("mv_sum"):
+			out.append({"index": i, "kind": "PART", "need": -1, "mv_sum": x, "candidates": adds_up(engine, [], ids, x), "verb": verb(part)})
+		elif n < 0:
+			out.append({"index": i, "kind": "PART", "need": -1, "power": int(part.power), "candidates": ids, "verb": verb(part)}.merged({"pips": part["pips"]} if part.has("pips") else {}))
 		elif ids.size() > n:
 			out.append({"index": i, "kind": "PART", "need": n, "candidates": ids, "verb": verb(part)})
 	return out
 
 
 static func verb(part: Dictionary) -> String:
-	return str({"sacrifice": "sacrifice", "discard": "discard", "exile": "exile", "exile_gy": "exile", "exile_hand": "exile", "return": "return to its owner's hand", "tap": "tap",
-		"untap": "untap", "reveal": "reveal", "hand_top": "put on top of your library", "gy_bottom": "put on the bottom of your library", "process": "put into its owner's graveyard",
+	return str({"sacrifice": "sacrifice", "discard": "discard", "exile": "exile", "exile_spell": "exile", "material": "exile", "exile_gy": "exile", "exile_hand": "exile", "return": "return to its owner's hand", "tap": "tap",
+		"untap": "untap", "unhitch": "unattach", "reveal": "reveal", "hand_top": "put on top of your library", "gy_bottom": "put on the bottom of your library", "process": "put into its owner's graveyard",
 		"exiled_with": "put into its owner's graveyard", "counter": "put the -1/-1 counters on"}.get(str(part.kind), "use"))
 
 
@@ -827,7 +997,7 @@ static func pay(engine: RulesEngine, obj: GameObject, ab: Ability, x: int, uses:
 			for id in ids:
 				_note(engine, info, int(id))
 				_use(engine, pid, kind, int(id), info)
-			if kind == "evidence":
+			if kind == "evidence" and not bool(part.get("plain", false)):
 				RulesEngine.Events.did(engine, pid, "evidence")
 			continue
 		match kind:
@@ -841,13 +1011,23 @@ static func pay(engine: RulesEngine, obj: GameObject, ab: Ability, x: int, uses:
 					var names: Array = h.counters.keys()
 					names.sort()
 					var nm := str(names[int(v) % 64])
+					## (the last one off a suspended card: it's played, CR 702.62a)
+					if nm == "time" and h.zone == EngineEnums.ZoneId.EXILE:
+						AbilityExecutor.SpareEffects.tick(engine.executor, engine, h, -1)
+						continue
 					h.counters[nm] = int(h.counters[nm]) - 1
 			"energy":
 				engine.state.players[pid].spend_energy(n)
+			"roll":
+				## (what it shows is known before anyone can respond: the ability's ctx has it, "the result")
+				info["rolls"] = RulesEngine.DiceEffects.naturals(engine, pid, int(part["sides"]), 1)
+				RulesEngine.DiceEffects._tell(engine, pid, info["rolls"], info["rolls"], int(part["sides"]), int((info["rolls"] as Array)[0]))
+				engine.state.log.append(EngineEnums.EventType.NOTE, pid, {text = "%s rolled %d on a d%d." % [engine.state.players[pid].name, int((info["rolls"] as Array)[0]), int(part["sides"])]})
 			"life":
-				engine.state.players[pid].life -= n
-				engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, pid, {to_player = pid, amount = n, gain = false})
-				RulesEngine.Events.tell(engine, "EV_PAID_LIFE", {"player": pid, "n": n})
+				var lost: int = engine.life_to_lose(pid, n)
+				engine.state.players[pid].life -= lost
+				engine.state.log.append(EngineEnums.EventType.LIFE_CHANGE, pid, {to_player = pid, amount = lost, gain = false})
+				RulesEngine.Events.tell(engine, "EV_PAID_LIFE", {"player": pid, "n": n, "for_mana": ab != null and ab.is_mana()})
 			"mill", "exile_top":
 				var fresh: Array = []
 				for _k in n:
@@ -890,6 +1070,7 @@ static func pay(engine: RulesEngine, obj: GameObject, ab: Ability, x: int, uses:
 						gvo.attached_to = 0
 					"tap":
 						gvo.tapped = true
+						(gvo.marks.get_or_add("tapped_for", []) as Array).append([engine.state.turn_number, obj.object_id])
 					"sacrifice":
 						_note(engine, info, gvo.object_id)
 						_use(engine, pid, "sacrifice", gvo.object_id, info)
@@ -926,7 +1107,7 @@ static func _note(engine: RulesEngine, info: Dictionary, id: int) -> void:
 	info.power += engine.power_of(o)
 	info.toughness += engine.toughness_of(o)
 	info.mv += (o.definition as CardDefinition).cmc
-	(info.types as Array).append((o.definition as CardDefinition).type_line)
+	(info.types as Array).append(engine.layers.type_words(engine.state, o))
 
 
 static func _use(engine: RulesEngine, pid: int, kind: String, id: int, info: Dictionary) -> void:
@@ -939,7 +1120,12 @@ static func _use(engine: RulesEngine, pid: int, kind: String, id: int, info: Dic
 			gone = engine.state.zones.sacrifice(id)
 		"discard":
 			gone = engine.discard_card(pid, id)
-		"exile", "exile_gy", "exile_hand", "evidence":
+		"exile", "exile_gy", "exile_hand", "evidence", "material":
+			if engine.state.combat is CombatState:
+				(engine.state.combat as CombatState).attacker_ids.erase(id)
+			## ("exiled from the battlefield while you're activating a craft ability")
+			if kind == "material":
+				o.marks["gone_for"] = "craft"
 			gone = engine.state.zones.move(id, EX, o.owner_id)
 			if gone != null and gone.zone == EX:
 				(info.exiled as Array).append(gone.object_id)
@@ -947,6 +1133,10 @@ static func _use(engine: RulesEngine, pid: int, kind: String, id: int, info: Dic
 			if engine.state.combat is CombatState:
 				(engine.state.combat as CombatState).attacker_ids.erase(id)
 			gone = engine.state.zones.move(id, HAND, o.owner_id)
+		"exile_spell":
+			gone = Siskin.exile_spell(engine, id)
+			if gone != null and gone.zone == EX:
+				(info.exiled as Array).append(gone.object_id)
 		"process", "exiled_with":
 			gone = engine.state.zones.move(id, GY, o.owner_id)
 		"hand_top", "gy_bottom":
@@ -957,6 +1147,10 @@ static func _use(engine: RulesEngine, pid: int, kind: String, id: int, info: Dic
 				lib.push_front(gone.object_id)
 		"tap":
 			o.tapped = true
+			(info.get_or_add("tapped", []) as Array).append(o)
+			gone = o
+		"unhitch":
+			o.attached_to = 0
 			gone = o
 		"untap":
 			o.tapped = false

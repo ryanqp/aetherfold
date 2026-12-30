@@ -10,8 +10,15 @@ extends RefCounted
 ## creatures" likewise with three. Creatures able to block a Lure-style attacker ("all creatures able to block ~ do so") block it.
 
 
+## The blocks `seat` declares: its own creatures', or the other player's when a card lets `seat` choose them (RulesEngine.block_boss):
+## then only what has to block does, and against the attackers that can take it.
+static func plan(engine: RulesEngine, seat: int) -> Dictionary:
+	var them := engine.blocks_defender()
+	return choose(engine, them, true) if engine.block_boss() == seat and them != seat and them >= 0 else choose(engine, seat)
+
+
 ## Returns {attacker_id: [blocker ids]} ready for a DECLARE_BLOCKERS action.
-static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
+static func choose(engine: RulesEngine, defender_id: int, unwilling: bool = false) -> Dictionary:
 	var out := {}
 	if engine == null or not (engine.state.combat is CombatState):
 		return out
@@ -27,7 +34,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 	if attackers.is_empty():
 		return out
 	attackers.sort_custom(func(x: GameObject, y: GameObject) -> bool:
-		return threat(engine, x) > threat(engine, y)
+		return engine.toughness_of(x) > engine.toughness_of(y) if unwilling else threat(engine, x) > threat(engine, y)
 	)
 	var used := {}
 	var incoming := 0
@@ -38,8 +45,14 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 	# under such a requirement blocks an attacker it names.
 	for blk0 in _untapped_creatures(engine, defender_id):
 		var forced := engine.forced_block(blk0)
+		if engine.blocks_each(blk0):
+			for each_atk in attackers:
+				if engine.can_block_attacker(blk0.object_id, each_atk.object_id):
+					out[each_atk.object_id] = (out.get(each_atk.object_id, []) as Array) + [blk0.object_id]
+					used[blk0.object_id] = true
+			continue
 		for atk0 in attackers:
-			var required: bool = engine.lures_blockers(atk0) or forced == 0 or forced == atk0.object_id
+			var required: bool = engine.lures_blockers(atk0, blk0) or forced == 0 or forced == atk0.object_id
 			if required and engine.can_block_attacker(blk0.object_id, atk0.object_id):
 				var ids: Array = out.get(atk0.object_id, [])
 				ids.append(blk0.object_id)
@@ -51,7 +64,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 			incoming -= _prevented(engine, atk1, (out[atk1.object_id] as Array).map(func(i: int) -> GameObject: return engine.state.objects.get(i)))
 
 	# 1. Good blocks.
-	for atk in attackers:
+	for atk in ([] if unwilling else attackers):
 		if out.has(atk.object_id) or engine.min_blockers(atk) > 1:
 			continue
 		var best: GameObject = null
@@ -74,7 +87,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 			incoming -= _prevented(engine, atk, [best])
 
 	# 1b. Gang blocks: two blockers that together kill a big attacker while it can only kill one of them.
-	for atk in attackers:
+	for atk in ([] if unwilling else attackers):
 		if out.has(atk.object_id):
 			continue
 		var pair := _gang_block(engine, atk, defender_id, used)
@@ -83,7 +96,7 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 			incoming -= _prevented(engine, atk, pair)
 
 	# 2. Trades.
-	for atk in attackers:
+	for atk in ([] if unwilling else attackers):
 		if out.has(atk.object_id) or engine.min_blockers(atk) > 1:
 			continue
 		for blk in _untapped_creatures(engine, defender_id):
@@ -97,10 +110,10 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 
 	# 3. Chump only to survive.
 	var life := int(engine.state.players[defender_id].life)
-	for atk in attackers:
+	for atk in ([] if unwilling else attackers):
 		if incoming < life:
 			break
-		if out.has(atk.object_id):
+		if out.has(atk.object_id) or threat(engine, atk) == 0:
 			continue
 		var need := engine.min_blockers(atk)
 		var picks: Array = []
@@ -116,6 +129,16 @@ static func choose(engine: RulesEngine, defender_id: int) -> Dictionary:
 
 	# 4. "~ must be blocked if able": a free creature has to block it, or the declaration is rejected.
 	for atk in attackers:
+		## ("... by two or more creatures": as many as that, when there are enough)
+		var crowd: int = engine.CombatRules.crowd_wanted(engine, atk)
+		var there: Array = out.get(atk.object_id, [])
+		if crowd > there.size():
+			var more := _weakest_first(engine, _untapped_creatures(engine, defender_id)).filter(func(b: GameObject) -> bool: return not used.has(b.object_id) and engine.can_block_attacker(b.object_id, atk.object_id))
+			if there.size() + more.size() >= crowd:
+				for b in more.slice(0, crowd - there.size()):
+					used[(b as GameObject).object_id] = true
+					there = there + [(b as GameObject).object_id]
+				out[atk.object_id] = there
 		for who in engine.CombatRules.wanted_blockers(engine, atk):
 			var on_it: Array = out.get(atk.object_id, [])
 			var fits := func(b: GameObject) -> bool: return b != null and ((who as Dictionary).is_empty() or Query._matches(b, atk, who))
@@ -157,6 +180,10 @@ static func _settled(engine: RulesEngine, out: Dictionary, defender_id: int) -> 
 	var all_ids: Array = []
 	for b in out.values():
 		all_ids.append_array(b)
+	## ("no more than one creature can block each combat")
+	if engine.CombatRules.over_limit(engine, "block", all_ids, func(_i: int) -> int: return defender_id) > 0:
+		out.erase(out.keys().back())
+		return _settled(engine, out, defender_id) if not out.is_empty() else {}
 	for aid2 in out.keys():
 		if (out[aid2] as Array).any(func(i: Variant) -> bool: return engine.CombatRules.lonely(engine, engine.state.objects.get(int(i)), all_ids, "block")):
 			out.erase(aid2)
@@ -166,8 +193,10 @@ static func _settled(engine: RulesEngine, out: Dictionary, defender_id: int) -> 
 	return out
 
 
-## Damage this attacker deals to the player if unblocked.
+## Damage this attacker deals to the player if unblocked: none when it goes for a planeswalker or a battle.
 static func threat(engine: RulesEngine, atk: GameObject) -> int:
+	if engine.AttackTargets.aimed(engine, atk.object_id):
+		return 0
 	var p := maxi(0, engine.power_of(atk))
 	return p * 2 if engine.has_keyword(atk, "Double strike") else p
 
@@ -272,6 +301,42 @@ static func choose_attackers(engine: RulesEngine, player_id: int, defender_id: i
 
 ## Two untapped blockers that together kill `atk`, where the attacker's damage can't kill both and what it can kill is worth less
 ## than the attacker. [] when no such pair exists. Pairs the weakest combination first.
+## What the attackers go for besides the player ({attacker id: planeswalker or battle id}): all at the player when that wins the game,
+## else enough power at each planeswalker to finish it, and then at a battle that can be defeated.
+static func choose_aims(engine: RulesEngine, player_id: int, defender_id: int, ids: Array) -> Dictionary:
+	var out := {}
+	var going: Array = ids.map(func(i: Variant) -> GameObject: return engine.state.objects.get(int(i))).filter(func(o: Variant) -> bool: return o != null)
+	var total := 0
+	for atk in going:
+		total += threat(engine, atk)
+	if total >= int(engine.state.players[defender_id].life):
+		return out
+	var things: Array = engine.AttackTargets.open_to(engine, player_id).map(func(i: int) -> GameObject: return engine.state.objects[i])
+	things = things.filter(func(o: GameObject) -> bool: return engine.AttackTargets.defended_by(engine, o) == defender_id)
+	things.sort_custom(func(x: GameObject, y: GameObject) -> bool:
+		var wx := engine.is_planeswalker_now(x)
+		if wx != engine.is_planeswalker_now(y):
+			return wx
+		return engine.damage_room(null, x) < engine.damage_room(null, y))
+	for what in things:
+		var able: Array = going.filter(func(a: GameObject) -> bool: return not out.has(a.object_id) and engine.CombatRules.may_attack(engine, a, defender_id, what))
+		able.sort_custom(func(x: GameObject, y: GameObject) -> bool: return engine.power_of(x) < engine.power_of(y))
+		var need := engine.damage_room(null, what)
+		var sent: Array = able.filter(func(a: GameObject) -> bool: return engine.power_of(a) >= need).slice(0, 1)
+		if sent.is_empty():
+			var sum := 0
+			able.reverse()
+			for a in able:
+				if sum < need and engine.power_of(a) > 0:
+					sent.append(a)
+					sum += engine.power_of(a)
+			if sum < need:
+				sent = sent.slice(0, 1) if engine.is_planeswalker_now(what) else []
+		for a in sent:
+			out[(a as GameObject).object_id] = (what as GameObject).object_id
+	return out
+
+
 static func _gang_block(engine: RulesEngine, atk: GameObject, defender_id: int, used: Dictionary) -> Array:
 	if engine.single_blocker_only(atk) or engine.min_blockers(atk) > 2:
 		return []

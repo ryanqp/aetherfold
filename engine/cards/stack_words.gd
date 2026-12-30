@@ -39,9 +39,9 @@ static func meant(r: OracleIr, phrase: String) -> Dictionary:
 	var more := true
 	while more:
 		more = false
-		var m := _m("^(.+?) with a single target$", s)
+		var m := _m("^(.+?) with (a single target|one or more targets)$", s)
 		if m != null:
-			q["aim"] = {"single": true}
+			q["aim"] = {"single": true} if m.get_string(2) == "a single target" else {"any": true}
 			s = m.get_string(1)
 			more = true
 			continue
@@ -145,6 +145,10 @@ static func source_query(r: OracleIr, words: String) -> Dictionary:
 	var one := {"colorless": {"colorless": true}, "legendary": {"legendary": true}, "noncreature": {"not_type": "creature"}}
 	if one.has(words):
 		return (one[words] as Dictionary).duplicate()
+	## ("from another legendary source that's not a commander")
+	if words.ends_with(" noncommander"):
+		var rest := source_query(r, words.trim_suffix(" noncommander"))
+		return rest.merged({"none": [{"commander": true}]}) if not rest.is_empty() else {}
 	var alts: Array = []
 	for w in words.replace(", or ", " ").replace(" or ", " ").replace(", ", " ").split(" ", false):
 		if not str(w) in ["artifact", "creature", "enchantment", "land", "planeswalker"]:
@@ -174,7 +178,7 @@ static func aim(r: OracleIr, phrase: String) -> Dictionary:
 
 
 static func _aim_one(r: OracleIr, words: String) -> Variant:
-	var s := RegEx.create_from_string("^(?:an?|one) ").sub(words.strip_edges(), "")
+	var s := RegEx.create_from_string("^(?:an? single|an?|one) ").sub(words.strip_edges(), "")
 	if s.ends_with(" other than ~"):
 		var rest: Variant = _aim_one(r, s.trim_suffix(" other than ~"))
 		if not (rest is Dictionary):
@@ -264,8 +268,9 @@ static func header(r: OracleIr, h: String) -> Dictionary:
 			out["of"] = q
 			if pw != null:
 				sure = true
-	## (which mana abilities were activated isn't followed: only texts that leave them out, or can't be about one)
-	return out if sure else {}
+	if not sure:
+		out["mana_too"] = true
+	return out
 
 
 # --- Lines ----------------------------------------------------------------------------------------------------

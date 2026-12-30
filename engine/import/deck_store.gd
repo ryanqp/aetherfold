@@ -239,6 +239,9 @@ func _compact_rows(rows: Dictionary) -> Dictionary:
 			layout = str(row.get("layout", "normal")),
 			faces = row.get("faces", []),
 		}
+		for more in ["defense", "produced_mana", "token_names", "attraction_lights"]:
+			if row.has(more):
+				(out[str(k)] as Dictionary)[more] = row[more]
 	return out
 
 

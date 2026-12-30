@@ -3,7 +3,7 @@ extends RefCounted
 
 const SIDE_SECTIONS := ["sideboard", "maybeboard", "maybe", "considering", "wishlist", "tokens"]
 const CMD_SECTIONS := ["commander", "commanders", "command zone", "partner"]
-const MAIN_SECTIONS := ["mainboard", "main", "deck", "library", "about"]
+const MAIN_SECTIONS := ["mainboard", "main", "deck", "library", "about", "attractions", "attraction", "stickers", "sticker sheets"]
 
 
 func parse(raw: String) -> NormalizedDeck:

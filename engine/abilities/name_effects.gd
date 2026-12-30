@@ -37,13 +37,24 @@ static func run(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, sou
 	ex._note(engine, pid, "%s names %s." % [ex._name_of(engine, entry.source_id) if source != null else engine.state.players[pid].name, name])
 
 
-static func _pause(engine: RulesEngine, entry: StackEntry, what: String, filt: Dictionary, seen: Dictionary) -> void:
+## A name said by that player in the middle of an effect ("each player chooses a card name"): null while the question is open.
+static func ask(_ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, link: String, what: String, filt: Dictionary = {}, about: String = "") -> Variant:
+	var seen := _in_view(engine, pid, filt)
+	if not engine.interactive_seats.has(pid):
+		return _rivals_pick(engine, pid, filt, about, seen)
+	if not entry.choices.has(link):
+		_pause(engine, entry, what, filt, seen, pid, link)
+		return null
+	return str(entry.choices[link])
+
+
+static func _pause(engine: RulesEngine, entry: StackEntry, what: String, filt: Dictionary, seen: Dictionary, pid: int = -1, link: String = "chosen_name") -> void:
 	var dec := PlayerDecision.new()
 	dec.decision_id = engine.state.next_stack_id
 	dec.kind = &"PICK"
-	dec.player_id = entry.controller_id
+	dec.player_id = pid if pid >= 0 else entry.controller_id
 	dec.stack_id = entry.stack_id
-	dec.link = "chosen_name"
+	dec.link = link
 	dec.prompt = "Choose a card name for %s.\nType any card's name, or pick one that's in view." % what
 	dec.any_name = true
 	dec.name_filter = filt
@@ -55,7 +66,7 @@ static func _pause(engine: RulesEngine, entry: StackEntry, what: String, filt: D
 			dec.info[str(n)] = {"label": str(n), "detail": "An opponent's card" if side == "theirs" else "Your card"}
 	engine.state.pending_decision = dec
 	engine.state.mode = EngineEnums.EngineMode.AWAITING_DECISION
-	engine.state.awaiting = {player_id = entry.controller_id, type = &"decision", decision_id = dec.decision_id}
+	engine.state.awaiting = {player_id = dec.player_id, type = &"decision", decision_id = dec.decision_id}
 
 
 ## The names of the cards everyone can see that fit: {theirs: {name: true}, mine: {name: true}}, and "useful": what the rival would stop.

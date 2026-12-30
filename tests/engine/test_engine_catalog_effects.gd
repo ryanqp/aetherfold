@@ -235,7 +235,7 @@ func test_surveil_sets_off_whenever_you_surveil() -> void:
 	assert_eq(int(mirko.counters.get("+1/+1", 0)), 1)
 
 
-func test_snow_mana_is_paid_as_generic() -> void:
+func test_a_snow_cost_asks_for_snow_mana() -> void:
 	var shade := db.definition_for("Test Shade")
 	var act: Ability = null
 	for a in shade.abilities:
@@ -246,4 +246,4 @@ func test_snow_mana_is_paid_as_generic() -> void:
 	for c in act.costs:
 		if (c as AbilityCost).kind == &"MANA":
 			mana = str((c as AbilityCost).mana)
-	assert_eq(ManaCost.parse(mana).generic, 1)
+	assert_eq(ManaCost.parse(mana).snow, 1)

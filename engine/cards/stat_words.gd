@@ -240,10 +240,29 @@ static func cond(r: OracleIr, text: String) -> Dictionary:
 		var n := int(m.get_string(3))
 		match m.get_string(4).strip_edges().to_lower():
 			"or less":
-				return {"done": much, "min": -1000000, "max": n}
+				return _at_most(much, n)
 			"or greater":
 				return {"done": much, "min": n}
 		return {"done": much, "min": n, "max": n}
+	## "the amount of mana spent to cast that spell was less than its mana value" / "... is greater than ~'s power"
+	m = _m("^the amount of mana spent to cast (it|that spell|~) (?:is|was) (less than or equal to|greater than or equal to|less than|greater than|equal to) (.+)$", text)
+	if m != null:
+		var paid := {"expr": "MANA_SPENT"}
+		var cost := {"expr": "SELF_MV"}
+		if m.get_string(1) != "~":
+			var at_spell := r._last_slot(range(r._targets.size()), ["SPELL_ON_STACK"])
+			if at_spell >= 0:
+				paid = {"expr": "TARGET_SPENT", "target": at_spell}
+				cost = {"expr": "TARGET_MV", "target": at_spell}
+			elif r._spell_trigger:
+				paid = {"expr": "SPELL_MANA_SPENT"}
+				cost = {"expr": "SPELL_MV"}
+			else:
+				return {}
+		elif m.get_string(3).to_lower() == "its mana value":
+			return {}
+		var against: Variant = cost if m.get_string(3).to_lower() == "its mana value" else r._amount_phrase(m.get_string(3))
+		return _compare(paid, m.get_string(2).to_lower(), against) if against is Dictionary and OracleIr.words_known(against) else {}
 	m = _m("^" + OWNER + " " + STAT + " (?:is|was) (less than or equal to|greater than or equal to|less than|greater than|equal to) (.+)$", text)
 	if m == null or (m.get_string(4).contains(" or ") and _m("^" + OWNER + " " + STAT + " (?:is|was) .+? or (?:its|that|~'s) .+$", text) != null):
 		## "its power is greater than ~'s power or its toughness is greater than ~'s toughness"
@@ -259,14 +278,27 @@ static func cond(r: OracleIr, text: String) -> Dictionary:
 	var right: Variant = r._amount_phrase("~'s " + m.get_string(2).to_lower() if m.get_string(4) == "~'s" else m.get_string(4))
 	if not (left is Dictionary) or not (right is Dictionary) or not OracleIr.words_known(right):
 		return {}
-	match m.get_string(3).to_lower():
+	return _compare(left, m.get_string(3).to_lower(), right)
+
+
+## ("If that card's mana value is 1 or less": not when there was no card at all)
+static func _at_most(much: Dictionary, most: Variant) -> Dictionary:
+	var cond := {"done": much, "min": -1000000, "max": most}
+	if str(much.get("expr", "")) != "TALLY" or not much.has("stat"):
+		return cond
+	return {"every": [{"done": {"expr": "TALLY", "key": much["key"]}, "min": 1}, cond]}
+
+
+## "A is less than B" as a condition AbilityExecutor._cond_holds checks.
+static func _compare(left: Dictionary, how: String, right: Dictionary) -> Dictionary:
+	match how:
 		"less than or equal to":
-			return {"done": left, "min": -1000000, "max": right}
+			return _at_most(left, right)
 		"greater than or equal to":
 			return {"done": left, "min": right}
 		"less than":
 			(right as Dictionary)["add"] = int((right as Dictionary).get("add", 0)) - 1
-			return {"done": left, "min": -1000000, "max": right}
+			return _at_most(left, right)
 		"greater than":
 			(right as Dictionary)["add"] = int((right as Dictionary).get("add", 0)) + 1
 			return {"done": left, "min": right}
@@ -488,7 +520,7 @@ static func _struck(r: OracleIr, text: String, by: Dictionary) -> Dictionary:
 			return {"who": "EACH_OPPONENT"}
 		"each player":
 			return {"who": "EACH_PLAYER"}
-		"defending player", "the player or planeswalker it's attacking", "the player it's attacking":
+		"defending player", "the player it's attacking":
 			return {"who": "DEFENDER"} if r._event_on in ["ATTACKS", "BECOMES_BLOCKED", "ATTACKS_UNBLOCKED", "YOU_ATTACK", "ENLISTS"] else {}
 		"that player":
 			return {"who": r._that_player_who()} if r._player_event or r._damaged_player else {}

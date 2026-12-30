@@ -34,7 +34,7 @@ const NAMES: PackedStringArray = [
 	"Na'kuhl", "Nahiri", "Narset", "Nautilus", "Necron", "Nephilim", "Nightmare", "Nightstalker", "Niko", "Ninja", "Nissa",
 	"Nixilis", "Noble", "Noggle", "Nomad", "Nymph", "Ocampa", "Octopus", "Officer", "Ogre", "Oko", "Omen", "Ooze", "Orb", "Orc",
 	"Orgg", "Orion", "Otter", "Ouphe", "Ox", "Oyster", "Pangolin", "Peasant", "Pegasus", "Pentavite", "Performer", "Pest",
-	"Phelddagrif", "Phoenix", "Phyrexian", "Pilot", "Pincher", "Pirate", "Plains", "Planet", "Plant", "Platypus", "Porcupine",
+	"Phelddagrif", "Phoenix", "Phyrexian", "Pilot", "Pincher", "Pirate", "Plains", "Plan", "Planet", "Plant", "Platypus", "Porcupine",
 	"Possum", "Power-Plant", "Powerstone", "Praetor", "Primarch", "Prism", "Processor", "Qu", "Quintorius", "Rabbit", "Raccoon",
 	"Ral", "Ranger", "Rat", "Rebel", "Reflection", "Rhino", "Rigger", "Robot", "Rogue", "Role", "Romulan", "Room", "Rowan", "Rune",
 	"Sable", "Saga", "Saheeli", "Salamander", "Samurai", "Samut", "Sand", "Saproling", "Sarkhan", "Satyr", "Scarecrow",
@@ -75,6 +75,17 @@ static func canonical(word: String) -> String:
 	if _index.is_empty():
 		_build()
 	return str(_index.get(word.strip_edges().to_lower(), ""))
+
+
+## How many creature types there are (a changeling is all of them).
+static func creature_types() -> int:
+	if _index.is_empty():
+		_build()
+	var all := {}
+	for t in _index.values():
+		if is_creature_type(str(t)):
+			all[t] = true
+	return all.size()
 
 
 static func is_creature_type(subtype: String) -> bool:

@@ -10,9 +10,7 @@ const PLAYERS := {"you": "YOU", "an opponent": "OPPONENT", "another player": "OP
 	"the chosen player": "CHOSEN"}
 const WHO := "you|an opponent|another player|one or more opponents|one of your opponents|one or more of your opponents|a player|one or more players|enchanted player|enchanted opponent|the chosen player"
 ## (only players can be attacked at this table)
-const SAME := [[" and/or one or more planeswalkers you control", ""], [" and/or planeswalkers you control", ""], [" or a planeswalker you control", ""],
-	[" or a planeswalker they control", ""], [" or a planeswalker an opponent controls", ""], ["a player or planeswalker", "a player"], ["a player or battle", "a player"],
-	["an opponent or battle", "an opponent"], ["defending player", "a player"], [" in a turn", " each turn"], ["{e}{e}", "{e}"]]
+const SAME := [["defending player", "a player"], [" in a turn", " each turn"], ["{e}{e}", "{e}"]]
 
 static var _deep: int = 0
 
@@ -138,7 +136,35 @@ static func subject(r: OracleIr, words: String) -> Dictionary:
 
 
 const TAILS := {
+	" that attacked you this turn": {"attacked_seat": "YOU"}, " you neither own nor control": {"controller": "OPPONENT", "own": false},
+	" whose controller has eight or more cards in their graveyard": {"seat_yard_min": 8},
+	" with a sticker on it": {"stickered": "true"}, " with a name sticker on it": {"stickered": "NAME"}, " with an art sticker on it": {"stickered": "ART"},
+	" with an ability sticker on it": {"stickered": "ABILITY"}, " with a power and toughness sticker on it": {"stickered": "PT"},
+	" that entered since your last turn ended": {"entered_since_yours": true},
+	" that crewed it this turn": {"rode": "crewed"}, " that crewed ~ this turn": {"rode": "crewed"}, " that saddled it this turn": {"rode": "saddled"}, " that saddled ~ this turn": {"rode": "saddled"},
+	" you both own and control": {"controller": "SOURCE_CONTROLLER", "owner": "SOURCE_CONTROLLER"}, " with enchant creature": {"enchant": "creature"},
+	" that's one or more colors": {"colored": true}, " that are one or more colors": {"colored": true},
+	" that isn't all colors": {"none": [{"colors_all": ["W", "U", "B", "R", "G"]}]}, " that aren't all colors": {"none": [{"colors_all": ["W", "U", "B", "R", "G"]}]},
+	" that isn't legendary": {"nonlegendary": true}, " that aren't legendary": {"nonlegendary": true},
+	" that were dealt damage this turn": {"hurt_turn": true}, " that was dealt damage this turn": {"hurt_turn": true},
+	" that dealt damage this turn": {"marked_turn": "dealt_turn"}, " that dealt combat damage to a player this turn": {"marked_turn": "hit_player_turn"},
+	" that blocked this turn": {"marked_turn": "blocked_turn"},
+	" attacking your opponents and/or planeswalkers they control": {"attacking": true, "attacks": "OPPONENT", "walkers": true},
+	" attacking you or a planeswalker you control": {"attacking": true, "attacks": "YOU", "walkers": true},
+	" attacking you and/or planeswalkers you control": {"attacking": true, "attacks": "YOU", "walkers": true},
+	" attacking your opponents": {"attacking": true, "attacks": "OPPONENT"}, " attacking enchanted player": {"attacking": true, "attacks": "ENCHANTED"},
+	" attacking the last chosen player": {"attacking": true, "attacks": "CHOSEN"}, " attacking the chosen player": {"attacking": true, "attacks": "CHOSEN"},
+	" with no counters on them": {"none": [{"has_any_counter": true}]}, " with no counters on it": {"none": [{"has_any_counter": true}]},
+	" that share a color with equipped creature": {"hue_of": "HOST"}, " that share a color with enchanted creature": {"hue_of": "HOST"},
+	" you own or control": {"any": [{"owner": "SOURCE_CONTROLLER"}, {"controller": "SOURCE_CONTROLLER"}]},
+	" with a mana ability": {"mana_ability": true}, " with a morph ability": {"morphs": true},
 	" that's enchanted or equipped": {"any": [{"enchanted": true}, {"equipped": true}]}, " that are enchanted or equipped": {"any": [{"enchanted": true}, {"equipped": true}]},
+	" with mana value of the chosen quality": {"mv_parity": "$chosen"}, " without mana value of the chosen quality": {"mv_parity": "$other"},
+	" with mana value equal to the chosen number": {"chosen_number": ["mv"]},
+	" with mana value, power, or toughness equal to the chosen number": {"chosen_number": ["mv", "power", "toughness"]},
+	" that isn't enchanted": {"none": [{"enchanted": true}]}, " that aren't enchanted": {"none": [{"enchanted": true}]},
+	" with an odd mana value": {"mv_odd": true}, " with an even mana value": {"mv_odd": false},
+	" with an odd power": {"power_odd": true}, " with an even power": {"power_odd": false},
 	" that's enchanted": {"enchanted": true}, " that are enchanted": {"enchanted": true}, " that's equipped": {"equipped": true},
 	" that entered this turn": {"entered_this_turn": true}, " that was turned face up this turn": {"turned_up_this_turn": true},
 	" other than ~": {"other": true}, " enchanted player controls": {"controller": "ENCHANTED_PLAYER"}, " enchanted opponent controls": {"controller": "ENCHANTED_PLAYER"},
@@ -148,10 +174,14 @@ const TAILS := {
 	" that are enchanted by an aura you control": {"has_attached": {"subtype": "Aura", "controller": "SOURCE_CONTROLLER"}},
 	" that's enchanted by an aura you control": {"has_attached": {"subtype": "Aura", "controller": "SOURCE_CONTROLLER"}},
 	" with power equal to its toughness": {"pt_rel": "EQUAL"}, " with toughness greater than its power": {"pt_rel": "TOUGHER"},
+	" that's attacking alone": {"attacking": true, "alone": true},
+	" whose power and toughness aren't equal": {"pt_rel": "UNEQUAL"}, " that you've put one or more +1/+1 counters on this turn": {"laid_turn": "+1/+1"},
 	" with power greater than its base power": {"pt_rel": "GROWN"}, " each with power greater than its base power": {"pt_rel": "GROWN"},
 	" of the chosen color": {"color": "$chosen"}, " of the chosen type": {"subtype": "$chosen"}, " with the chosen name": {"name": "$chosen"}, " that's face up": {"face_up": true}}
-const HEADS := {"renowned ": {"has_counter": "renowned"}, "saddled ": {"saddled": true}, "suspected ": {"suspected": true}, "goaded ": {"goaded": true},
-	"enchanted ": {"enchanted": true}, "equipped ": {"equipped": true}, "non-~ ": {"other": true}}
+const HEADS := {"double-faced ": {"two_faced": true}, "stickered ": {"stickered": "true"}, "renowned ": {"has_counter": "renowned"}, "saddled ": {"saddled": true}, "suspected ": {"suspected": true}, "goaded ": {"goaded": true},
+	"enchanted ": {"enchanted": true}, "equipped ": {"equipped": true}, "non-~ ": {"other": true}, "face-up ": {"face_up": true},
+	"nonsnow ": {"none": [{"snow": true}]}, "noncommander ": {"none": [{"commander": true}]},
+	"non-outlaw ": {"none": [{"subtype_any": ["Assassin", "Mercenary", "Pirate", "Rogue", "Warlock"]}]}}
 
 
 ## The query for "<kind of permanent> <whose> <like this>", {} when a word of it isn't understood.
@@ -163,10 +193,29 @@ static func _things(r: OracleIr, words: String) -> Dictionary:
 	var low := w.to_lower()
 	for tail in TAILS:
 		if low.ends_with(str(tail)) and w.length() > str(tail).length():
-			return _with(_things(r, w.substr(0, w.length() - str(tail).length())), TAILS[tail])
+			return _with(_things(r, w.substr(0, w.length() - str(tail).length())), (TAILS[tail] as Dictionary).duplicate(true))
 	for head in HEADS:
 		if low.begins_with(str(head)):
-			return _with(_things(r, w.substr(str(head).length())), HEADS[head])
+			return _with(_things(r, w.substr(str(head).length())), (HEADS[head] as Dictionary).duplicate(true))
+	var without := _m("^(.+?) without an? ([a-z]+|[+-]\\d/[+-]\\d) counter on (?:it|them)$", low)
+	if without != null:
+		return _with(_things(r, without.get_string(1)), {"none": [{"has_counter": without.get_string(2)}]})
+	## "creatures you control that share a creature type with it" (Mana Echoes): `kin_of`, whose types (AbilityExecutor._kin)
+	var kin := _m("^(.+?) that (don't share|doesn't share|shares?) a creature type with (~|enchanted creature|equipped creature|the sacrificed creature|it|that creature)$", low)
+	if kin != null:
+		var of := ""
+		match kin.get_string(3):
+			"~":
+				of = "SELF"
+			"enchanted creature", "equipped creature":
+				of = "HOST"
+			"the sacrificed creature":
+				of = "SACRIFICED"
+			_:
+				of = "EVENT" if r._other_it and not r._self_it and not r._event_group else ""
+		if of == "":
+			return {}
+		return _with(_things(r, kin.get_string(1)), {"kin_of": of} if kin.get_string(2).begins_with("share") else {"not_kin_of": of})
 	var m := _m("^(.+?) (?:with|that ha(?:s|ve)) ([a-z' ]+?(?:(?:, |,? or |,? and/or )[a-z' ]+?)*)$", w)
 	if m != null:
 		var any: Array = []
@@ -236,9 +285,6 @@ static func _attack(r: OracleIr, s: String) -> Dictionary:
 		if str(out["who"]) == "YOU":
 			## ("that player" is the one who is attacked)
 			out["about"] = "AT"
-		## (attacking two players at once is one attack)
-		if whom == "" and str(out["who"]) != "YOU":
-			out["at"] = "ANY"
 		var with := m.get_string(3)
 		if with == "":
 			return out if whom != "" or m.get_string(1).to_lower() != "you" else {}
@@ -278,7 +324,7 @@ static func _attack(r: OracleIr, s: String) -> Dictionary:
 			return {}
 		var at := m.get_string(2).strip_edges().to_lower()
 		if m.get_string(3) != "":
-			return _trig("SELF_ATTACKS_ALONE", subj2) if not subj2.has("batch") and at in ["", "a player"] else {}
+			return _trig("SELF_ATTACKS_ALONE", subj2, {"at_type": "PLAYER"} if at != "" else {}) if not subj2.has("batch") and at in ["", "a player"] else {}
 		var ev := _trig("EV_ATTACK", subj2)
 		if at != "":
 			ev["at"] = PLAYERS[at]
@@ -692,6 +738,8 @@ static func _players(r: OracleIr, s: String) -> Dictionary:
 			return {"on": "EV_DID", "who": who, "is": {"clash": true, "won": true}}
 		"roll a die":
 			return {"on": "EV_DIE", "who": who}
+		"face a dilemma":
+			return {"on": "EV_DILEMMA", "who": who}
 		"roll a die's highest natural result":
 			return {"on": "EV_DIE", "who": who, "is": {"highest": true}}
 		"manifest dread":
@@ -700,7 +748,11 @@ static func _players(r: OracleIr, s: String) -> Dictionary:
 			return {}
 	if _m("^get one or more (?:\\{e\\} ?)+$", what) != null and who == "YOU":
 		return {"on": "EV_ENERGY", "who": who}
-	var n := _m("^roll an? (\\d+)(?: or (higher|\\d+))?$", what)
+	## (CR 706.2: a natural 20 is what the die itself shows, before anything is added)
+	var n := _m("^roll a natural (\\d+)$", what)
+	if n != null:
+		return {"on": "EV_DIE", "who": who, "is": {"natural_%s" % n.get_string(1): true}}
+	n = _m("^roll an? (\\d+)(?: or (higher|\\d+))?$", what)
 	if n != null:
 		if n.get_string(2) == "higher":
 			return {"on": "EV_DIE", "who": who, "n_min": int(n.get_string(1))}
@@ -766,7 +818,7 @@ static func _causes(_r: OracleIr, s: String) -> Dictionary:
 			return {"on": "DISCARDED_SELF", "by_opponent": true}
 		return {"on": "DISCARDED", "who": "YOU", "by_opponent": true} if m.get_string(1).to_lower() == "a card" else {"on": "DISCARDED", "who": "YOU", "by_opponent": true, "batch": true}
 	if _m("^a spell or ability causes (?:a player|its controller) to shuffle their library$", s) != null:
-		return {"on": "EV_SHUFFLE", "who": "ANY", "is": {"caused": true}} if s.to_lower().contains("a player") else {}
+		return {"on": "EV_SHUFFLE", "who": "ANY", "is": {"caused": true}} if s.to_lower().contains("a player") else {"on": "EV_SHUFFLE", "who": "ANY", "is": {"own": true}}
 	if _m("^a spell or ability you control counters a spell$", s) != null:
 		return {"on": "EV_COUNTERED", "who": "YOU"}
 	if _m("^a spell you've cast is countered$", s) != null:
@@ -963,6 +1015,13 @@ static func _with_slot(r: OracleIr, s: String, creature: bool, how: Dictionary) 
 			first = i
 	if first < 0:
 		return _undo(r, t0, e0)
+	## ("remove all fuse counters from it and destroy it. That creature deals 4 damage to its controller.": known before it's gone)
+	if str(how.get("event", "")) == "OBJECT":
+		for i in e0:
+			var before: Dictionary = r._effects[i]
+			if str(before["kind"]) in ["DESTROY", "SACRIFICE", "MOVE_ZONE"] and bool((before["params"] as Dictionary).get("trigger_object", false)):
+				r._effects.insert(i, r._effects.pop_at(e0))
+				break
 	## (asked just before it's needed: "You may sacrifice one of them": first whether, then which)
 	if how.has("query") and first > e0 + 1:
 		var pick: Dictionary = r._effects[e0]
@@ -1057,10 +1116,11 @@ const NEW_ONES := ["PUT_FROM_HAND", "PUT_FROM_HAND_ATTACKING", "SEARCH", "SEARCH
 static func _other_one(r: OracleIr, s: String) -> bool:
 	if not str(r._event_on) in ["CREWS", "SADDLES"]:
 		return false
-	var m := _m("\\bthat (?:mount or vehicle|vehicle|mount)\\b", s)
+	var m := _m("(?i)\\bthat (?:mount or vehicle|vehicle|mount)\\b", s)
 	if m == null:
 		return false
-	return _with_slot(r, s.substr(0, m.get_start()) + "that permanent" + s.substr(m.get_end()), false, {"event": "OTHER"})
+	return _with_slot(r, s.substr(0, m.get_start()) + "that permanent" + s.substr(m.get_end()), false, {"event": "OTHER"}) \
+		or _with_slot(r, s.substr(0, m.get_start()) + "that creature" + s.substr(m.get_end()), true, {"event": "OTHER"})
 
 
 ## A card that went to a graveyard (or to exile): "exile that card", "put it onto the battlefield under your control"

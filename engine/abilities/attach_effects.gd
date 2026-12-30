@@ -292,7 +292,8 @@ static func host_of(entry: StackEntry, source: GameObject) -> int:
 ## `onto`: what the cards an effect is about to put onto the battlefield will be attached to.
 static func say_where(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, ref: Dictionary) -> void:
 	if ref.has("choose"):
-		engine.state.entering_among = ref["choose"]
+		## ("attached to a creature that shares a creature type with that creature")
+		engine.state.entering_among = ex._kin(engine, entry, source, ref["choose"])
 		return
 	var ids := host_ids(ex, engine, entry, source, ref)
 	engine.state.entering_host = int(ids[ids.size() - 1]) if not ids.is_empty() else NOWHERE

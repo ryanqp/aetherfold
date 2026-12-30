@@ -11,6 +11,10 @@ var until_combat: bool = false
 var until_turn_of: int = -1
 ## Any other duration, begun (engine/layers/lasting.gd: "for as long as ~ remains tapped"); until_eot is false then. Empty for none.
 var lasts: Dictionary = {}
+## "... until end of turn, or until any player rolls a 1, whichever comes first": that number; 0 for none.
+var ends_on_roll: int = 0
+## An ability of an ability sticker that another permanent has all the abilities of (Fair.relend).
+var on_loan: bool = false
 ## Layers 4 and 5: other changes to types and colors (keys: engine/layers/type_changes.gd): "Target land becomes an Island until end of turn".
 var change: Dictionary = {}
 var query: Dictionary = {}
@@ -23,10 +27,15 @@ var set_subtypes: PackedStringArray = PackedStringArray()
 ## Layer 7b. Flags distinguish "set to 0" from "do not set".
 var sets_power: bool = false
 var set_power: int = 0
+## An amount that goes on being counted while the effect lasts (null: `set_power` is all).
+var live_power: Variant = null
+var live_toughness: Variant = null
 var sets_toughness: bool = false
 var set_toughness: int = 0
 ## Layer 6.
 var add_keywords: PackedStringArray = PackedStringArray()
+## ("and can't have hexproof or shroud": gone for good while this lasts, whatever gives it later)
+var never_keywords: PackedStringArray = PackedStringArray()
 ## Layer 6: keywords lost ("Target creature loses flying until end of turn"), in timestamp order with the grants (CR 613.7).
 var remove_keywords: PackedStringArray = PackedStringArray()
 var gain_ability_ids: Array = []

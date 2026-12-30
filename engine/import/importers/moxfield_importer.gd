@@ -22,11 +22,18 @@ static func parse(json: Dictionary, source_url: String = "") -> NormalizedDeck:
 	deck.name = DeckText.sanitize_name(str(json.get("name", json.get("displayName", "Moxfield Deck"))))
 	_ingest_board(deck, json.get("commanders", null), true)
 	_ingest_board(deck, json.get("mainboard", null), false)
+	## (an Attraction deck and sticker sheets are listed with the deck; the game sets them apart, DemoSetup._deal)
+	var aside := ["attractions", "stickers"]
 	if deck.total_cards() == 0:
 		var boards: Variant = json.get("boards", {})
 		if boards is Dictionary:
 			_ingest_board(deck, (boards as Dictionary).get("commanders", {}), true)
 			_ingest_board(deck, (boards as Dictionary).get("mainboard", {}), false)
+			for b in aside:
+				_ingest_board(deck, (boards as Dictionary).get(b, {}), false)
+	else:
+		for b2 in aside:
+			_ingest_board(deck, json.get(b2, null), false)
 	if json.has("cards") and json.get("cards") is Array:
 		for c in json.get("cards"):
 			if not (c is Dictionary):

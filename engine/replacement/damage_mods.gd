@@ -20,6 +20,23 @@ static func changed(engine: RulesEngine, target: GameObject, pid: int, amount: i
 		return amount
 	var steps: Array = []
 	var dealer: GameObject = engine.state.objects.get(source_id)
+	## "Each time target permanent would deal damage ... this turn, it deals double that damage"
+	for on_turn in (dealer.marks.get("deals_double", []) if dealer != null else []):
+		if int(on_turn) == engine.state.turn_number:
+			steps.append([{"times": 2}, 0])
+	## "The next time that source would deal damage this turn, it deals double that damage instead." (Desperate Gambit: all of it that's dealt at once)
+	var next: Dictionary = dealer.marks.get("next_doubled", {}) if dealer != null else {}
+	if int(next.get("turn", -1)) == engine.state.turn_number and int(next["used_in"]) in [-1, engine.state.damage_event] and (combat or not bool(next.get("combat", false))):
+		next["used_in"] = engine.state.damage_event
+		steps.append([{"times": 2}, 0])
+	## "Until your next turn, if that creature would deal combat damage to one of your opponents, it deals triple that damage" (Jeska)
+	for more in (dealer.marks.get("hits_harder", []) if dealer != null and combat and target == null and pid >= 0 else []):
+		if pid != int(more.by) and int(engine.state.players[int(more.by)].turns_taken) == int(more.turns):
+			steps.append([{"times": int(more.times)}, 0])
+	## "Until your next turn, if a source would deal damage to that player or a permanent that player controls, it deals double that damage instead."
+	for row in engine.state.hurt_more:
+		if int(row.pid) == (target.controller_id if target != null else pid) and int(engine.state.players[int(row.by)].turns_taken) == int(row.turns):
+			steps.append([{"times": 2}, 0])
 	for oid in bf.sources():
 		var o: GameObject = engine.state.objects.get(oid)
 		if o == null or o.face_down or o.phased_out or not (o.definition is CardDefinition):
@@ -32,6 +49,10 @@ static func changed(engine: RulesEngine, target: GameObject, pid: int, amount: i
 			if mod.has("combat") and bool(mod["combat"]) != combat:
 				continue
 			if not _to_ok(engine, o, mod["to"], target, pid) or not _from_ok(engine, o, mod["from"], dealer):
+				continue
+			## ("a source controlled by one of the chosen players ... to the other chosen player or a permanent that player controls")
+			if bool((mod["from"] as Dictionary).get("other_seat", false)) and (dealer == null or dealer.controller_id == (target.controller_id if target != null else pid) \
+					or not (o.marks.get("two_seats", []) as Array).has(dealer.controller_id)):
 				continue
 			if mod.has("cond") and not engine.layers.condition_met(engine.state, o, mod["cond"]):
 				continue
@@ -95,6 +116,10 @@ static func _one(amount: int, step: Array) -> int:
 static func _to_ok(engine: RulesEngine, o: GameObject, to: Dictionary, target: GameObject, pid: int) -> bool:
 	if to.has("any_of"):
 		return (to["any_of"] as Array).any(func(t: Dictionary) -> bool: return _to_ok(engine, o, t, target, pid))
+	## ("one of the chosen players": Sower of Discord; "the other chosen player or a permanent that player controls": Bitter Feud, with _from_ok)
+	if to.has("two_seats"):
+		var whose := target.controller_id if target != null else pid
+		return (target == null or str(to["two_seats"]) == "THINGS") and (o.marks.get("two_seats", []) as Array).has(whose)
 	if to.has("pid") or to.has("oid"):
 		return pid == int(to["pid"]) and target == null if to.has("pid") else target != null and target.object_id == int(to["oid"])
 	if target == null:
@@ -105,6 +130,8 @@ static func _to_ok(engine: RulesEngine, o: GameObject, to: Dictionary, target: G
 				return pid != o.controller_id
 			"YOU":
 				return pid == o.controller_id
+			"CHOSEN":
+				return pid == o.chosen_player
 			"ENCHANTED":
 				return o.attached_to != 0 and TargetingManager.decode_player(o.attached_to) == pid
 		return false
@@ -112,6 +139,9 @@ static func _to_ok(engine: RulesEngine, o: GameObject, to: Dictionary, target: G
 		return target.object_id == o.object_id
 	if bool(to.get("host", false)):
 		return target.object_id == o.attached_to
+	## ("creatures banded with ~")
+	if bool(to.get("banded", false)):
+		return engine.Bands.mates(engine, o.object_id).has(target.object_id)
 	if bool(to.get("other", false)) and target.object_id == o.object_id:
 		return false
 	return to.has("object") and _q_ok(engine, target, o, to["object"])
@@ -145,6 +175,11 @@ static func _from_ok(engine: RulesEngine, o: GameObject, from: Dictionary, deale
 		return false
 	if bool(from.get("spell", false)) and dealer.zone != EngineEnums.ZoneId.STACK:
 		return false
+	## ("by spells that target it")
+	if bool(from.get("aims_at_me", false)):
+		var top: StackEntry = engine.state.acting.back() if not engine.state.acting.is_empty() else null
+		if top == null or top.kind != StackEntry.Kind.SPELL or top.object_id != dealer.object_id or not top.targets.any(func(t: Variant) -> bool: return int(t) == o.object_id):
+			return false
 	if from.has("parity") and not (dealer.definition is CardDefinition and (dealer.definition as CardDefinition).cmc % 2 == int(from["parity"])):
 		return false
 	return not from.has("q") or _q_ok(engine, dealer, o, from["q"])

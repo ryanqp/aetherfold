@@ -242,6 +242,9 @@ static func _question(p: Dictionary, pick: Dictionary, so_far: int, may_stop: bo
 		goes = " to put onto %s" % NAMES["BATTLEFIELD"] if str(parts[0]["to"]) == "BATTLEFIELD" else " for %s" % NAMES[str(parts[0]["to"])]
 		if str(parts[0]["to"]) == "TOP" and (bool(pick.get("any", false)) or str(pick.get("n", 1)) != "1"):
 			goes += " (the first one you choose ends up on top)"
+	if not (p.get("zones", []) as Array).has("LIBRARY"):
+		return "Choose a card from your %s%s%s." % [" or ".join(PackedStringArray((p.get("zones", []) as Array).map(func(z: Variant) -> String: return str(z).to_lower()))),
+			goes, " (or skip)" if may_stop else ""]
 	return "Search your %s: choose a card%s%s%s." % [" and ".join(PackedStringArray((p.get("zones", []) as Array).map(func(z: Variant) -> String: return str(z).to_lower()))),
 		goes, ", %d chosen" % so_far if so_far > 0 else "", " (or skip)" if may_stop else ""]
 
@@ -252,7 +255,7 @@ static func _fitting(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	var names := {}
 	for z in p.get("zones", ["LIBRARY"]):
 		var zone: Zone = engine.state.zones.get_zone(int(SearchEffects.ZONES[str(z)]), entry.controller_id)
-		for oid in zone.object_ids:
+		for oid in (SearchEffects.open(engine, entry.controller_id, entry.controller_id) if str(z) == "LIBRARY" else zone.object_ids):
 			var c: GameObject = engine.state.objects.get(oid)
 			if c == null or picked.has(int(oid)) or not (c.definition is CardDefinition) or not Query._matches(c, ref, filt):
 				continue

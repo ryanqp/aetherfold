@@ -7,14 +7,119 @@ const WORD_NUM := {
 }
 
 
+## "A deck with this commander can have Angel cards of any color identity and any basic land cards." (Rulebreaker): {"kinds": [words a card has to be
+## all of, ...], "basics" | "lands": true, "mv_min", "no_limit": true}; {} for a line that isn't one.
+static func deck_rule(line: String) -> Dictionary:
+	var low := line.to_lower().strip_edges().trim_suffix(".").trim_prefix("rulebreaker — ")
+	if low.ends_with(" has no maximum deck size") and low.begins_with("a deck with this commander"):
+		return {"no_limit": true}
+	## (Tolabow: `one_color` = the types of card that may bring in one more color, the same for all of them)
+	var more := RegEx.create_from_string("^if .+ is your commander, the color identity of ([a-z]+) and ([a-z]+) cards in your deck can include one color of your choice not in your commander's color identity, and your deck can have any basic land cards$").search(low)
+	if more != null:
+		return {"basics": true, "one_color": [more.get_string(1), more.get_string(2)]}
+	## "If ~ is your commander, choose a color before the game begins. ~ is the chosen color." (its color identity then, CR 903.4)
+	if RegEx.create_from_string("if .+ is your commander, choose a color before the game begins\\. .+ is the chosen color$").search(low) != null:
+		return {"own_hue": true}
+	var m := RegEx.create_from_string("^a deck with this commander can have (.+)$").search(low)
+	if m == null:
+		return {}
+	if m.get_string(1) == "any land cards":
+		return {"lands": true}
+	m = RegEx.create_from_string("^([a-z ]+?) cards(?: with mana value (\\d+) or greater)? of any color identity and any basic land cards$").search(m.get_string(1))
+	if m == null:
+		return {}
+	var out := {"basics": true, "kinds": []}
+	for kind in m.get_string(1).split(" and "):
+		(out["kinds"] as Array).append(Array(kind.strip_edges().split(" ", false)))
+	if m.get_string(2) != "":
+		out["mv_min"] = int(m.get_string(2))
+	return out
+
+
+static func _of_types(row: Dictionary, rule: Dictionary) -> bool:
+	var line := str(row.get("type_line", "")).to_lower()
+	return (rule["one_color"] as Array).any(func(w: Variant) -> bool: return line.contains(str(w)))
+
+
+static func _beyond(row: Dictionary, allowed: Variant) -> Array:
+	return Array(row.get("color_identity", [])).map(func(c: Variant) -> String: return str(c)).filter(func(c: String) -> bool: return not c in allowed)
+
+
+## "one color of your choice not in your commander's color identity": the one most of the deck's cards need.
+## The color a deck needs from a commander that is the color you choose: the one outside of `allowed` that most cards bring in ("W" when none does).
+static func hue_needed(rows: Array, allowed: PackedStringArray) -> String:
+	var votes := {}
+	for row in rows:
+		for c in _beyond(row, allowed):
+			votes[c] = int(votes.get(c, 0)) + 1
+	var best := ""
+	for c in ["W", "U", "B", "R", "G"]:
+		if int(votes.get(c, 0)) > int(votes.get(best, 0)):
+			best = c
+	if best == "":
+		for c in ["W", "U", "B", "R", "G"]:
+			if best == "" and not c in allowed:
+				best = c
+	return best
+
+
+static func _choose_hue(rule: Dictionary, deck_rows: Array, allowed: PackedStringArray) -> void:
+	var votes := {}
+	for row in deck_rows:
+		if _of_types(row, rule):
+			var out := _beyond(row, allowed)
+			if out.size() == 1:
+				votes[out[0]] = int(votes.get(out[0], 0)) + 1
+	rule["allowed"] = allowed
+	for c in votes:
+		if not rule.has("hue") or int(votes[c]) > int(votes[rule["hue"]]):
+			rule["hue"] = c
+
+
+## Whether one of the commanders' own rules lets that card be of any color identity.
+func _rule_allows(row: Dictionary, rules: Array) -> bool:
+	var words := Array(str(row.get("type_line", "")).to_lower().replace("—", " ").split(" ", false))
+	for r in rules:
+		var rule: Dictionary = r
+		if bool(rule.get("lands", false)) and words.has("land"):
+			return true
+		if bool(rule.get("basics", false)) and words.has("land") and words.has("basic"):
+			return true
+		if rule.has("one_color"):
+			if _of_types(row, rule) and _beyond(row, rule["allowed"]) == [str(rule.get("hue", ""))]:
+				return true
+			continue
+		if float(row.get("cmc", 0)) >= float(rule.get("mv_min", 0)) \
+				and (rule.get("kinds", []) as Array).any(func(all: Array) -> bool: return all.all(func(w: String) -> bool: return words.has(w))):
+			return true
+	return false
+
+
 func validate(deck: NormalizedDeck, rows: Dictionary, unresolved: PackedStringArray = PackedStringArray()) -> Dictionary:
 	var errors := PackedStringArray()
 	var warnings := PackedStringArray()
-	var total := deck.total_cards()
+	## An Attraction deck and sticker sheets are apart from the deck (CR 717.3, 123.2): ten or more, each a different card.
+	var aside := {"Attractions": 0, "sticker sheets": 0}
+	for held in deck.mainboard:
+		var kind := str((rows.get(str((held as Dictionary).get("name", "")), {}) as Dictionary).get("type_line", ""))
+		if kind.contains("Attraction"):
+			aside["Attractions"] += int((held as Dictionary).get("quantity", 1))
+		elif kind == "Stickers":
+			aside["sticker sheets"] += int((held as Dictionary).get("quantity", 1))
+	for what in aside:
+		if int(aside[what]) > 0 and int(aside[what]) < 10:
+			warnings.append("Only %d %s: a deck that uses them needs at least 10." % [int(aside[what]), what])
+	var total := deck.total_cards() - int(aside["Attractions"]) - int(aside["sticker sheets"])
+	var rules: Array = []
+	for lead in deck.commanders:
+		for text in _text_lines(rows.get(str((lead as Dictionary).get("name", "")), {})):
+			if not deck_rule(text).is_empty():
+				rules.append(deck_rule(text))
+	var no_limit := rules.any(func(r: Dictionary) -> bool: return bool(r.get("no_limit", false)))
 	if total < 100:
 		var need := 100 - total
 		errors.append("Deck contains %d cards including commander. Add %d card%s." % [total, need, "s" if need != 1 else ""])
-	elif total > 100:
+	elif total > 100 and not no_limit:
 		errors.append("Deck contains %d cards. Commander decks must contain exactly 100 cards." % total)
 	if deck.commanders.is_empty():
 		errors.append("No commander found.")
@@ -38,6 +143,13 @@ func validate(deck: NormalizedDeck, rows: Dictionary, unresolved: PackedStringAr
 			var cs := str(c)
 			if not cs in allowed_ci:
 				allowed_ci.append(cs)
+	for own in rules:
+		if (own as Dictionary).has("own_hue"):
+			var hue := hue_needed(deck.mainboard.map(func(e: Variant) -> Dictionary: return rows.get(str((e as Dictionary).get("name", "")), {})), allowed_ci)
+			if hue != "":
+				allowed_ci.append(hue)
+		if (own as Dictionary).has("one_color"):
+			_choose_hue(own, deck.mainboard.map(func(e: Variant) -> Dictionary: return rows.get(str((e as Dictionary).get("name", "")), {})), allowed_ci)
 	var copies := {}
 	for e2 in deck.mainboard:
 		var n2 := str(e2.get("name", ""))
@@ -48,7 +160,7 @@ func validate(deck: NormalizedDeck, rows: Dictionary, unresolved: PackedStringAr
 			continue
 		if not bool(row2.get("commander_legal", true)):
 			errors.append("Not Commander-legal: %s" % n2)
-		if not _ci_subset(row2.get("color_identity", []), allowed_ci) and not allowed_ci.is_empty():
+		if not _ci_subset(row2.get("color_identity", []), allowed_ci) and not allowed_ci.is_empty() and not _rule_allows(row2, rules):
 			var extra := _ci_outside(row2.get("color_identity", []), allowed_ci)
 			errors.append("Illegal card:\n%s\n\nReason:\n%s color identity is outside the commander's color identity." % [n2, extra])
 		var maxc := _max_copies(row2)

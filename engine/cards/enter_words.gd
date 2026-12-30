@@ -159,7 +159,7 @@ static func group(s: String) -> Dictionary:
 	var r := OracleIr.new()
 	var others := who.begins_with("other ")
 	## "each creature you control that's a Wolf or a Werewolf", "each nontoken creature you control that wasn't cast from your hand"
-	var more := _m("^(.+? you control) that(?:'s an? (.+)| (wasn't cast from your hand))$", who)
+	var more := _m("^(.+? you control) that(?:'s an? (.+)| (wasn't cast from your hand)| (has an adventure))$", who)
 	var kinds: Array = []
 	if more != null:
 		who = more.get_string(1)
@@ -172,6 +172,8 @@ static func group(s: String) -> Dictionary:
 			if q.has("subtype") or q.has("subtype_any"):
 				return {}
 			q["subtype_any"] = kinds
+		elif more.get_string(4) != "":
+			q["adventure"] = true
 		else:
 			q["not_cast_from"] = "HAND"
 	if q.is_empty() or not OracleIr.words_known(q):

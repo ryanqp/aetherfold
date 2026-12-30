@@ -23,6 +23,20 @@ Every keyword now has a row, and none is marked MISSING. Rule numbers in older r
 Library searches (`SEARCH_LIBRARY`) now ask the person at the table which card to take (duplicates by name are
 listed once, and they may decline). The bot still picks for itself.
 
+## Fixed since (December 2026)
+| Keyword | CR | What changed |
+|---|---|---|
+| Prototype | 702.160, 718 | The spell and the permanent have the prototype's mana cost, color, power and toughness (`CardDefinition.as_prototype`); the card is whole again in any other zone |
+| First / double strike | 510.4 | Two combat damage steps: triggers from the first one resolve and players may act before the second |
+| Adventure, split, aftermath, fuse, splice | 702.47, 702.102, 702.127, 709, 715 | The other half chooses its own targets, is cast at its own speed and with its own X; an adventurer can be cast from exile |
+| Detain | 701.35 | The creature really can't attack, block or use its abilities until your next turn |
+| Gift | 702.174 | A tapped Fish, an Octopus and an extra turn arrive |
+| Madness / miracle with {X} | 702.35, 702.94 | X is asked for before the cost is paid |
+| Suspected | 701.60 | A suspected creature can't block |
+| Support, adapt, level up, station | 701.41, 701.46, 702.87, 702.184 | Counters go through the rules that add to or double them; support chooses targets |
+| Infect, modular | 702.90, 702.43 | Damage outside combat gives poison; modular's counters only go on artifact creatures |
+| Banding | 702.22 | Creatures attack as a band (any number with banding and at most one without), blocking one blocks them all, and the banding player divides the damage (`engine/combat/bands.gd`; the attacking player of a band has its damage divided for them) |
+
 ## Not read yet
 - `waterbend {X}` costs and "unless you waterbend {N}" (Foggy Swamp Visions, Waterbending Lesson ...).
 - "As long as you have an enduring story ..." conditions on the storied cards; only the designation is tracked.

@@ -17,7 +17,7 @@ func suite_name() -> String:
 
 func suite_setup(_ctx: Dictionary) -> void:
 	db = Play.load_db(["Prodigal Sorcerer", "Llanowar Elves", "Serra Angel", "Grizzly Bears", "Hill Giant", "Lightning Bolt",
-		"Forest", "Mountain", "Island"])
+		"Forest", "Mountain", "Island", "Jace Beleren"])
 
 
 func _table_with_session() -> Array:
@@ -323,6 +323,58 @@ func test_drag_a_creature_onto_the_rivals_side_attacks_with_it() -> void:
 	var before := Play.life(engine, 1)
 	_key(table, KEY_A)
 	assert_eq(Play.life(engine, 1), before - 2, "the Bears hit for 2")
+	table.free()
+
+
+func test_picked_creatures_attack_the_planeswalker_you_click() -> void:
+	var pair := _table_with_session()
+	var table: Node = pair[0]
+	var session: GameSession = pair[1]
+	var engine := session.engine
+	var bears := Play.put(engine, db, 0, EngineEnums.ZoneId.BATTLEFIELD, "Grizzly Bears")
+	var giant := Play.put(engine, db, 0, EngineEnums.ZoneId.BATTLEFIELD, "Hill Giant")
+	var elf := Play.put(engine, db, 0, EngineEnums.ZoneId.BATTLEFIELD, "Llanowar Elves")
+	var jace := Play.put(engine, db, 1, EngineEnums.ZoneId.BATTLEFIELD, "Jace Beleren")
+	jace.counters["loyalty"] = 6
+	session.rebuild_view()
+	table._refresh()
+	var j := str(jace.object_id)
+	## Bears by double-click, then a click on Jace.
+	table._on_card_double_click(str(bears.object_id))
+	table._on_select(j)
+	assert_eq(table._attack_aims, {str(bears.object_id): j})
+	## The Giant is dragged onto Jace; the Elves stay on the player.
+	var data: Variant = table._drag_card(Vector2.ZERO, table._board().find_card(str(giant.object_id)), "battlefield")
+	assert_true(table._can_drop_on(Vector2.ZERO, data, "rival", j))
+	table._drop_on(Vector2.ZERO, data, "rival", j)
+	table._on_card_double_click(str(elf.object_id))
+	assert_eq(table._attack_aims.size(), 2)
+	## A second click on Jace takes them back, a third sends everything.
+	table._on_select(j)
+	assert_eq(table._attack_aims.size(), 3, "the Elves had nothing yet: they go too")
+	table._on_select(j)
+	assert_eq(table._attack_aims.size(), 0)
+	table._drop_on(Vector2.ZERO, data, "rival", j)
+	assert_eq(table._attack_aims, {str(giant.object_id): j})
+	_key(table, KEY_A)
+	assert_eq(int(jace.counters["loyalty"]), 3, "the Giant hit Jace for 3")
+	assert_eq(Play.life(engine, 1), 37, "the Bears and the Elves hit the player")
+	assert_eq(table._attack_aims.size(), 0)
+	table.free()
+
+
+func test_a_guests_attack_on_a_planeswalker_runs_on_the_host() -> void:
+	var pair := _table_with_session()
+	var table: Node = pair[0]
+	var session: GameSession = pair[1]
+	var engine := session.engine
+	var bears := Play.put(engine, db, 0, EngineEnums.ZoneId.BATTLEFIELD, "Grizzly Bears")
+	var jace := Play.put(engine, db, 1, EngineEnums.ZoneId.BATTLEFIELD, "Jace Beleren")
+	jace.counters["loyalty"] = 6
+	Play.to_step(engine, EngineEnums.Step.DECLARE_ATTACKERS)
+	table.apply_net_action("attack_with", {"ids": [bears.object_id], "at": {bears.object_id: jace.object_id}}, 0)
+	assert_eq(int(jace.counters["loyalty"]), 4)
+	assert_eq(Play.life(engine, 1), 40)
 	table.free()
 
 

@@ -173,8 +173,8 @@ const KEYWORDS := {
 	"exert": {"status": "READ", "cr": "701.43", "note": "It won't untap during your next untap step; asked as it attacks."},
 	"assemble": {"status": "NONE", "cr": "701.45", "note": "Unstable Contraptions are not part of these rules."},
 	"venture into the dungeon": {"status": "READ", "cr": "701.49", "note": "Move your venture marker through a dungeon; room abilities trigger."},
-	"open an attraction": {"status": "NONE", "cr": "701.51", "note": "Needs an Attraction deck, which a Commander duel doesn't have."},
-	"roll to visit your attractions": {"status": "NONE", "cr": "701.52", "note": "Needs Attractions."},
+	"open an attraction": {"status": "READ", "cr": "701.51", "note": "Put the top card of your Attraction deck onto the battlefield."},
+	"roll to visit your attractions": {"status": "READ", "cr": "701.52", "note": "Roll a six-sided die; you visit each of your Attractions that has that number lit."},
 	"the ring tempts you": {"status": "READ", "cr": "701.54", "note": "Choose your Ring-bearer; The Ring emblem grows its abilities."},
 	"face a villainous choice": {"status": "READ", "cr": "701.55", "note": "The player chooses one of the two options."},
 	"time travel": {"status": "READ", "cr": "701.56", "note": "Add or remove a time counter on each chosen permanent or suspended card."},
@@ -267,7 +267,7 @@ const KEYWORDS := {
 	"ravenous": {"status": "READ", "cr": "702.156", "note": "Enters with X +1/+1 counters; draw a card if X is 5 or more."},
 	"squad": {"status": "ENFORCED", "cr": "702.157", "note": "Pay the squad cost any number of times for token copies as it enters."},
 	"space sculptor": {"status": "PARTIAL", "cr": "702.158", "note": "Creatures get sectors (alpha, beta, gamma)."},
-	"visit": {"status": "NONE", "cr": "702.159", "note": "Attractions only."},
+	"visit": {"status": "ENFORCED", "cr": "702.159", "note": "Happens when you roll one of its lit numbers at the start of your first main phase."},
 	"prototype": {"status": "ENFORCED", "cr": "702.160", "note": "Cast it with the smaller cost and power/toughness."},
 	"living metal": {"status": "ENFORCED", "cr": "702.161", "note": "An artifact creature during your turn."},
 	"more than meets the eye": {"status": "ENFORCED", "cr": "702.162", "note": "Cast it converted for this cost."},
@@ -291,7 +291,9 @@ const KEYWORDS := {
 	"station": {"status": "ENFORCED", "cr": "702.184", "note": "Tap another creature: charge counters equal to its power (sorcery speed)."},
 	"warp": {"status": "ENFORCED", "cr": "702.185", "note": "Cast it for its warp cost; exiled at the end step and castable later from exile."},
 	"infinity": {"status": "ENFORCED", "cr": "702.186", "note": "∞ abilities work while it is harnessed."},
+	"beam me up": {"status": "READ", "cr": "702", "note": "Cast it from your graveyard for its beam me up cost, returning a creature you control to its owner's hand; exiled afterwards."},
 	"mayhem": {"status": "ENFORCED", "cr": "702.187", "note": "If you discarded it this turn, cast it from your graveyard for its mayhem cost."},
+	"sticker kicker": {"status": "ENFORCED", "cr": "702.33h", "note": "Pay extra as you cast it: you get {TK}, then you may put a sticker on it (before it resolves)."},
 	"web-slinging": {"status": "ENFORCED", "cr": "702.188", "note": "Alternative cost: also return a tapped creature you control to its owner's hand."},
 	"firebending": {"status": "READ", "cr": "702.189", "note": "When it attacks, add N {R} that lasts until end of combat."},
 	"sneak": {"status": "ENFORCED", "cr": "702.190", "note": "In the declare blockers step, return an unblocked attacker to cast it entering tapped and attacking."},
@@ -326,7 +328,7 @@ static func lookup(line: String) -> Dictionary:
 		if low == key or (low.begins_with(key) and key.length() > best.length() and _boundary(low, key.length())):
 			best = key
 	## Islandwalk, nonbasic landwalk ... are all landwalk (CR 702.14).
-	if best == "" and RegEx.create_from_string("^(?:nonbasic |legendary |snow |desert )?(?:plains|island|swamp|mountain|forest|land|desert)walk$").search(low) != null:
+	if best == "" and RegEx.create_from_string("^(?:nonbasic |legendary |snow |desert )?(?:plains|island|swamp|mountain|forest|land|desert|cave|gate|lair|locus|mine|planet|power-plant|sphere|tower|town|urza's)walk$").search(low) != null:
 		best = "landwalk"
 	## "Plainscycling {2}", "Wizardcycling {3}" are all typecycling (CR 702.29e).
 	if best == "":
@@ -347,6 +349,20 @@ static func _boundary(low: String, n: int) -> bool:
 
 
 ## Whether every comma-separated part of a line is a keyword the engine already handles (or needs none).
+## "Flying; banding (Any creatures ...)", "Protection from black; flanking": keyword lines written with semicolons, with commas instead.
+static func tidy(text: String) -> String:
+	if not text.contains("; "):
+		return text
+	var out: Array = []
+	for raw in text.split("\n"):
+		var l := str(raw)
+		var head := l.get_slice("(", 0)
+		if head.contains("; ") and Array(head.strip_edges().split("; ")).all(func(p: String) -> bool: return not lookup(p).is_empty()):
+			l = head.replace("; ", ", ") + l.substr(head.length())
+		out.append(l)
+	return "\n".join(PackedStringArray(out))
+
+
 static func line_is_handled(line: String) -> bool:
 	## "Partner with Trynn, Champion of Freedom": the partner's name may hold a comma.
 	if line.to_lower().begins_with("partner with "):
@@ -361,6 +377,8 @@ static func line_is_handled(line: String) -> bool:
 	if pi > 0:
 		parts = line.substr(0, pi).trim_suffix(" ").trim_suffix(",").split(",")
 		parts.append(line.substr(pi))
+	elif pi == 0 and _color_protection(line):
+		parts = PackedStringArray([line])
 	else:
 		parts = line.split(",")
 	for part in parts:
@@ -426,6 +444,25 @@ static func _read_qualities(low: String) -> Array:
 		return []
 	if rest in ["each color", "all colors"]:
 		rest = "white, blue, black, red, green"
+	## (the colors of what has it: RulesEngine.protections)
+	if rest == "each of its colors":
+		return [{"own_colors": true}]
+	if RegEx.create_from_string("^each of (?:that|the exiled) (?:creature|permanent|spell)'s colors$").search(rest) != null:
+		return [{"seat_colors": true}]
+	if rest == "each of your opponents":
+		return [{"foes": true}]
+	## (Volatile Stormdrake: spells still can)
+	if rest == "activated and triggered abilities":
+		return [{"abilities": true}]
+	## (what these are, as things stand: LayerManager.settled_keyword)
+	if rest in ["each color that's not in your commander's color identity", "each mana value among artifacts you control", "each of the exiled card's card types"]:
+		return [{"seat_colors": true}]
+	## (the colors among what the giver's controller controls: LayerManager.settled_keyword)
+	if rest == "each color among permanents you control":
+		return [{"seat_colors": true}]
+	## (a seat, named as the effect resolved: "protection from that player")
+	if rest.begins_with("player ") and rest.trim_prefix("player ").is_valid_int():
+		return [{"player": int(rest.trim_prefix("player "))}]
 	var out: Array = []
 	var letters := {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
 	for part in rest.replace(", and from ", ",").replace(" and from ", ",").replace(", from ", ",").replace(", and ", ",").replace(" and ", ",").split(","):
@@ -439,6 +476,27 @@ static func _read_qualities(low: String) -> Array:
 		var mv := RegEx.create_from_string("^mana value (\\d+) or (less|greater)$").search(w)
 		if mv != null:
 			out.append({"mv_min" if mv.get_string(2) == "greater" else "mv_max": int(mv.get_string(1))})
+			continue
+		if w in ["odd mana values", "even mana values"]:
+			out.append({"query": {"mv_parity": w.get_slice(" ", 0)}})
+			continue
+		if w == "spells":
+			out.append({"spells": true})
+			continue
+		if w == "permanents that were cast this turn":
+			out.append({"cast_now": true})
+			continue
+		if w == "creatures your opponents control":
+			out.append({"theirs": {"type": "creature"}})
+			continue
+		if w == "creatures with two or more creature types":
+			out.append({"query": {"type": "creature", "kinds_min": 2}})
+			continue
+		if w.begins_with("mana value ") and w.trim_prefix("mana value ").is_valid_int():
+			out.append({"query": {"mv": int(w.trim_prefix("mana value "))}})
+			continue
+		if w.begins_with("mana values other than "):
+			out.append({"query": {"none": [{"mv": int(w.trim_prefix("mana values other than "))}]}})
 			continue
 		var one := w.trim_suffix("s")
 		if QUALITY_TYPES.has(w) or QUALITY_TYPES.has(one):

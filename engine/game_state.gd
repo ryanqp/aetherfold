@@ -16,6 +16,7 @@ var next_timestamp: int = 1
 var turn_number: int = 1
 ## Set by "End the turn" (Time Stop): the engine jumps to the cleanup step as soon as the spell has finished resolving.
 var end_turn_requested: bool = false
+var end_combat_requested: bool = false
 ## Extra turns (CR 500.7), next one first: [{pid, lose}]; "lose" ends that player's game at the end step of that turn.
 var extra_turns: Array = []
 var lose_at_end_turn: int = -1
@@ -23,7 +24,18 @@ var lose_at_end_turn: int = -1
 ## step_queue is the steps still to come before the normal order resumes. combats_this_turn counts beginning of combat steps.
 var pending_phases: Array = []
 var step_queue: Array = []
+## Draws that are something else this turn, made by an effect (DrawRules.make).
+var draw_rules: Array = []
+## The card whose cycling ability is drawing right now (DrawRules, `cycled`).
+var cycling_card: GameObject = null
+## What the additional combat phase going on says of itself: {only, begin} (TurnRules.steps_of); {} for any other.
+var combat_note: Dictionary = {}
+## Whose normal turn came last, while extra turns are taken (CR 500.7): the turns go on from there. -1 when the last turn was a normal one.
+var turn_from: int = -1
+## Whether this turn is an extra one ("can't attack during extra turns").
+var extra_turn_now: bool = false
 var combats_this_turn: int = 0
+var end_steps_this_turn: int = 0
 ## Game-wide effects for one turn, as {name: turn_number} ("Damage can't be prevented this turn": no_prevention).
 var turn_marks: Dictionary = {}
 ## "If a creature would die this turn, exile it instead.": [{rule, src, turn}] (InsteadRules)
@@ -35,17 +47,30 @@ var homeless: Array = []
 var entering_host: int = 0
 var entering_among: Dictionary = {}
 var entering_face_down: bool = false
+## While an effect puts things onto the battlefield face down, what they look like there: {type_line, p, t} ("They're 2/2 Cyberman artifact
+## creatures."); {} the rest of the time.
+var entering_down: Dictionary = {}
 var resolving: int = 0
+## Who controls the spell or ability resolving now, whoever is acting in it; -1 between them ("Spells and abilities your opponents control can't
+## cause you to sacrifice permanents.").
+var forced_by: int = -1
 ## The rules engine this game runs on (for Query limits: "with mana value X or less" needs an amount worked out).
 var engine: WeakRef = null
 ## Everything declared as an attacker this turn: [{id, controller, defender}] (Search Party Captain, Witchstalker Frenzy).
 var attacks_this_turn: Array = []
+## Every block declared this turn: [{attacker, blocker, combat}], the creatures themselves and which combat it was (Query `fought`:
+## "that blocked or was blocked by a Zombie this turn").
+var blocks_this_turn: Array = []
 ## Every permanent that entered this turn: {obj, controller} ("if an artifact entered the battlefield under your control this turn").
 ## The permanent entering right now, while what it enters with is worked out: it isn't on the battlefield yet for a count (0: none).
 var entering_id: int = 0
 var entered_this_turn: Array = []
 ## CR 724: the player who is the monarch (draws at their end step), -1 for none.
 var monarch_id: int = -1
+## Who was the monarch as this turn began.
+var monarch_was: int = -1
+## player id -> the turn they can't become the monarch ("You can't become the monarch this turn.")
+var no_monarch: Dictionary = {}
 var active_player_id: int = 0
 var priority_player_id: int = 0
 var passed_since_action: Array[int] = []
@@ -97,6 +122,12 @@ var day_night: String = ""
 var initiative_id: int = -1
 ## Permanents put into a graveyard from the battlefield this turn (gravestorm).
 var died_this_turn: int = 0
+## The event log's number as this turn began: what came after it happened this turn (TurnLog).
+var turn_seq: int = 0
+## [turn, player]: tokens the others would create that turn come under this player's control instead (ZoneManager.create).
+var token_thief: Array = []
+## What entered the battlefield in the turn before this one (as entered_this_turn).
+var entered_last_turn: Array = []
 ## Counts the times combat damage was dealt (first strike and regular damage are two, CR 510.4), so that "whenever one or more creatures
 ## you control deal combat damage to a player" triggers once for each.
 var combat_damage_batch: int = 0
@@ -124,6 +155,35 @@ var control: Array = []
 var home: Dictionary = {}
 ## "Sacrifice it when you lose control of ~.": {lasts, oid, act, pid, src}, waiting for that duration to be over.
 var when_over: Array = []
+## Left or right (Teyo): {way: 1 | -1, by, turns}, who can be attacked until `by`'s next turn. {turn, hue}: the only color lands make this turn.
+## [{pid, turn, query}]: the next such spell cast from that hand goes back there (RobinEffects).
+var one_way: Dictionary = {}
+## The permanents that were untapped as this turn began (Rasputin Dreamweaver).
+var began_untapped: Array = []
+## "This turn and next turn, creatures can't attack, and players and permanents can't be the targets of spells or activated abilities." (Peace
+## Talks): the turn it was said in, -9 = never.
+var hush: int = -9
+## Cards just put into a graveyard that a person may put on top of the library instead (Pulmonic Sliver, Library of Leng): [{id, pid, ev (the
+## event that told it), old, creature, descended}]. Nobody is told where they went until it's settled (RulesEngine._choosing_where).
+var diverted: Array = []
+## Permanents that take their text from the top card of a graveyard (Volrath's Shapeshifter), and objects whose color words were changed (Swirl
+## the Mists): ids, kept by MerlinEffects.shapes.
+var shifters: Array = []
+var swirled: Dictionary = {}
+## The mana values of the cards put into exile this turn: [{turn, id (of the exiled card), mv}], for "note the mana value of each card".
+var exiled_mvs: Array = []
+var plain_hue: Dictionary = {}
+var rebuys: Array = []
+## Who takes the creatures that would enter under somebody else's control this turn: {pid, turn} (MerlinEffects)
+var takers: Array = []
+## Who may tap lands they don't control for mana this turn: {pid, turn} (Piracy; RulesEngine.taps_foreign)
+var pirates: Array = []
+## player -> the two colors circled on their Cryptic Spires (RulesEngine.circled)
+var circled: Dictionary = {}
+## Phased-out permanents that can't phase in while `src` is on the battlefield (and `pid` controls it, unless -1): {oid, src, pid} (Holding)
+var held_out: Array = []
+## Cards exiled until an opponent of `pid` becomes the monarch: {card, pid} (FarEffects)
+var till_monarch: Array = []
 
 ## Cards cast from exile, by the object id they had there: "until ~ is cast from exile" (Lasting).
 var cast_from_exile: Dictionary = {}
@@ -131,12 +191,16 @@ var cast_from_exile: Dictionary = {}
 var delayed: Array = []
 ## Damage prevention shields ("prevent the next 3 damage that would be dealt to any target this turn"): {to, player_id, object_id, combat_only, n (-1 = all)}.
 var prevention: Array = []
+## What a shield that prevents X in all has already used for one source: {"key:source id": [damage_event, how much]}.
+var shared_prevention: Dictionary = {}
 ## "You may play an additional land this turn": {turn, n} per player.
 var extra_land_once: Dictionary = {}
 ## Creatures put into a graveyard from the battlefield this turn (morbid).
 var creatures_died_this_turn: int = 0
 ## What was put into a graveyard from the battlefield this turn: {obj (as it was), controller}.
 var deaths_this_turn: Array = []
+## A land is being played right now ("... enters without being played").
+var playing_land: bool = false
 ## What has happened this turn, by event name (engine/triggers/events.gd), and the spells and abilities being carried out now, the innermost
 ## last.
 var told: Dictionary = {}
@@ -152,8 +216,69 @@ var turn_mana: Dictionary = {}
 ## "When you next cast an instant or sorcery spell this turn, copy that spell." (Chandra, the Firebrand): {pid, turn, types, times,
 ## mv_max} waiting for that spell (TriggerManager.on_spell_cast).
 var next_spell_copies: Array = []
+## "Spells you cast this turn cost {1} less to cast": {spec, by, pids, source, once, until} (CostChanges)
+var turn_costs: Array = []
+## the number of the last ZoneCasts permission an effect gave
+var zone_play_n: int = 0
+## Counters put on permanents this turn: {obj, name, n, controller} (TurnLog)
+var counters_this_turn: Array = []
 ## "Target player can't cast spells this turn", "Until your next turn, ...": bans that effects set (Bans).
 var bans: Array = []
+## "During target player's next turn, creatures that player controls attack you if able." (TailEffects ORDER): {who, turns, rule, ids?}.
+var orders: Array = []
+## "for as long as that creature's power remains less than or equal to ~'s power": "source:creature" -> false once it was greater (Lasting LEASH)
+var leashes: Dictionary = {}
+## Damage to these players and their permanents is doubled: [{pid, by, turns}] until the next turn of `by` (DamageMods)
+var hurt_more: Array = []
+## What was destroyed "at end of combat": [object id, turn]
+var felled: Array = []
+## Players only some creatures can attack until their next turn: pid -> the turn count it holds for (SwiftEffects SANCTUARY)
+var sanctuaries: Dictionary = {}
+## Who chooses how creatures block (CR 509.1, "you choose which creatures block this turn and how"): {pid, turn, combat (0 the whole turn)}, the
+## last one counts.
+var block_bosses: Array = []
+## Whether some land has been told to make colorless mana instead of white (its mark "pale", for as long as it's that land; Quarum Trench Gnomes)
+var pale_lands: bool = false
+## The source of damage that counts as colorless while it's being dealt (RulesEngine._as_pale), 0 when there's none.
+var pale_source: int = 0
+## 1, or -1 once the game's turn order has been reversed (Aeon Engine).
+var turn_way: int = 1
+## The spells and abilities that made somebody guess or sort things into piles: stack id -> the turn (SwiftEffects)
+var pile_makers: Dictionary = {}
+## While an effect makes tokens: the seat whose tokens are something else instead -> what they are (SwiftEffects.swap_tokens)
+var token_swap: Dictionary = {}
+## What happens once a certain permanent leaves: [{gone, dies, by, source, ids, to}] ("Exile those tokens when ~ leaves the battlefield.", WrenEffects.left)
+var ties: Array = []
+## "The next time one or more creatures or planeswalkers enter this turn, they enter as copies of ...": {model, turn, batch} (WrenEffects.mirrored)
+var mirror_next: Dictionary = {}
+## Which effect copied which spell last (Twinning Staff adds one copy for each such effect, PreconEffects._one_more_copy)
+var copied_by: String = ""
+## The turn in which creatures that would enter from exile are shuffled into libraries instead (ZoneManager.move)
+var no_blink_turn: int = -1
+## A permanent is being destroyed by an effect right now (its zone change says so)
+var destroying: bool = false
+## One number for everything that changes zones at the same time: an instruction of a spell or ability, one look at the state-based actions.
+var move_group: int = 0
+## The spell most recently cast, and in which turn.
+## How many creature spells were cast in this game ("until a player casts a creature spell", Lasting).
+var creature_casts: int = 0
+## Spells cast this game by anybody; a spell's mark "cast_no" is its number ("spells cast before that spell this turn")
+var casts_ever: int = 0
+var last_cast: GameObject = null
+var last_cast_turn: int = -1
+## The turn in which a creature that wasn't cast is exiled instead of entering ("Until end of turn, if a creature would enter ...").
+var uncast_exiled_turn: int = -1
+var uncast_cards_turn: int = -1
+## "The next time you would lose the game this turn, instead ...": {pid, turn, draw, life} (EdgeEffects.reprieved)
+var reprieves: Array = []
+## A sticker was put on something this game (engine/keywords/fair.gd); `sticker_loans`: which ability stickers are lent to which permanents now.
+var stickered: bool = false
+var sticker_loans: String = ""
+## "The next time target player would roll one or more dice this turn, instead they roll that many dice plus one, then you choose one of those rolls
+## to ignore." (DiceEffects SPARE_DIE): the player -> who chooses, each time it was said.
+var spare_dice: Dictionary = {}
+## "You gain hexproof until your next turn", "Until your next turn, your life total can't change" (PlayerWards).
+var player_wards: Array = []
 ## "You have no maximum hand size for the rest of the game." (Sea Gate Restoration), "Your maximum hand size is reduced by three for the
 ## rest of the game.": {pid, set or add, until, turns}.
 var hand_limits: Array = []

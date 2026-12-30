@@ -129,7 +129,7 @@ static func apply(engine: RulesEngine, op: Dictionary, caller: int) -> String:
 		"life":
 			if pl == null:
 				return "No such player."
-			pl.life += d
+			pl.force("life", pl.life + d)
 			if d > 0:
 				pl.life_gained_this_turn += d
 			elif d < 0:
@@ -138,7 +138,7 @@ static func apply(engine: RulesEngine, op: Dictionary, caller: int) -> String:
 		"poison":
 			if pl == null:
 				return "No such player."
-			pl.poison = maxi(0, pl.poison + d)
+			pl.force("poison", maxi(0, pl.poison + d))
 		"cmdr_damage":
 			err = _commander_damage(engine, seat, d)
 		"draw":
@@ -209,7 +209,7 @@ static func _make_token(engine: RulesEngine, op: Dictionary, seat: int) -> Strin
 			"subtypes": op.get("subtypes", ["Token"]), "name": str(op.get("name", "Token")).substr(0, 30)})
 	if def == null:
 		return "Can't make that token."
-	var made: GameObject = engine.state.zones.create(seat, EngineEnums.ZoneId.BATTLEFIELD, {definition = def, is_token = true, controller_id = seat})
+	var made: GameObject = engine.state.zones.create(seat, EngineEnums.ZoneId.BATTLEFIELD, {definition = def, as_is = true, is_token = true, controller_id = seat})
 	if made == null:
 		return "Can't make that token."
 	engine.state.log.append(EngineEnums.EventType.ZONE_CHANGE, seat, {
@@ -263,7 +263,7 @@ static func _card_op(engine: RulesEngine, op: Dictionary, caller: int) -> String
 		"copy":
 			if obj.zone != EngineEnums.ZoneId.BATTLEFIELD or not (obj.definition is CardDefinition):
 				return "Copy a permanent."
-			var made: GameObject = engine.state.zones.create(caller, EngineEnums.ZoneId.BATTLEFIELD, {definition = obj.definition, is_token = true, controller_id = caller})
+			var made: GameObject = engine.state.zones.create(caller, EngineEnums.ZoneId.BATTLEFIELD, {definition = obj.definition, as_is = true, is_token = true, controller_id = caller})
 			if made == null:
 				return "Can't copy that."
 			engine.state.log.append(EngineEnums.EventType.ZONE_CHANGE, caller, {

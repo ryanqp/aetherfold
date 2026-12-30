@@ -1,6 +1,8 @@
 class_name Query
 extends RefCounted
 
+const FirstSets := preload("res://engine/cards/first_sets.gd")
+
 static func count_objects(state: GameState, source: GameObject, spec: Dictionary) -> int:
 	if spec.is_empty():
 		return 0
@@ -68,14 +70,91 @@ static func count_objects(state: GameState, source: GameObject, spec: Dictionary
 	return n
 
 
+static func _kinds_of(obj: GameObject, type_line: String) -> int:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	var eng: RulesEngine = gs.engine.get_ref() as RulesEngine if gs != null and gs.engine != null else null
+	if eng != null and eng.has_keyword(obj, "Changeling"):
+		return SubtypeDb.creature_types()
+	return KeywordRules.Fair._subtypes(type_line.get_slice("—", 1)).filter(func(w: String) -> bool: return SubtypeDb.is_creature_type(w)).size() if type_line.contains("—") else 0
+
+
+## The name of a card as printed, or with the words its name stickers add (CR 123.6a).
+static func called(obj: GameObject) -> String:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	return KeywordRules.Fair.name_of(obj) if gs != null and gs.stickered and not obj.face_down else (obj.definition as CardDefinition).name
+
+
+## The names a card or permanent has (CR 201.2): both halves of a split card, otherwise the one it goes by.
+static func names(def: CardDefinition) -> Array:
+	if def == null or def.name == "":
+		return []
+	var parts := def.name.split(" // ")
+	return Array(parts) if def.is_split else [parts[0]]
+
+
+## "with the same name as ...": BATTLEFIELD (a permanent), GRAVEYARD (a card in your graveyard), {exiled_with: true} (a card exiled with the
+## source), {self: true} (the source), or {among: query, zone} (another permanent like that, or another card like that in your graveyard).
+static func _named_like(obj: GameObject, source: GameObject, what: Variant) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null or not (obj.definition is CardDefinition) or (obj.face_down and obj.zone != EngineEnums.ZoneId.EXILE):
+		return false
+	var mine := names(obj.definition as CardDefinition)
+	if mine.is_empty():
+		return false
+	var others: Array = []
+	var q := {}
+	if what is Dictionary and bool((what as Dictionary).get("self", false)):
+		## (~ has its own name too)
+		return source != null and source.definition is CardDefinition and names(source.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n))
+	elif what is Dictionary and bool((what as Dictionary).get("exiled_with", false)):
+		if source == null:
+			return false
+		for p in gs.players.size():
+			for id in gs.zones.get_zone(EngineEnums.ZoneId.EXILE, p).object_ids:
+				var x: GameObject = gs.objects.get(id)
+				if x != null and (int(x.marks.get("exiled_with", 0)) == source.object_id or source.imprinted.has(id)):
+					others.append(x)
+	else:
+		var there := str(what) if what is String else str((what as Dictionary).get("zone", "BATTLEFIELD"))
+		q = {} if what is String else (what as Dictionary).get("among", {})
+		var zone: Zone = gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) if there == "BATTLEFIELD" \
+				else gs.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, source.controller_id if source != null else obj.controller_id)
+		others = zone.object_ids.map(func(i: int) -> GameObject: return gs.objects.get(i))
+	for raw in others:
+		var o := raw as GameObject
+		if o == null or o == obj or o.object_id == obj.object_id or not (o.definition is CardDefinition) or (o.face_down and o.zone == EngineEnums.ZoneId.BATTLEFIELD):
+			continue
+		if names(o.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n)) and (q.is_empty() or _matches(o, source if source != null else o, q)):
+			return true
+	return false
+
+
+## Whether something has no abilities at all: nothing printed that it still has, and nothing it was given. A basic land's mana ability
+## counts (CR 305.6); a face-down permanent has none (CR 708.2a).
+static func has_no_abilities(obj: GameObject, def: CardDefinition, now: Dictionary) -> bool:
+	if def == null and not obj.face_down:
+		return true
+	## (a rule about it, "can't be blocked", isn't an ability of its own)
+	if Array(now.get("keywords", PackedStringArray())).any(func(kw: String) -> bool: return not OracleIr.CombatWords.is_rule(kw)) \
+			or (now.get("applied", []) as Array).any(func(a: Variant) -> bool: return ((a as Array)[1] as Dictionary).has("grant_text") or ((a as Array)[1] as Dictionary).has("grant_tap_mana")):
+		return false
+	if obj.face_down and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		return true
+	if (now.get("losses", []) as Array).any(func(l: Variant) -> bool: return str((l as Array)[1]) == "*"):
+		return true
+	if def.type_line.contains("Land") and def.type_line.contains("Basic"):
+		return false
+	return _reminder().sub(def.oracle_text, "", true).strip_edges() == "" and def.abilities.is_empty()
+
+
 ## >0 while LayerManager works out what something is; `in_progress` is what it knows so far about the object it's on ({object id:
 ## {type_line, keywords}}).
 static var layer_depth: int = 0
 static var in_progress: Dictionary = {}
 
-const PT_KEYS := ["pt_rel", "base_pt", "power_min", "power_max", "toughness_min", "toughness_max", "pt_total_max"]
-const KEYWORD_KEYS := ["keyword", "not_keyword", "goaded"]
-const TYPE_KEYS := ["shares_type", "type", "not_type", "not_types", "type_any", "and_types", "and_subtypes", "subtype", "not_subtype", "not_subtypes", "subtype_any", "basic_land", "nonbasic",
+const PT_KEYS := ["chosen_number", "pt_rel", "power_odd", "base_pt", "power_min", "power_max", "toughness_min", "toughness_max", "pt_total_max"]
+const KEYWORD_KEYS := ["keyword", "not_keyword", "goaded", "no_abilities"]
+const TYPE_KEYS := ["land_pair_first", "shares_type", "kin", "typed", "type", "not_type", "not_types", "type_any", "and_types", "and_subtypes", "subtype", "not_subtype", "not_subtypes", "subtype_any", "basic_land", "nonbasic",
 	"historic", "legendary", "nonlegendary", "snow", "permanent"]
 
 
@@ -93,7 +172,7 @@ static func _now(obj: GameObject, spec: Dictionary) -> Dictionary:
 	if gs == null or gs.layers == null:
 		return {}
 	## (cards elsewhere and spells are what's printed, unless something says otherwise: Maskwood Nexus, Conspiracy)
-	if obj.zone != EngineEnums.ZoneId.BATTLEFIELD and (gs.layers.board(gs)["elsewhere"] as Array).is_empty():
+	if obj.zone != EngineEnums.ZoneId.BATTLEFIELD and (gs.layers.board(gs)["elsewhere"] as Array).is_empty() and (gs.layers.board(gs)["beyond"] as Array).is_empty():
 		return {}
 	for k in PT_KEYS:
 		if spec.has(k):
@@ -111,14 +190,35 @@ static func _now(obj: GameObject, spec: Dictionary) -> Dictionary:
 static var _face_down_def: CardDefinition = null
 
 
+static func face_down_def() -> CardDefinition:
+	if _face_down_def == null:
+		_face_down_def = CardDefinition.new()
+		_face_down_def.type_line = "Creature"
+		_face_down_def.power = "2"
+		_face_down_def.toughness = "2"
+	return _face_down_def
+
+
+## What a face-down permanent is while the effect that turned it says so ("They're 2/2 Horror creatures.").
+static var _down_defs: Dictionary = {}
+
+
+static func down_def(as_what: Dictionary) -> CardDefinition:
+	var key := JSON.stringify(as_what)
+	if not _down_defs.has(key):
+		var d := CardDefinition.new()
+		d.type_line = str(as_what.get("type_line", "Creature"))
+		d.power = str(int(as_what["p"])) if as_what.has("p") else ""
+		d.toughness = str(int(as_what["t"])) if as_what.has("t") else ""
+		_down_defs[key] = d
+	return _down_defs[key]
+
+
 static func _seen_def(obj: GameObject) -> CardDefinition:
 	if obj.face_down and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
-		if _face_down_def == null:
-			_face_down_def = CardDefinition.new()
-			_face_down_def.type_line = "Creature"
-			_face_down_def.power = "2"
-			_face_down_def.toughness = "2"
-		return _face_down_def
+		if obj.marks.has("down_as"):
+			return down_def(obj.marks["down_as"])
+		return face_down_def()
 	return obj.definition as CardDefinition if obj.definition is CardDefinition else null
 
 
@@ -162,6 +262,8 @@ static func situation(obj: GameObject) -> Dictionary:
 		for raw in cs.blockers.values():
 			if raw is Array and (raw as Array).has(obj.object_id):
 				out.blocking = true
+	out["tapped"] = obj.tapped
+	out["suspected"] = obj.suspected
 	for c in obj.counters:
 		if int(obj.counters[c]) > 0:
 			out.modified = true
@@ -175,6 +277,7 @@ static func situation(obj: GameObject) -> Dictionary:
 			out.modified = true
 		if tl.contains("Aura"):
 			out.enchanted = true
+			(out.get_or_add("auras", []) as Array).append(on.controller_id)
 			if on.controller_id == obj.controller_id:
 				out.modified = true
 	return out
@@ -183,7 +286,7 @@ static func situation(obj: GameObject) -> Dictionary:
 static func _situation_ok(obj: GameObject, spec: Dictionary) -> bool:
 	var asked := false
 	for k in STATE_KEYS:
-		if bool(spec.get(k, false)):
+		if bool(spec.get(k, false)) or (k == "in_combat" and spec.has(k)):
 			asked = true
 			break
 	if not asked:
@@ -192,16 +295,82 @@ static func _situation_ok(obj: GameObject, spec: Dictionary) -> bool:
 	for k2 in ["attacking", "blocking", "enchanted", "equipped", "modified", "blocked", "unblocked"]:
 		if bool(spec.get(k2, false)) and not bool(s.get(k2, false)):
 			return false
-	if bool(spec.get("in_combat", false)) and not (bool(s.attacking) or bool(s.blocking)):
+	if spec.has("in_combat") and bool(spec["in_combat"]) != (bool(s.attacking) or bool(s.blocking)):
 		return false
 	return not (bool(spec.get("nonattacking", false)) and bool(s.attacking)) and not (bool(spec.get("nonblocking", false)) and bool(s.blocking))
 
 
+## "creature that's attacking you" / "... one of your opponents" (`attacks`: YOU or OPPONENT, seen from the source; `walkers`: "or a
+## planeswalker you control" too). SAME: what the source attacks, ITSELF: the source.
+static func _attacks_ok(obj: GameObject, source: GameObject, whom: String, walkers: bool = false) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	var eng: RulesEngine = gs.engine.get_ref() if gs != null and gs.engine != null else null
+	if eng == null or source == null or not (gs.combat is CombatState) or not (gs.combat as CombatState).attacker_ids.has(obj.object_id):
+		return false
+	var cs := gs.combat as CombatState
+	if whom == "SAME":
+		return cs.attacker_ids.has(source.object_id) and int(cs.attacked.get(obj.object_id, 0)) == int(cs.attacked.get(source.object_id, 0)) \
+			and eng.defender_of(obj.object_id) == eng.defender_of(source.object_id)
+	## ("unless it's attacking its owner or a permanent its owner controls")
+	if whom == "NOT_OWNER":
+		var at := RulesEngine.AttackTargets.thing(eng, obj.object_id)
+		return (at.controller_id if at != null else eng.defender_of(obj.object_id)) != obj.owner_id
+	if whom == "ITSELF":
+		return int(cs.attacked.get(obj.object_id, 0)) == source.object_id
+	if whom == "A_BATTLE":
+		return RulesEngine.AttackTargets.kind_of(eng, RulesEngine.AttackTargets.thing(eng, obj.object_id)) == "BATTLE"
+	var seat := source.controller_id
+	if whom == "CHOSEN":
+		seat = source.chosen_player
+	elif whom == "ENCHANTED":
+		seat = TargetingManager.decode_player(source.attached_to)
+	if whom == "OPPONENT":
+		return gs.players.any(func(p: PlayerState) -> bool: return p.player_id != seat and RulesEngine.AttackTargets.attacks(eng, obj.object_id, p.player_id, walkers))
+	return seat >= 0 and RulesEngine.AttackTargets.attacks(eng, obj.object_id, seat, walkers)
+
+
+## Whether it blocked or was blocked this turn: `by` a query for the other creature, `self` that other creature is the source; `as` BLOCKED (it was
+## blocked) or BLOCKING (it blocked); `now` only in this combat.
+static func _fought(obj: GameObject, source: GameObject, how: Dictionary) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null:
+		return false
+	for b in gs.blocks_this_turn:
+		if bool(how.get("now", false)) and (gs.combat == null or int(b["combat"]) != gs.combat.get_instance_id()):
+			continue
+		for part in [["attacker", "blocker", "BLOCKED"], ["blocker", "attacker", "BLOCKING"]]:
+			var other: GameObject = b[part[1]]
+			if (b[part[0]] as GameObject).object_id != obj.object_id or not str(how.get("as", "")) in ["", str(part[2])]:
+				continue
+			## (the source may have left since: what died is linked to what it is now)
+			if bool(how.get("self", false)) and (source == null or not other.object_id in [source.object_id, source.linked_from]):
+				continue
+			if how.has("id") and other.object_id != int(how["id"]):
+				continue
+			if not how.has("by") or _matches(other, source if source != null else other, how["by"]):
+				return true
+	return false
+
+
 ## "with mana value X or less", "with power less than or equal to ~'s power": spec.limits {mv_max / power_max ...: amount}, worked out
 ## now (RulesEngine.amount_now). {"never": true} when there is no game to ask.
-static func _with_limits(obj: GameObject, source: GameObject, spec: Dictionary) -> Dictionary:
+## `later`: what depends on the thing looked at ("in its controller's graveyard", "counters on it") stays a limit, to be worked out for each one.
+static func _with_limits(obj: GameObject, source: GameObject, spec: Dictionary, later: bool = false) -> Dictionary:
 	var out := spec.duplicate()
 	out.erase("limits")
+	if later:
+		var own := {}
+		for k in (spec["limits"] as Dictionary):
+			var by: Variant = spec["limits"][k]
+			if by is Dictionary and (by as Dictionary).has("its"):
+				own[k] = by
+		if not own.is_empty():
+			var rest: Dictionary = (spec["limits"] as Dictionary).duplicate()
+			for k in own:
+				rest.erase(k)
+			spec = spec.duplicate()
+			spec["limits"] = rest
+			out["limits"] = own
 	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 	if gs == null and source != null and source.game != null:
 		gs = source.game.get_ref() as GameState
@@ -209,14 +378,33 @@ static func _with_limits(obj: GameObject, source: GameObject, spec: Dictionary) 
 	if eng == null:
 		return {"never": true}
 	for k in (spec["limits"] as Dictionary):
-		out[k] = int(eng.amount_now(source, spec["limits"][k]))
+		var lim: Variant = spec["limits"][k]
+		## ("target card with the same name as that spell")
+		if str(k) == "name":
+			out["name"] = eng.name_now(source)
+			continue
+		## ("each artifact with mana value less than or equal to the number of rust counters on it": on that artifact)
+		## ("with mana value less than or equal to the number of cards in its controller's graveyard")
+		if lim is Dictionary and str((lim as Dictionary).get("its", "")) == "GRAVEYARD":
+			var whose := obj.controller_id if obj.controller_id >= 0 else obj.owner_id
+			out[k] = gs.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, whose).object_ids.size()
+			continue
+		if lim is Dictionary and (lim as Dictionary).get("its") is bool and bool((lim as Dictionary)["its"]):
+			out[k] = int(obj.counters.get(str((lim as Dictionary)["name"]), 0)) + int((lim as Dictionary).get("add", 0))
+			continue
+		out[k] = int(eng.amount_now(source, lim))
 	return out
 
 
 ## Whether nothing it's compared with has more: {stat, among: a query, of: SAME (its controller's things) / ALL}.
-static func _is_most(obj: GameObject, most: Dictionary) -> bool:
+static func _is_most(obj: GameObject, most: Dictionary, by: GameObject = null) -> bool:
 	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 	var eng: RulesEngine = gs.engine.get_ref() as RulesEngine if gs != null and gs.engine != null else null
+	## ("the creature card in your graveyard with the greatest power")
+	if eng != null and obj.zone == EngineEnums.ZoneId.GRAVEYARD and most.has("yard"):
+		return (gs.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, obj.owner_id) as Zone).object_ids.all(func(id: Variant) -> bool:
+			var c: GameObject = gs.objects.get(id)
+			return c == null or not _matches(c, c, most.get("among", {})) or _stat_now(eng, c, str(most["stat"])) <= _stat_now(eng, obj, str(most["stat"])))
 	if eng == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return false
 	var mine := _stat_now(eng, obj, str(most["stat"]))
@@ -224,7 +412,9 @@ static func _is_most(obj: GameObject, most: Dictionary) -> bool:
 		var o: GameObject = gs.objects.get(oid)
 		if o == null or o.phased_out or (str(most.get("of", "SAME")) == "SAME" and o.controller_id != obj.controller_id):
 			continue
-		if _stat_now(eng, o, str(most["stat"])) > mine and _matches(o, o, most.get("among", {})):
+		## (`least`: "with the lowest toughness among creatures you don't control", `among` about whoever asks)
+		var theirs := _stat_now(eng, o, str(most["stat"]))
+		if (theirs < mine if bool(most.get("least", false)) else theirs > mine) and _matches(o, by if bool(most.get("least", false)) else o, most.get("among", {})):
 			return false
 	return true
 
@@ -238,19 +428,130 @@ static func _stat_now(eng: RulesEngine, o: GameObject, stat: String) -> int:
 	return (o.definition as CardDefinition).cmc if o.definition is CardDefinition and not o.face_down else 0
 
 
+## Whether a card has an activated ability (CR 602.1: "[cost]: [effect]", keywords included), or one with {T} in its cost.
+static func has_activated(def: CardDefinition, by_tapping: bool, no_mana: bool = false) -> bool:
+	if def == null:
+		return false
+	for a in def.abilities:
+		var ab := a as Ability
+		if ab != null and (ab.kind == &"ACTIVATED" or (ab.kind == &"MANA" and not no_mana)) and not ab.costs.is_empty() and (not by_tapping or ab.has_tap_cost()):
+			return true
+	if def.is_basic_land() and not no_mana:
+		return true
+	if by_tapping:
+		return def.kw().has("outlast")
+	return ["cycling", "crew", "saddle", "station", "level_up", "outlast", "ninjutsu", "unearth", "scavenge", "embalm", "eternalize", "encore", "transmute", "transfigure", "fortify",
+		"reconfigure", "reinforce", "channel", "aura_swap", "typecycling"].any(func(k: String) -> bool: return def.kw().has(k))
+
+
+static func _has_twin(obj: GameObject) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null or obj.face_down or not (obj.definition is CardDefinition):
+		return false
+	var its := (obj.definition as CardDefinition).name
+	return (gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) as Zone).object_ids.any(func(id: Variant) -> bool:
+		var o: GameObject = gs.objects.get(id)
+		return o != null and o != obj and not o.face_down and o.definition is CardDefinition and (o.definition as CardDefinition).name == its)
+
+
+## "each creature that entered the battlefield under your control this turn", whoever controls it now
+static func _entered_under(obj: GameObject, pid: int) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	return gs != null and gs.entered_this_turn.any(func(row: Dictionary) -> bool: return row["obj"] == obj and int(row["controller"]) == pid)
+
+
+## {query, min / max}: how many of those the controller of `obj` controls
+static func _seat_has(obj: GameObject, need: Dictionary) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null:
+		return false
+	var n := 0
+	for oid in gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+		var o: GameObject = gs.objects.get(oid)
+		if o != null and o.controller_id == obj.controller_id and _matches(o, o, need["query"]):
+			n += 1
+	return n >= int(need.get("min", 0)) and n <= int(need.get("max", 100000))
+
+
+## Another card with its name in the same hand.
+static func _twin_held(obj: GameObject) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	if gs == null or obj.zone != EngineEnums.ZoneId.HAND or not (obj.definition is CardDefinition):
+		return false
+	return gs.zones.get_zone(EngineEnums.ZoneId.HAND, obj.owner_id).object_ids.any(func(id: int) -> bool:
+		var o: GameObject = gs.objects.get(id)
+		return o != null and o != obj and o.definition is CardDefinition and (o.definition as CardDefinition).name == (obj.definition as CardDefinition).name)
+
+
+## "Its power is greater than each other creature's power."
+static func _strongest(obj: GameObject) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	var eng: RulesEngine = gs.engine.get_ref() if gs != null and gs.engine != null else null
+	if eng == null or not eng.is_creature_now(obj):
+		return false
+	var its := eng.power_of(obj)
+	return not gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids.any(func(id: int) -> bool:
+		var o: GameObject = gs.objects.get(id)
+		return o != null and o != obj and not o.phased_out and eng.is_creature_now(o) and eng.power_of(o) >= its)
+
+
+static func _laid_turn(obj: GameObject, source: GameObject, counter: String) -> bool:
+	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+	return gs != null and source != null and gs.counters_this_turn.any(func(laid: Dictionary) -> bool:
+		return int(laid["obj"]) == obj.object_id and counter in ["*", str(laid["name"])] and int(laid.get("by", -1)) == source.controller_id)
+
+
 static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> bool:
 	if spec.has("limits"):
 		spec = _with_limits(obj, source, spec)
 	if spec.has("never"):
 		return false
+	## the source itself: "~ or an Equipment attached to it", "another Wizard" (as {none: [{self}]})
+	if bool(spec.get("self", false)) and (source == null or not (obj == source or obj.object_id in [source.object_id, source.linked_from] or obj.linked_from == source.object_id)):
+		return false
+	## "other than enchanted creature"
+	if bool(spec.get("is_host", false)) and (source == null or source.attached_to != obj.object_id):
+		return false
+	if bool(spec.get("paired_with_source", false)) and (source == null or source.paired_with != obj.object_id):
+		return false
+	## "that's attacking alone"
+	if bool(spec.get("alone", false)):
+		var fight: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if fight == null or not fight.combat is CombatState or (fight.combat as CombatState).attacker_ids != [obj.object_id]:
+			return false
+	## "basic lands each player controls ... as long as that player controls three or fewer lands"
+	if spec.get("seat_has") is Dictionary and not _seat_has(obj, spec["seat_has"]):
+		return false
 	## "with the greatest power among creatures they control" (ties count)
 	if spec.has("most"):
 		var rest := spec.duplicate()
 		rest.erase("most")
-		return _matches(obj, source, rest) and _is_most(obj, spec["most"])
+		return _matches(obj, source, rest) and _is_most(obj, spec["most"], source)
+	## "with a name sticker on it", "stickered" (CR 123); "that hasn't been phased out with ~"
+	if spec.has("stickered") and not KeywordRules.Fair.has(obj, str(spec["stickered"])):
+		return false
+	if bool(spec.get("rode_with_self", false)) and (source == null or not (source.marks.get("rode", []) as Array).has(obj.object_id)):
+		return false
 	## The copy of a prepared creature's spell in exile isn't a card (CR 707.12): nothing that looks for cards in exile finds it.
 	if obj.spell_copy and obj.zone == EngineEnums.ZoneId.EXILE:
 		return false
+	## "that was milled this turn", "that wasn't put there this combat", "creatures attacking your opponents and/or planeswalkers they control"
+	if spec.has("milled_now") or spec.has("dead_before_combat") or spec.has("raids_foes"):
+		var its_game := obj.game.get_ref() as GameState if obj.game != null else null
+		if its_game == null or (spec.has("milled_now") and (not bool(obj.marks.get("gy_milled", false)) or int(obj.marks.get("gy_turn", -1)) != its_game.turn_number)):
+			return false
+		if spec.has("dead_before_combat") and its_game.combat is CombatState and int(obj.marks.get("gy_combat", 0)) == (its_game.combat as CombatState).get_instance_id():
+			return false
+		if spec.has("raids_foes"):
+			var eng := its_game.engine.get_ref() as RulesEngine
+			var hit := RulesEngine.AttackTargets.thing(eng, obj.object_id)
+			if source == null or (hit != null and not eng.is_planeswalker_now(hit)) or eng.defender_of(obj.object_id) in [-1, source.controller_id]:
+				return false
+	## "that dealt combat damage to you this turn" (you: whose effect it is)
+	if spec.has("struck_you"):
+		var fought := obj.game.get_ref() as GameState if obj.game != null else null
+		if fought == null or source == null or source.controller_id < 0 or not fought.players[source.controller_id].struck_by_turn.has(obj.object_id):
+			return false
 	## "cards in your graveyard that were put there from the battlefield this turn"
 	if spec.has("put_there"):
 		var pt_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
@@ -264,14 +565,76 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 			"LIBRARY":
 				if pt_from != EngineEnums.ZoneId.LIBRARY:
 					return false
+			"MILLED":
+				if not bool(obj.marks.get("gy_milled", false)):
+					return false
 			"NOT_BATTLEFIELD":
 				if pt_from == EngineEnums.ZoneId.BATTLEFIELD:
 					return false
 	## "target creature card exiled with ~" (CR 607.2a)
+	## "a card exiled with ~" that has just been cast or played
+	if bool(spec.get("was_exiled_with_self", false)) and (source == null or int(obj.marks.get("was_exiled_with", 0)) != source.object_id):
+		return false
+	## "land that could produce {C}" (CR 106.7: what its mana abilities could make)
+	if spec.has("could_make"):
+		var land_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		var its_engine: RulesEngine = land_game.engine.get_ref() as RulesEngine if land_game != null and land_game.engine != null else null
+		if its_engine == null or not its_engine.could_make(obj).has(str(spec["could_make"])):
+			return false
+	## "planeswalker that was activated this turn"
+	if bool(spec.get("loyalty_used", false)):
+		var used_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if used_game == null or obj.loyalty_turn != used_game.turn_number:
+			return false
+	## "cards in your graveyard that you cycled or discarded this turn"
+	if bool(spec.get("discarded_turn", false)):
+		var tossed_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if tossed_game == null or obj.discarded_turn != tossed_game.turn_number:
+			return false
 	if bool(spec.get("exiled_with_self", false)) and (source == null or int(obj.marks.get("exiled_with", 0)) != source.object_id):
+		return false
+	## "spells that share a card type with the exiled card" (imprint)
+	if bool(spec.get("type_of_exiled", false)):
+		var gst: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		var alike := false
+		for gone in (gst.objects.values() if gst != null and source != null and not obj.face_down and obj.definition is CardDefinition else []):
+			if (gone as GameObject).zone == EngineEnums.ZoneId.EXILE and int((gone as GameObject).marks.get("exiled_with", 0)) == source.object_id \
+					and not (gone as GameObject).face_down and (gone as GameObject).definition is CardDefinition:
+				for cw in ["Artifact", "Battle", "Creature", "Enchantment", "Instant", "Kindred", "Land", "Planeswalker", "Sorcery"]:
+					alike = alike or ((obj.definition as CardDefinition).type_line.contains(cw) and ((gone as GameObject).definition as CardDefinition).type_line.contains(cw))
+		if not alike:
+			return false
+	## ("shares a color with the exiled card")
+	if bool(spec.get("hue_of_exiled", false)):
+		var hue_state: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if hue_state == null or source == null or not hue_state.objects.values().any(func(gone: GameObject) -> bool:
+			return gone.zone == EngineEnums.ZoneId.EXILE and int(gone.marks.get("exiled_with", 0)) == source.object_id and not gone.face_down and gone.definition is CardDefinition \
+				and Array(gone.colors_now()).any(func(c: Variant) -> bool: return obj.colors_now().has(str(c)))):
+			return false
+	## "that share a color with that card": the top card of its controller's library
+	if bool(spec.get("hue_of_top", false)):
+		var top_state: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		var deck: Zone = top_state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, source.controller_id) if top_state != null and source != null else null
+		var topmost: GameObject = top_state.objects.get(int(deck.object_ids[0])) if deck != null and not deck.object_ids.is_empty() else null
+		if topmost == null or not Array(topmost.colors_now()).any(func(c: Variant) -> bool: return obj.colors_now().has(str(c))):
+			return false
+	## "controlled by players who chose war"
+	if spec.has("said") and (source == null or str((source.marks.get("said", {}) as Dictionary).get(obj.controller_id, "")) != str(spec["said"])):
+		return false
+	## "with the chosen names" (Null Chamber)
+	if bool(spec.get("named_here", false)) and (source == null or not (source.marks.get("names", []) as Array).has(called(obj))):
+		return false
+	## "with a name originally printed in the Antiquities expansion" (CR 206.3)
+	if spec.has("first_in") and (obj.face_down or not (obj.definition is CardDefinition) or not FirstSets.has(str(spec["first_in"]), called(obj))):
 		return false
 	if bool(spec.get("prepared_spell", false)) and not bool(obj.marks.get("prepared spell", false)):
 		return false
+	## "target creature that dealt damage to you this turn"
+	if bool(spec.get("hurt_you_turn", false)):
+		var hit_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		var hit_pid := source.controller_id if source != null else -1
+		if hit_game == null or hit_pid < 0 or not hit_game.players[hit_pid].hurt_by_turn.has(obj.object_id):
+			return false
 	## "creatures that entered this turn"
 	## "that was dealt damage this turn" (however much of it is still marked)
 	if bool(spec.get("hurt_turn", false)):
@@ -283,13 +646,47 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		var bout: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 		if bout == null or int(obj.marks.get("fought_turn", -1)) != bout.turn_number:
 			return false
+	## "a spell with {H} in its mana cost" ({W/P} and the like)
+	if bool(spec.get("phyrexian_cost", false)) and not (obj.definition is CardDefinition and (obj.definition as CardDefinition).mana_cost.to_upper().contains("/P}")):
+		return false
+	## "a land or double-faced card" (CR 712.1: transforming and modal ones)
+	if bool(spec.get("two_faced", false)) and not (obj.definition is CardDefinition and (obj.definition as CardDefinition).back_face != null):
+		return false
+	## "whose controller has eight or more cards in their graveyard", "that attacked you this turn", "each battle they protect"
+	if spec.has("seat_yard_min") or spec.has("attacked_seat") or spec.has("guarded"):
+		var now_game := obj.game.get_ref() as GameState if obj.game != null else null
+		if now_game == null:
+			return false
+		if spec.has("seat_yard_min") and now_game.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, obj.controller_id).object_ids.size() < int(spec["seat_yard_min"]):
+			return false
+		if spec.has("attacked_seat") and (source == null or int(obj.marks.get("attacked_seats_turn", -1)) != now_game.turn_number or not (obj.marks.get("attacked_seats", []) as Array).has(source.controller_id)):
+			return false
+		if spec.has("guarded") and (source == null or RulesEngine.AttackTargets.protector(now_game.engine.get_ref() as RulesEngine, obj) == source.controller_id):
+			return false
+
 	if spec.has("entered_from") and int(obj.marks.get("entered_from", -1)) != int(EngineEnums.ZoneId.get(str(spec["entered_from"]), -2)):
 		return false
 	## "if it attacked during your last turn": its controller's, the turn before this one of theirs (or the latest, on another player's turn)
+	if bool(spec.get("foretold", false)) and (obj.zone != EngineEnums.ZoneId.EXILE or obj.exile_cast != "foretell"):
+		return false
+	## "that entered since your last turn ended"
+	if bool(spec.get("entered_since_yours", false)):
+		var since: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if since == null or source == null or source.controller_id < 0 or obj.entered_turn <= since.players[source.controller_id].last_turn_ended:
+			return false
 	if bool(spec.get("attacked_last_turn", false)):
 		var past: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 		if past == null or obj.controller_id < 0 or int(obj.marks.get("attacked_in", -5)) != past.players[obj.controller_id].turns_taken \
 				- (1 if past.active_player_id == obj.controller_id else 0):
+			return false
+	## ("a creature that they controlled since the beginning of the turn")
+	if spec.has("settled") and obj.summoned_this_turn == bool(spec["settled"]):
+		return false
+	## ("a Vehicle crewed by ~ this turn", "a creature that saddled it this turn")
+	if spec.has("driven_by_self"):
+		var way := str(spec["driven_by_self"])
+		var drive_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if drive_game == null or source == null or int(obj.marks.get(way + "_turn", -1)) != drive_game.turn_number or not (obj.marks.get(way + "_by", []) as Array).has(source.object_id):
 			return false
 	if bool(spec.get("entered_this_turn", false)):
 		var ent_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
@@ -309,6 +706,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		var how := str(spec["in_combat_with_self"])
 		if not ((blocks_it and how != "BLOCKED") or (blocked_by_it and how != "BLOCKING")):
 			return false
+	## "that blocked or was blocked by a Zombie this turn", "all creatures it blocked this turn", "each creature it was fighting as it died"
+	if spec.has("fought") and not _fought(obj, source, spec["fought"]):
+		return false
 	## "creatures blocking enchanted creature": the one the source is on, or was on as it was sacrificed
 	if spec.has("in_combat_with_host"):
 		var hc_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
@@ -321,20 +721,84 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	## "a spell with {X} in its mana cost", "a kicked spell", "a spell that's both white and black"
 	if bool(spec.get("has_x", false)) and not (obj.definition is CardDefinition and (obj.definition as CardDefinition).mana_cost.contains("{X}")):
 		return false
+	## "target creature you cast this turn": the permanent that spell became
+	if bool(spec.get("cast_by_you", false)):
+		var table: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if table == null or source == null or obj.linked_from == 0 or source.controller_id < 0 \
+				or not (table.players[source.controller_id] as PlayerState).spells_cast.any(func(o: GameObject) -> bool: return o.object_id == obj.linked_from):
+			return false
+	if spec.has("cast_from") and obj.cast_from != int(EngineEnums.ZoneId.get(str(spec["cast_from"]), -2)):
+		return false
+	## "that dealt damage this turn", "that blocked this turn": the turn is noted on the permanent as it happens
+	if spec.has("marked_turn"):
+		var in_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if in_game == null or int(obj.marks.get(str(spec["marked_turn"]), -1)) != in_game.turn_number:
+			return false
+	## "Whenever you cast a spell using teamwork"
+	if spec.has("cast_mark") and not obj.marks.has(str(spec["cast_mark"])):
+		return false
+	## "with a mana ability", "with a morph ability"
+	if bool(spec.get("mana_ability", false)) or bool(spec.get("morphs", false)):
+		var its_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if its_game == null or its_game.layers == null or (obj.face_down and not bool(spec.get("morphs", false))) or its_game.layers.loses_abilities(its_game, obj):
+			return false
+		if bool(spec.get("mana_ability", false)) and not its_game.layers.abilities_for(its_game, obj).any(func(a: Variant) -> bool: return (a as Ability).kind == &"MANA"):
+			return false
+		if bool(spec.get("morphs", false)):
+			var own_kw: Dictionary = (obj.definition as CardDefinition).kw() if obj.definition is CardDefinition else {}
+			if not (own_kw.has("morph") or own_kw.has("megamorph")):
+				return false
 	if spec.has("not_cast_from") and obj.cast_from == int(EngineEnums.ZoneId.get(str(spec["not_cast_from"]), -2)):
 		return false
-	if bool(spec.get("kicked", false)) and obj.kicked <= 0:
+	## ("creatures banded with ~")
+	if bool(spec.get("banded", false)) and (source == null or on_game_of(obj) == null or not (on_game_of(obj).engine.get_ref().band_mates(source.object_id) as Array).has(obj.object_id)):
+		return false
+	## ("tapped this turn to pay for its abilities")
+	if bool(spec.get("tapped_for_self", false)):
+		var used_for: Array = obj.marks.get("tapped_for", [])
+		if source == null or on_game_of(obj) == null or not used_for.any(func(t: Array) -> bool: return int(t[0]) == on_game_of(obj).turn_number and int(t[1]) in [source.object_id, source.linked_from]):
+			return false
+	if int(spec.get("controller_poison_min", 0)) > 0 and (on_game_of(obj) == null or on_game_of(obj).players[obj.controller_id].poison < int(spec["controller_poison_min"])):
+		return false
+	## ("the token" ~ created, "the creature put onto the battlefield with ~")
+	if spec.has("made_by_self") and (source == null or not int(obj.marks.get("made_by", -1)) in [source.object_id, source.linked_from]):
+		return false
+	## (a land whose white mana comes out colorless: Quarum Trench Gnomes)
+	if spec.has("pale") and not obj.marks.has("pale"):
+		return false
+	if spec.has("put_by_self") and (source == null or not int(obj.marks.get("put_by", -1)) in [source.object_id, source.linked_from]):
+		return false
+	if bool(spec.get("last_drawn", false)):
+		var drawer: GameState = on_game_of(obj)
+		if drawer == null or drawer.players[obj.owner_id].last_drawn != [drawer.turn_number, obj.object_id]:
+			return false
+	if bool(spec.get("kicked", false)) and obj.kicked <= 0 and not bool(obj.marks.get("sticker kicked", false)):
 		return false
 	if spec.has("colors_all"):
 		var have := obj.colors_now()
 		if not (spec["colors_all"] as Array).all(func(c) -> bool: return have.has(str(c))):
 			return false
+	## "creature the active player controls", "... has controlled continuously since the beginning of the turn" (what it did or was given to do
+	## before its controller's latest turn began doesn't matter: CR 302.6 asks the same)
+	if bool(spec.get("active_player", false)):
+		var act_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if act_game == null or obj.controller_id != act_game.active_player_id:
+			return false
+	if bool(spec.get("settled", false)) and obj.summoned_this_turn:
+		return false
 	## "creatures that attacked this turn"
+	## ("creatures that player controls that didn't attack this turn")
+	if bool(spec.get("stayed_home", false)):
+		var home_game: GameState = obj.game.get_ref() if obj.game != null else null
+		if home_game == null or obj.attacked_turn == home_game.turn_number:
+			return false
 	if bool(spec.get("attacked_this_turn", false)):
 		var atk_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 		if atk_game == null or obj.attacked_turn != atk_game.turn_number:
 			return false
 	if not _situation_ok(obj, spec):
+		return false
+	if spec.has("attacks") and not _attacks_ok(obj, source, str(spec["attacks"]), bool(spec.get("walkers", false))):
 		return false
 	var ctrl := str(spec.get("controller", "ANY"))
 	if ctrl == "SOURCE_CONTROLLER" and source != null and obj.controller_id != source.controller_id:
@@ -352,22 +816,60 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		for mk in {"saddled": "saddled_turn", "turned_up_this_turn": "turned_up_turn"}:
 			if spec.has(mk) and (turn_game == null or int(obj.marks.get({"saddled": "saddled_turn", "turned_up_this_turn": "turned_up_turn"}[mk], -1)) != turn_game.turn_number):
 				return false
+	## "target creature that crewed it this turn", "... that saddled it this turn"
+	if spec.has("rode"):
+		var how := str(spec["rode"])
+		var rode_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if source == null or rode_game == null or int(source.marks.get(how + "_turn", -1)) != rode_game.turn_number or not (source.marks.get(how + "_by", []) as Array).has(obj.object_id):
+			return false
 	if bool(spec.get("suspected", false)) and not obj.suspected:
 		return false
 	if bool(spec.get("face_up", false)) and obj.face_down:
 		return false
-	if bool(spec.get("face_down", false)) and not obj.face_down:
+	if bool(spec.get("face_down", false)) and not (obj.face_down or bool(obj.marks.get("lki_down", false))):
 		return false
 
 	if spec.has("controller_id") and obj.controller_id != int(spec["controller_id"]):
 		return false
 	if spec.has("not_controller_id") and obj.controller_id == int(spec["not_controller_id"]):
 		return false
+	if spec.has("owner_id") and obj.owner_id != int(spec["owner_id"]):
+		return false
 	if spec.has("not_id") and obj.object_id == int(spec["not_id"]):
+		return false
+	if spec.has("ids") and not (spec["ids"] as Array).has(obj.object_id):
+		return false
+	if spec.has("on_player") and TargetingManager.decode_player(obj.attached_to) != int(spec["on_player"]):
+		return false
+	## What the players named (AbilityExecutor.settled_query): not only its controller's color, or of its owner's type
+	if spec.get("off_color") is Dictionary and (obj.colors_now().is_empty() or Array(obj.colors_now()) == [str((spec["off_color"] as Dictionary).get(obj.controller_id, ""))]):
+		return false
+	if spec.get("seat_type") is Dictionary and not _matches(obj, source, {"subtype": str((spec["seat_type"] as Dictionary).get(obj.owner_id, "-"))}):
+		return false
+	if bool(spec.get("twin_held", false)) and not _twin_held(obj):
+		return false
+	if bool(spec.get("strongest", false)) and not _strongest(obj):
+		return false
+	## "whose controller was dealt combat damage by ~ this turn"
+	if spec.has("seat_struck"):
+		var in_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if in_game == null or source == null or obj.controller_id < 0 or not in_game.players[obj.controller_id].struck_by_turn.has(source.object_id):
+			return false
+	## (a card that was one of these before it changed zones)
+	if spec.has("not_from") and (spec["not_from"] as Array).has(obj.linked_from):
+		return false
+	## "a noncreature spell with one or more blue mana symbols in its mana cost"
+	if spec.has("pip") and AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.pips(obj, str(spec["pip"])) == 0:
 		return false
 	if spec.has("not_ids") and (spec["not_ids"] as Array).has(obj.object_id):
 		return false
 	## "Commander creatures you own" (owned by the source's controller, whoever controls them now)
+	if bool(spec.get("of_monarch", false)):
+		var crown: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if crown == null or crown.monarch_id != obj.controller_id:
+			return false
+	if str(spec.get("owner", "")) == "OTHER" and source != null and obj.owner_id == source.controller_id:
+		return false
 	if str(spec.get("owner", "")) == "SOURCE_CONTROLLER" and source != null and obj.owner_id != source.controller_id:
 		return false
 	if bool(spec.get("commander", false)) and not obj.is_commander:
@@ -384,7 +886,12 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	## "not named ~"
 	if bool(spec.get("not_same_name", false)) and source != null and obj.definition is CardDefinition and source.definition is CardDefinition \
-			and (obj.definition as CardDefinition).name == (source.definition as CardDefinition).name:
+			and called(obj) == called(source):
+		return false
+	## "that has the same name as a card in your graveyard" / "... as a permanent"
+	if spec.has("named_like") and not _named_like(obj, source, spec["named_like"]):
+		return false
+	if spec.has("not_named_like") and _named_like(obj, source, spec["not_named_like"]):
 		return false
 	## "with a counter on it": counters of any kind (loyalty and the like are not on creatures).
 	if bool(spec.get("has_any_counter", false)):
@@ -412,6 +919,12 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	## that one has left: attached_to isn't cleared by it leaving.)
 	if spec.has("on_ids") and (obj.attached_to == 0 or not (spec["on_ids"] as Array).has(obj.attached_to)):
 		return false
+	## "controlled by a player who was dealt combat damage by three or more Pirates this turn"
+	if spec.has("raided_by"):
+		var raid: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if raid == null or obj.controller_id < 0 or raid.players[obj.controller_id].struck_kinds.values().filter(func(k: Variant) -> bool:
+				return (k as Array).has(str(spec["raided_by"]["subtype"])) or (k as Array).has("*")).size() < int(spec["raided_by"]["n"]):
+			return false
 	## "target Aura attached to a creature", "creature with a legendary Equipment attached to it"
 	if spec.has("attached_to") or spec.has("has_attached"):
 		var on_game: GameState = obj.game.get_ref() as GameState if obj.game != null else null
@@ -449,8 +962,18 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	var def := _seen_def(obj)
 	var now := _now(obj, spec)
 	var type_line := str(now["type_line"]) if now.has("type_line") else (def.type_line if def else "")
+	## "~ is every nonbasic land type." (Planar Nexus, in every zone, CR 604.3), "land cards in your library are basic" (Rootpath Purifier)
+	if obj.zone != EngineEnums.ZoneId.BATTLEFIELD and def != null and type_line.contains("Land"):
+		if def.oracle_text.contains("every nonbasic land type"):
+			type_line += " — " + " ".join(PackedStringArray(LAND_SORTS))
+		if obj.zone == EngineEnums.ZoneId.LIBRARY and not type_line.begins_with("Basic ") and on_game_of(obj) != null \
+				and RulesEngine.RuleWords.standing(on_game_of(obj), "basic_library").any(func(p: Array) -> bool: return (p[0] as GameObject).controller_id == obj.owner_id):
+			type_line = "Basic " + type_line
 	var type_need := str(spec.get("type", "")).strip_edges()
 	if type_need != "" and type_line.to_lower().find(type_need.to_lower()) == -1:
+		return false
+	## ("each non-Equipment artifact is an Equipment": what is printed on it)
+	if spec.has("not_printed") and def != null and def.type_line.contains(str(spec["not_printed"])):
 		return false
 	for nt in spec.get("not_types", []):
 		if type_line.to_lower().find(str(nt).to_lower()) >= 0:
@@ -508,6 +1031,19 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 				break
 		if not hit2:
 			return false
+	## ("if it's at least one of the chosen colors")
+	if spec.has("chosen_hues") and (AbilityExecutor.DipperEffects.MerlinEffects.hues_shared(obj, source) > 0) != bool(spec["chosen_hues"]):
+		return false
+	## ("artifacts without mana abilities")
+	if spec.has("mana_maker"):
+		var there: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		var eng_now: RulesEngine = there.engine.get_ref() if there != null and there.engine != null else null
+		var has_mana := eng_now != null and eng_now.layers.abilities_for(there, obj).any(func(a: Variant) -> bool: return a is Ability and (a as Ability).kind == &"MANA")
+		if has_mana != bool(spec["mana_maker"]):
+			return false
+	## ("Basic lands of the first chosen type", Illusionary Terrain)
+	if bool(spec.get("land_pair_first", false)) and (source == null or not _matches(obj, source, {"subtype": str(source.marks.get("land_first", "none chosen"))})):
+		return false
 	## ("Basic Snow Land" is basic too)
 	if bool(spec.get("basic_land", false)) and not (type_line.begins_with("Basic ") and type_line.contains("Land")):
 		return false
@@ -521,7 +1057,13 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	## "one or more colors" (All Is Dust): not colorless.
 	if bool(spec.get("colored", false)) and (def == null or obj.colors_now().is_empty()):
 		return false
+	## "a card with two or more card types"
+	if spec.has("types_min") and (def == null or ["Artifact", "Battle", "Creature", "Enchantment", "Instant", "Kindred", "Land", "Planeswalker", "Sorcery"].filter(func(k: String) -> bool:
+			return type_line.contains(k)).size() < int(spec["types_min"])):
+		return false
 	if spec.has("color_count") and (def == null or obj.colors_now().size() != int(spec["color_count"])):
+		return false
+	if bool(spec.get("all_colors", false)) and (def == null or obj.colors_now().size() < 5):
 		return false
 	if bool(spec.get("multicolored", false)) and (def == null or obj.colors_now().size() < 2):
 		return false
@@ -529,7 +1071,7 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	if bool(spec.get("colorless", false)) and (def == null or not obj.colors_now().is_empty()):
 		return false
-	if bool(spec.get("nontoken", false)) and obj.is_token:
+	if bool(spec.get("nontoken", false)) and (obj.is_token or obj.spell_copy):  ## (a copy of a card isn't a card, CR 707.10)
 		return false
 	## "you own but don't control", "a spell you don't own"
 	if spec.has("own") and source != null and (obj.owner_id == source.controller_id) != bool(spec["own"]):
@@ -544,10 +1086,13 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	## A keyword the card has ("creatures you control with toxic", "with flying"), printed or as a keyword line.
 	var kw_need := str(spec.get("keyword", "")).strip_edges()
+	if kw_need == "Cycling" and _any_cycling(def):
+		kw_need = ""
 	if kw_need != "" and not _keyword_now(def, kw_need, now):
 		return false
 	## Goaded by an effect, by a rule it has, or by an Aura on it (Psychic Impetus)
-	if bool(spec.get("goaded", false)) and obj.goaded_by.is_empty() and (obj.marks.get("goaded_while", []) as Array).is_empty() \
+	if bool(spec.get("goaded", false)) and obj.goaded_by.is_empty() \
+			and not (obj.marks.get("goaded_while", []) as Array).any(func(l: Dictionary) -> bool: return not l.has("under") or int(l["under"]) == obj.controller_id) \
 			and not Array(now.get("keywords", [])).has("Goaded"):
 		var ggs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 		if ggs == null or ggs.layers == null or layer_depth > 0 or ggs.layers.attached_specs(ggs, obj, "goaded").is_empty():
@@ -573,6 +1118,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		"TOUGHER":
 			if tg <= pw:
 				return false
+		"UNEQUAL":
+			if pw == tg:
+				return false
 		"GROWN":
 			if pw <= int(now.get("base_power", pw)):
 				return false
@@ -580,7 +1128,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	if spec.has("modal") and (def == null or not _is_modal(def)):
 		return false
-	if bool(spec.get("no_abilities", false)) and (def == null or _reminder().sub(def.oracle_text, "", true).strip_edges() != ""):
+	if spec.has("has_activated") and not has_activated(def, str(spec["has_activated"]) == "TAP", str(spec["has_activated"]) == "NOT_MANA"):
+		return false
+	if spec.has("no_abilities") and has_no_abilities(obj, def, now) != bool(spec["no_abilities"]):
 		return false
 	## "an Aura card with enchant creature"
 	if spec.has("enchant") and (def == null or not ("\n" + def.oracle_text.to_lower() + "\n").contains("\nenchant %s\n" % str(spec["enchant"]))):
@@ -600,18 +1150,70 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	if spec.has("mv_min") and (def == null or def.cmc < int(spec["mv_min"])):
 		return false
+	if spec.has("power_odd") and (posmod(pw, 2) == 1) != bool(spec["power_odd"]):
+		return false
 	if spec.has("mv_odd") and (def == null or (def.cmc % 2 == 1) != bool(spec["mv_odd"])):
 		return false
 	if spec.has("mv_max") and (def == null or def.cmc > int(spec["mv_max"])):
 		return false
 	if spec.has("mv") and (def == null or def.cmc != int(spec["mv"])):
 		return false
-	## Void Winnower: "creatures with even mana values".
-	if spec.has("mv_parity") and (def == null or (int(def.cmc) % 2 == 0) != (str(spec["mv_parity"]) == "even")):
+	## "creatures with two or more creature types"
+	## "your Ring-bearer's power": the one that player chose, while they control it (CR 701.54e)
+	if spec.has("ring_bearer"):
+		var rgs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if rgs == null or obj.controller_id < 0 or (rgs.players[obj.controller_id].ring_bearer == obj.object_id) != bool(spec["ring_bearer"]):
+			return false
+	## "if another permanent with the same name is on the battlefield"
+	if spec.has("twin") and not _has_twin(obj):
 		return false
+	## "each creature you control that you've put one or more +1/+1 counters on this turn"
+	## "a land with the same name as the exiled card", "~ didn't come under your control this turn"
+	if bool(spec.get("named_as_exiled", false)) and not AbilityExecutor.EdgeEffects.named_as_exiled(obj, source):
+		return false
+	if bool(spec.get("entered_yours", false)) and (source == null or not _entered_under(obj, source.controller_id)):
+		return false
+	if spec.has("new_here") and obj.summoned_this_turn != bool(spec["new_here"]):
+		return false
+	if spec.has("laid_turn") and not _laid_turn(obj, source, str(spec["laid_turn"])):
+		return false
+	## ("each spell you cast" that mana from an artifact was spent to cast)
+	if spec.has("spent_from") and ManaPool.came_from(obj.marks.get("spent_from"), spec["spent_from"], source.object_id if source != null else 0) < int((spec["spent_from"] as Dictionary).get("min", 1)):
+		return false
+	if spec.has("kinds_min") and _kinds_of(obj, type_line) < int(spec["kinds_min"]):
+		return false
+	## Void Winnower: "creatures with even mana values".
+	if spec.has("mv_parity"):
+		var parity := str(spec["mv_parity"])
+		## ("with mana value of the chosen quality": as ~ entered)
+		if parity.begins_with("$"):
+			var said := str(source.marks.get("chosen_word", "")) if source != null else ""
+			if said == "":
+				return false
+			parity = said if parity == "$chosen" else ("odd" if said == "even" else "even")
+		if def == null or (RulesEngine.mana_value(obj) % 2 == 0) != (parity == "even"):
+			return false
+	## "with mana value, power, or toughness equal to the chosen number"
+	if spec.has("chosen_number"):
+		if source == null or def == null or not source.marks.has("chosen_number"):
+			return false
+		var num := int(source.marks["chosen_number"])
+		var sized := def.is_creature() or now.has("power")
+		if not ((spec["chosen_number"] as Array).has("mv") and RulesEngine.mana_value(obj) == num) \
+				and not (sized and (((spec["chosen_number"] as Array).has("power") and pw == num) or ((spec["chosen_number"] as Array).has("toughness") and tg == num))):
+			return false
 	if bool(spec.get("legendary", false)) and not type_line.contains("Legendary"):
 		return false
 	## "that shares a creature type with it" (Coat of Arms: with the creature counting; Alpha Status: with the one ~ is on)
+	## "target creature of the creature type of your choice": it has at least one
+	if bool(spec.get("typed", false)) and not Array(_subtype_words(type_line)).any(func(w: String) -> bool: return SubtypeDb.is_creature_type(w)) and not _has_subtype(def, type_line, "Elf", now):
+		return false
+	if spec.has("kin"):
+		var kindred := false
+		for kw2 in spec["kin"]:
+			kindred = kindred or (has_creature_types(type_line) and (type_line.contains("—") or prints_changeling(def)) if str(kw2) == "*" else _has_subtype(def, type_line, str(kw2), now))
+		if not kindred:
+			return false
 	if spec.has("shares_type") and not _shares_type(obj, source, str(spec["shares_type"]) == "HOST", def, type_line, now):
 		return false
 	if bool(spec.get("nonlegendary", false)) and type_line.contains("Legendary"):
@@ -621,16 +1223,25 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	if bool(spec.get("permanent", false)) and (type_line.contains("Instant") or type_line.contains("Sorcery")):
 		return false
 	## "each creature you control named ~" (Gruff Triplets): the same name as the source.
-	if bool(spec.get("same_name_as_source", false)) and (def == null or source == null or not (source.definition is CardDefinition) or (source.definition as CardDefinition).name != def.name):
+	if bool(spec.get("same_name_as_source", false)) and (def == null or source == null or not (source.definition is CardDefinition) or called(source) != called(obj)) \
+			and (source == null or not source.definition is CardDefinition or not AbilityExecutor.RimEffects.counts_as(obj, source, (source.definition as CardDefinition).name)):
 		return false
 	## "with the chosen name" (Pithing Needle, Meddling Mage): the name the source named as it entered.
 	if spec.has("name") and str(spec["name"]) == "$chosen":
-		if def == null or source == null or source.chosen_name == "" or def.name != source.chosen_name:
+		if def == null or source == null or source.chosen_name == "" or called(obj) != source.chosen_name:
 			return false
-	elif spec.has("name") and (def == null or not str(spec["name"]).to_lower() in [def.name.to_lower(), def.name.split(" // ")[0].to_lower()]):
+	elif spec.has("name") and (def == null or not str(spec["name"]).to_lower() in [called(obj).to_lower(), called(obj).split(" // ")[0].to_lower()]) \
+			and not AbilityExecutor.RimEffects.counts_as(obj, source, str(spec["name"])):
+		return false
+	## "attacking a player": not a planeswalker or a battle
+	if bool(spec.get("at_player", false)):
+		var fight_game: GameState = obj.game.get_ref() if obj.game != null else null
+		if fight_game == null or not (fight_game.combat is CombatState) or (fight_game.combat as CombatState).attacked.has(obj.object_id):
+			return false
+	if spec.has("names") and (def == null or not (spec["names"] as Array).has(called(obj).to_lower())):
 		return false
 	## "target permanent not named ~"
-	if spec.has("not_name") and def != null and str(spec["not_name"]).to_lower() in [def.name.to_lower(), def.name.split(" // ")[0].to_lower()]:
+	if spec.has("not_name") and def != null and str(spec["not_name"]).to_lower() in [called(obj).to_lower(), called(obj).split(" // ")[0].to_lower()]:
 		return false
 	var not_color := str(spec.get("not_color", "")).strip_edges()
 	if not_color == "$chosen":
@@ -650,6 +1261,11 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	if color_need != "" and (def == null or not obj.colors_now().has(color_need)):
 		return false
 	return true
+
+
+## Typecycling abilities are cycling abilities (CR 702.29f): "a card with cycling" is one with plainscycling too.
+static func _any_cycling(def: CardDefinition) -> bool:
+	return def != null and Array(def.keywords).any(func(k: Variant) -> bool: return str(k).to_lower().ends_with("cycling"))
 
 
 static func _has_printed_keyword(def: CardDefinition, kw: String) -> bool:
@@ -704,6 +1320,13 @@ static func prints_changeling(def: CardDefinition) -> bool:
 
 
 ## Whether the type line has the subtype; a changeling has every creature type (CR 702.73a) but isn't an Equipment or a Forest.
+const LAND_SORTS := ["Cave", "Desert", "Gate", "Lair", "Locus", "Mine", "Planet", "Power-Plant", "Sphere", "Tower", "Town", "Urza's"]
+
+
+static func on_game_of(obj: GameObject) -> GameState:
+	return obj.game.get_ref() as GameState if obj != null and obj.game != null else null
+
+
 static func _has_subtype(def: CardDefinition, type_line: String, sub: String, now: Dictionary = {}) -> bool:
 	if _subtype_words(type_line).has(sub) or (sub.contains(" ") and type_line.contains(sub)):
 		return true

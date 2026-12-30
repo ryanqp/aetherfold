@@ -13,6 +13,9 @@ static func give(engine: RulesEngine, entry: StackEntry, o: GameObject, to: int,
 	var st := engine.state
 	if o == null or o.zone != EngineEnums.ZoneId.BATTLEFIELD or to < 0 or to >= st.players.size() or st.players[to].lost:
 		return false
+	## ("other players can't gain control of them": Guardian Beast)
+	if to != o.controller_id and RulesEngine.CombatRules.has(engine, o, "no_steal"):
+		return false
 	var e := {"oid": o.object_id, "to": to, "ts": st.next_timestamp, "eot": str(duration) == "END_OF_TURN", "lasts": {}}
 	if duration is Dictionary:
 		e.lasts = Lasting.start(engine, entry, duration)
@@ -44,6 +47,11 @@ static func settle(engine: RulesEngine) -> void:
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return
+	if not st.watches.is_empty():
+		engine.layers.settle_watches(st)
+	AbilityExecutor.SwiftEffects.slipped(engine)
+	AbilityExecutor.DipperEffects.dressed(engine)
+	AbilityExecutor.DipperEffects.MerlinEffects.shapes(engine)
 	for _pass in 12:
 		var held := {}
 		var keep: Array = []
@@ -58,14 +66,18 @@ static func settle(engine: RulesEngine) -> void:
 		st.control = keep
 		for oid in bf.object_ids:
 			var aura: GameObject = st.objects.get(oid)
-			if aura == null or aura.attached_to == 0 or aura.phased_out or not (aura.definition is CardDefinition) \
-					or not (aura.definition as CardDefinition).oracle_text.to_lower().contains("you control enchanted "):
+			if aura == null or aura.attached_to == 0 or aura.phased_out or not (aura.definition is CardDefinition):
+				continue
+			var said := (aura.definition as CardDefinition).oracle_text.to_lower()
+			## ("The monarch controls enchanted creature.": whoever that is, nobody else when there's none)
+			var holder: int = st.monarch_id if said.contains("the monarch controls enchanted ") else aura.controller_id
+			if holder < 0 or not (said.contains("you control enchanted ") or said.contains("the monarch controls enchanted ")):
 				continue
 			var host: GameObject = st.objects.get(aura.attached_to)
 			if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD:
 				if not st.home.has(host.object_id):
 					st.home[host.object_id] = host.controller_id
-				_hold(held, host.object_id, aura.timestamp, aura.controller_id)
+				_hold(held, host.object_id, aura.timestamp, holder)
 		var moved := false
 		for hid in st.home.keys():
 			var h: GameObject = st.objects.get(int(hid))
@@ -121,31 +133,65 @@ static func leave_combat(engine: RulesEngine, oid: int) -> bool:
 	var cs := engine.state.combat as CombatState
 	var was := cs.attacker_ids.has(oid)
 	if was:
-		cs.attacker_ids.erase(oid)
-		cs.defenders.erase(oid)
+		cs.leave(oid)
 		cs.blockers.erase(oid)
 	for k in cs.blockers.keys():
 		if (cs.blockers[k] as Array).has(oid):
-			(cs.blockers[k] as Array).erase(oid)
 			was = true
+	cs.drop_blocker(oid)
 	return was
 
 
 ## "When you lose control of the creature, tap it.", "Sacrifice it when you lose control of ~." (delayed triggers, CR 603.7):
 ## GameState.when_over {lasts, oid, act, pid, src} goes onto the stack once its duration is over.
+## "It phases out until ~ leaves the battlefield.", "It can't phase in for as long as you control ~.": the first comes back at once, the other in its
+## controller's next untap step.
+static func _held_out(engine: RulesEngine) -> void:
+	var st := engine.state
+	if st.held_out.is_empty():
+		return
+	var still: Array = []
+	for h in st.held_out:
+		if h.has("seat"):
+			still.append(h)
+			continue
+		var src: GameObject = st.objects.get(int(h["src"]))
+		if src != null and src.zone == EngineEnums.ZoneId.BATTLEFIELD and (int(h["pid"]) < 0 or src.controller_id == int(h["pid"])) and (not bool(h.get("tapped", false)) or src.tapped):
+			still.append(h)
+			continue
+		var o: GameObject = st.objects.get(int(h["oid"]))
+		if int(h["pid"]) < 0 and o != null and o.phased_out:
+			o.phased_out = false
+			if bool(h.get("taps", false)):
+				o.tapped = true
+			var board: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+			if not board.object_ids.has(o.object_id):
+				board.object_ids.append(o.object_id)
+			engine.triggers.fire_object_event(engine, "PHASED_IN", o, engine.triggers._ctx_for(engine, o))
+	st.held_out = still
+
+
 static func _when_over(engine: RulesEngine) -> void:
+	_held_out(engine)
 	var st := engine.state
 	if st.when_over.is_empty():
 		return
 	var still: Array = []
 	var due: Array = []
 	for w in st.when_over:
+		## ("When ~ leaves the battlefield this turn, ...")
+		if bool(w.lasts.get("this_turn", false)) and int(w.lasts.turn) != st.turn_number:
+			continue
 		if not Lasting.over(st, w.lasts, int(w.oid)):
 			still.append(w)
 		else:
 			due.append(w)
 	st.when_over = still
 	for d in due:
+		## (a whole ability of its own: SiskinEffects._when_gone)
+		if d.get("effects") is Array:
+			engine.put_synthetic(st.objects.get(int(d.src)) as GameObject, int(d.pid), d["effects"], {}, int(d.src))
+			continue
 		var fx := AbilityEffect.new()
 		fx.kind = &"DELAYED_ACT"
 		fx.params = {"action": str(d.act), "object_id": int(d.oid)}

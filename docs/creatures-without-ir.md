@@ -23,7 +23,7 @@ Summoning sickness, tapping to attack, and lethal damage are engine rules. They 
 | Vigilance | attacking doesn't tap it (`_submit_declare_attackers`) |
 | Flying / Reach | blocking legality (`_can_block`) |
 | Menace | needs two or more blockers (`_submit_declare_blockers`) |
-| First strike / Double strike | two combat damage steps (`apply_combat_damage`) |
+| First strike / Double strike | two combat damage steps with priority in between (CR 510.4: `RulesEngine.apply_combat_damage` stops after the first one, `TurnManager._finish_step_and_enter_next` deals the second) |
 | Trample | excess damage goes to the player |
 | Deathtouch | 1 damage is lethal; destroyed by `SbaManager._check_creatures` |
 | Lifelink | controller gains life equal to the damage |

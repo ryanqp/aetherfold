@@ -41,8 +41,12 @@ func test_dice_cards_are_read() -> void:
 
 
 func test_a_table_with_an_unreadable_row_is_not_counted_as_read() -> void:
-	## Thunderwave's 10—19 row ("You may choose a creature. ...") isn't read, so its roll is listed as not played, not half-played.
-	var def := db.definition_for("Thunderwave")
+	## A row nobody can play: its roll is listed as not played, not half-played.
+	var def := CardDefinition.new()
+	def.name = "Test Wave"
+	def.type_line = "Sorcery"
+	def.mana_cost = "{3}{R}"
+	def.oracle_text = "Roll a d20.\n1—9 | Draw a card.\n10—20 | Frobnicate each creature twice."
 	var roll_read := true
 	for st in db.line_status(def):
 		if str(st.line).begins_with("Roll a d20"):

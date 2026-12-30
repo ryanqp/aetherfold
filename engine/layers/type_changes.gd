@@ -7,7 +7,8 @@ extends RefCounted
 ##   land_add [types]      basic land types next to the ones it has
 ##   card_set [types]      these card types and no others; subtypes that go with the lost types go too (CR 205.1a)
 ##   card_add [types]      card types next to the ones it has
-##   super_add [types]     Legendary, Snow
+##   card_remove [types]   it isn't that any more, and has no subtypes that go with it ("~ isn't a creature until end of turn")
+##   super_add [types]     Legendary, Snow; super_remove [types]: it isn't that any more
 ##   creature_set / creature_add [types]   creature types
 ##   every_type true       every creature type
 ##                         ([] for creature_set: it has no creature types)
@@ -21,7 +22,7 @@ extends RefCounted
 const SubtypeDb := preload("res://engine/cards/subtype_db.gd")
 
 const BASICS: Array = ["Plains", "Island", "Swamp", "Mountain", "Forest"]
-const LINE_KEYS: Array = ["land_set", "land_add", "card_set", "card_add", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set"]
+const LINE_KEYS: Array = ["land_set", "land_add", "card_set", "card_add", "card_remove", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set"]
 const COLOR_KEYS: Array = ["color_set", "color_add"]
 const SUPERS: Array = ["Legendary", "Basic", "Snow", "World", "Ongoing", "Token"]
 const LAND_TYPES: Array = ["Cave", "Desert", "Forest", "Gate", "Island", "Lair", "Locus", "Mine", "Mountain", "Plains", "Planet", "Power-Plant", "Sphere", "Swamp",
@@ -45,6 +46,9 @@ static func _named(list: Array, src: GameObject, color: bool = false) -> Array:
 		var name := str(w)
 		if name == "CHOSEN":
 			name = "" if src == null else (src.chosen_color if color else src.chosen_type)
+		## ("Basic lands of the first chosen type are the second chosen type.")
+		elif name == "SECOND":
+			name = "" if src == null else str(src.marks.get("land_second", ""))
 		if name != "" and not out.has(name):
 			out.append(name)
 	return out
@@ -62,6 +66,11 @@ static func apply(line: String, ch: Dictionary, src: GameObject) -> String:
 	for t in ch.get("card_add", []):
 		if not front.has(str(t)):
 			front.append(str(t))
+	if ch.has("card_remove"):
+		front = front.filter(func(w: String) -> bool: return not (ch["card_remove"] as Array).has(w))
+		subs = subs.filter(func(s: String) -> bool: return front.has(goes_with(s)))
+	for gone in ch.get("super_remove", []):
+		front.erase(str(gone))
 	for s in ch.get("super_add", []):
 		if not front.has(str(s)):
 			front.push_front(str(s))

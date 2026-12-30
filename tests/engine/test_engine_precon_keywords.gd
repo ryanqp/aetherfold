@@ -469,10 +469,10 @@ func test_clash_win_draws() -> void:
 	lib0.object_ids.erase(big.object_id)
 	lib0.object_ids.push_front(big.object_id)
 	var marvo := _card(e, "Marvo, Deep Operative", EngineEnums.ZoneId.BATTLEFIELD)
-	var hand := e.hand_size(0)
+	var had := lib0.object_ids.size()
 	_attack(e, [marvo.object_id])
 	_resolve(e)
-	assert_true(e.hand_size(0) >= hand + 1, "won the clash (5 against a land) and drew")
+	assert_eq(lib0.object_ids.size(), had - 1, "won the clash (5 against a land) and drew (and may have cast something from hand free since)")
 
 
 func test_double_doubles_power_and_toughness() -> void:

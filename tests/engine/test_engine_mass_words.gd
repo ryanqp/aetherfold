@@ -256,7 +256,7 @@ func test_lokis_scepter_dresses_the_stolen_creature() -> void:
 
 func test_abigales_counters_still_work_on_a_creature_without_abilities() -> void:
 	var e := Play.new_game(db)
-	var wurm := Play.put(e, db, 0, BF, "Serra Angel")
+	var wurm := Play.put(e, db, 1, BF, "Serra Angel")
 	_cast(e, "Abigale, Eloquent First-Year")
 	assert_false(e.has_keyword(wurm, "Vigilance"), "it lost its own")
 	assert_true(e.has_keyword(wurm, "Flying") and e.has_keyword(wurm, "First strike") and e.has_keyword(wurm, "Lifelink"), "counters put on after")

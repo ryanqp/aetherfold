@@ -10,9 +10,9 @@ extends RefCounted
 
 ## Keywords a spell can be given as it's cast.
 const FOR_SPELLS := ["convoke", "delve", "improvise", "cascade", "storm", "demonstrate", "conspire", "rebound", "ripple", "casualty", "replicate", "affinity",
-	"emerge", "blitz", "offspring", "evoke"]
+	"emerge", "blitz", "offspring", "evoke", "prowl", "freerunning", "split_second", "sticker_kicker", "web_slinging"]
 ## Keywords a card in the graveyard or in the hand can be given.
-const FOR_GRAVEYARD := ["flashback", "escape", "retrace", "jump_start", "unearth", "scavenge", "encore", "embalm", "eternalize", "harmonize", "mayhem"]
+const FOR_GRAVEYARD := ["dredge", "flashback", "escape", "retrace", "jump_start", "unearth", "scavenge", "encore", "embalm", "eternalize", "harmonize", "mayhem"]
 const FOR_HAND := ["cycling", "miracle", "foretell", "warp", "ninjutsu", "madness"]
 ## The ones that are abilities which trigger as the spell is cast.
 const TRIGGERS := ["cascade", "storm", "ripple"]
@@ -130,6 +130,11 @@ static func _lends(engine: RulesEngine, src: GameObject, spec: Dictionary, obj: 
 		return false
 	if str(cards.zone) != "ANY" and Query._zone_id(str(cards.zone)) != obj.zone:
 		return false
+	## ("The top card of your library has plot.")
+	if bool(cards.get("top", false)):
+		var pile: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, obj.owner_id)
+		if pile == null or pile.object_ids.is_empty() or int(pile.object_ids[0]) != obj.object_id:
+			return false
 	if cards.has("lacks") and (obj.definition as CardDefinition).kw().has(str(cards["lacks"])):
 		return false
 	return (cards.get("filter", {}) as Dictionary).is_empty() or Query._matches(obj, src, cards["filter"])
@@ -148,6 +153,9 @@ static func _spell_fits(engine: RulesEngine, obj: GameObject, sp: Dictionary, sr
 	if bool(sp.get("my_turn", false)) and engine.state.active_player_id != obj.controller_id:
 		return false
 	if not (sp.get("filter", {}) as Dictionary).is_empty() and not Query._matches(obj, src, sp["filter"]):
+		return false
+	## "The first spell you cast each turn that mana from a Treasure was spent to cast": this one is counted already (RulesEngine._spell_extras)
+	if sp.has("first_paid") and (obj.controller_id < 0 or int(engine.state.players[obj.controller_id].turn_facts.get("paid_" + str(sp["first_paid"]), 0)) > 1):
 		return false
 	if sp.has("first") and obj.controller_id >= 0:
 		var f: Dictionary = sp["first"]
@@ -219,8 +227,10 @@ static func _triggers_of(text: String) -> Array:
 ## LEND_KW: {texts, target | cards | next}.
 static func run(engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:
 	if p.has("next"):
-		for n in p["next"]:
-			engine.state.next_spell_kw.append({"pid": entry.controller_id, "turn": engine.state.turn_number, "spell": n, "texts": p["texts"]})
+		## ("The next spell they cast this turn has cascade": `who`)
+		for seat in engine.executor._players_for(engine, entry, str(p.get("who", "CONTROLLER"))):
+			for n in p["next"]:
+				engine.state.next_spell_kw.append({"pid": int(seat), "turn": engine.state.turn_number, "spell": n, "texts": p["texts"]})
 		return
 	## "Whenever you cast an instant spell from your hand, it gains rebound": the spell that set it off, still on the stack.
 	if bool(p.get("cast_spell", false)):

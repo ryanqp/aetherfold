@@ -10,8 +10,13 @@ func check(engine: RulesEngine) -> bool:
 	if st.resolving > 0 or engine.asking():
 		return false
 	engine.tell_events()
+	if st.stickered:
+		KeywordRules.Fair.relend(st)
+	## (all performed at the same time, CR 704.3)
+	st.move_group += 1
 	_check_creatures(engine)
 	_check_planeswalkers(engine)
+	RulesEngine.AttackTargets.check(engine)
 	_check_roles(engine)
 	st.zones.check_spell_copies()
 	engine.tell_events()
@@ -46,7 +51,7 @@ func _check_blessing(st: GameState) -> void:
 		var ascends := false
 		for oid in bf.object_ids:
 			var o: GameObject = st.objects.get(oid)
-			if o != null and o.controller_id == p.player_id and o.definition is CardDefinition and (o.definition as CardDefinition).oracle_text.to_lower().contains("ascend"):
+			if o != null and o.controller_id == p.player_id and o.definition is CardDefinition and ("\n" + (o.definition as CardDefinition).oracle_text).contains("\nAscend"):
 				ascends = true
 				break
 		if ascends:
@@ -79,12 +84,33 @@ func _check_storied(engine: RulesEngine) -> void:
 			p.enduring_story = true
 
 
+## That player loses the game, unless "If you would lose the game, instead exile ~ and your life total becomes 1." (CR 614.1a) says otherwise.
+func lose(st: GameState, p: PlayerState) -> void:
+	if not p.lost and AbilityExecutor.EdgeEffects.reprieved(st, p):
+		return
+	for pair in OracleIr.RuleWords.standing(st, "lose_instead"):
+		var src: GameObject = pair[0]
+		if src.controller_id == p.player_id and not p.lost:
+			var engine: RulesEngine = st.engine.get_ref() as RulesEngine if st.engine != null else null
+			if pair[1]["lose_instead"] is Dictionary and engine != null:
+				_start_over(engine, p, pair[1]["lose_instead"])
+				return
+			st.zones.move(src.object_id, EngineEnums.ZoneId.EXILE, src.owner_id)
+			## ("... and your life total becomes equal to your starting life total")
+			var left := 1 if not pair[1]["lose_instead"] is String else (int(st.rules.starting_life) if st.rules != null else 40)
+			if p.life != left:
+				st.log.append(EngineEnums.EventType.LIFE_CHANGE, p.player_id, {to_player = p.player_id, amount = absi(left - p.life), gain = p.life < left})
+			p.life = left
+			return
+	p.lost = true
+
+
 func _check_commander_damage(st: GameState) -> void:
 	var need := st.rules.commander_damage_to_lose if st.rules else 21
 	for p in st.players:
 		for k in p.commander_damage_from.keys():
-			if int(p.commander_damage_from[k]) >= need and not _cant_lose(st, p):
-				p.lost = true
+			if int(p.commander_damage_from[k]) >= need and not p.lost and not _cant_lose(st, p):
+				lose(st, p)
 
 
 func apply_choose(engine: RulesEngine, player_id: int, keep_id: int) -> bool:
@@ -132,7 +158,11 @@ func _check_creatures(engine: RulesEngine) -> void:
 			continue
 		if obj.damage_marked <= 0:
 			continue
-		var lethal := obj.damage_marked >= toughness or obj.deathtouch_damage
+		var marked := obj.damage_marked
+		## "~ can't be destroyed by lethal damage unless lethal damage dealt by a single source is marked on it."
+		if RulesEngine.RuleWords.standing(engine.state, "one_blow").any(func(p: Array) -> bool: return p[0] == obj):
+			marked = ((obj.marks.get("blows", {}) as Dictionary).values() + [0]).max()
+		var lethal := marked >= engine.lethal_size(obj) or obj.deathtouch_damage
 		if lethal and not engine.has_keyword(obj, "Indestructible"):
 			doomed.append(obj.object_id)
 	for oid in doomed:
@@ -148,8 +178,13 @@ func _check_creatures(engine: RulesEngine) -> void:
 func _check_life(st: GameState) -> void:
 	for p in st.players:
 		## "You don't lose the game for having 0 or less life." (Platinum Angel's narrower cousins: Georgiou) covers life only (CR 704.5a).
-		if ((p.life <= 0 and not _cant_lose(st, p, "no_lose_life")) or p.poison >= 10) and not _cant_lose(st, p):
-			p.lost = true
+		if ((p.life <= 0 and not _cant_lose(st, p, "no_lose_life")) or p.poison >= 10) and not p.lost and not _cant_lose(st, p):
+			lose(st, p)
+		## CR 704.5b: a player who would have drawn from an empty library since the last check
+		if p.drew_from_empty:
+			p.drew_from_empty = false
+			if not p.lost and not _cant_lose(st, p):
+				lose(st, p)
 
 
 func _check_legend(engine: RulesEngine) -> void:
@@ -167,7 +202,9 @@ func _check_legend(engine: RulesEngine) -> void:
 		var def := obj.definition as CardDefinition
 		if not (st.layers.line_now(st, obj) if st.layers != null else def.type_line).contains("Legendary"):
 			continue
-		var key := "%d|%s" % [obj.controller_id, def.name]
+		if OracleIr.FixedWords.legend_free(st, obj):
+			continue
+		var key := "%d|%s" % [obj.controller_id, KeywordRules.Fair.name_of(obj) if st.stickered else def.name]
 		if not by_key.has(key):
 			by_key[key] = []
 		by_key[key].append(obj.object_id)
@@ -209,7 +246,9 @@ func _check_planeswalkers(engine: RulesEngine) -> void:
 			continue
 		if not str(engine.layers.snapshot(st, obj).get("type_line", "")).contains("Planeswalker"):
 			continue
-		if int(obj.counters.get("loyalty", 0)) <= 0:
+		## ("Planeswalkers you control aren't put into their owners' graveyards for having 0 loyalty.")
+		if int(obj.counters.get("loyalty", 0)) <= 0 and not RulesEngine.RuleWords.standing(st, "walkers_stay").any(func(w: Array) -> bool:
+				return (w[0] as GameObject).controller_id == obj.controller_id):
 			st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 
 
@@ -263,14 +302,14 @@ func _check_auras(engine: RulesEngine) -> void:
 			continue
 		if not (obj.definition as CardDefinition).type_line.contains("Aura") and not obj.marks.has("as_aura"):
 			## Equipment on something it can't be on comes off and stays (CR 704.5n).
-			if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD and (obj.definition as CardDefinition).type_line.contains("Equipment") and not engine.attachment_ok(obj, host):
+			if host != null and host.zone == EngineEnums.ZoneId.BATTLEFIELD and not engine.attachment_ok(obj, host):
 				obj.attached_to = 0
 			continue
 		if host != null and AttachEffects.at_home(obj, host) and engine.attachment_ok(obj, host):
 			continue
 		## A Curse enchants a player (CR 303.4): legal while that player is in the game.
 		var cursed := TargetingManager.decode_player(obj.attached_to)
-		if cursed >= 0 and cursed < st.players.size() and not st.players[cursed].lost:
+		if cursed >= 0 and cursed < st.players.size() and not st.players[cursed].lost and not RulesEngine.PlayerWards.protected(engine, cursed, obj):
 			continue
 		var was_on := obj.attached_to
 		var moved: GameObject = st.zones.move(oid, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
@@ -322,6 +361,9 @@ func _check_sagas(engine: RulesEngine) -> void:
 
 ## "You can't lose the game and your opponents can't win the game." (Herald of Eternal Dawn, Platinum Angel).
 func _cant_lose(st: GameState, p: PlayerState, key: String = "cant_lose") -> bool:
+	var eng: RulesEngine = st.engine.get_ref() if st.engine != null else null
+	if key == "cant_lose" and eng != null and not st.player_wards.is_empty() and RulesEngine.PlayerWards.has(eng, p.player_id, "cant lose"):
+		return true
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return false
@@ -333,7 +375,10 @@ func _cant_lose(st: GameState, p: PlayerState, key: String = "cant_lose") -> boo
 			var ab := a as Ability
 			if ab != null and ab.kind == &"STATIC" and ab.static_spec.has(key) and _stands(st, o, ab.static_spec):
 				return true
-	return false
+	if st.layers != null and st.layers.handed_statics(st).any(func(h: Array) -> bool: return (h[0] as GameObject).controller_id == p.player_id and (h[1] as Ability).static_spec.has(key)):
+		return true
+	## "Your opponents can't lose the game." (Abyssal Persecutor)
+	return key == "cant_lose" and OracleIr.RuleWords.standing(st, "foes_cant_lose").any(func(q: Array) -> bool: return (q[0] as GameObject).controller_id != p.player_id)
 
 
 ## "As long as ~ is attached to a creature, you don't lose the game for having 0 or less life."
@@ -343,3 +388,26 @@ func _stands(st: GameState, o: GameObject, spec: Dictionary) -> bool:
 	var engine: RulesEngine = st.engine.get_ref() as RulesEngine if st.engine != null else null
 	return engine == null or engine.layers == null or engine.layers.condition_met(st, o, spec["condition"])
 
+
+
+## "If you would lose the game, instead shuffle your hand, your graveyard, and all permanents you own into your library, then draw seven cards
+## and your life total becomes 20." (Lich's Mirror, CR 614.1a)
+func _start_over(engine: RulesEngine, p: PlayerState, how: Dictionary) -> void:
+	var st := engine.state
+	var all: Array = []
+	for z in [EngineEnums.ZoneId.HAND, EngineEnums.ZoneId.GRAVEYARD]:
+		all.append_array(st.zones.get_zone(z, p.player_id).object_ids)
+	for oid in st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+		if st.objects.has(oid) and (st.objects[oid] as GameObject).owner_id == p.player_id:
+			all.append(oid)
+	st.move_group += 1
+	for oid in all:
+		if st.objects.has(oid):
+			st.zones.move(int(oid), EngineEnums.ZoneId.LIBRARY, p.player_id)
+	engine.shuffle_library(p.player_id)
+	for _i in int(how["draw"]):
+		engine.draw_card(p.player_id)
+	var left := int(how["life"])
+	if p.life != left:
+		st.log.append(EngineEnums.EventType.LIFE_CHANGE, p.player_id, {to_player = p.player_id, amount = absi(left - p.life), gain = p.life < left})
+	p.life = left

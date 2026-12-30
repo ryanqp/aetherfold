@@ -17,9 +17,40 @@ extends RefCounted
 ## Preload this file, it has no class name: const SearchEffects := preload("res://engine/abilities/search_effects.gd").
 
 const ZONES := {"LIBRARY": EngineEnums.ZoneId.LIBRARY, "GRAVEYARD": EngineEnums.ZoneId.GRAVEYARD, "HAND": EngineEnums.ZoneId.HAND}
+const RuleWords = preload("res://engine/cards/rule_words.gd")
 const PLACES := {"HAND": "to put into your hand", "BATTLEFIELD": "to put onto the battlefield", "GRAVEYARD": "to put into the graveyard", "EXILE": "to exile",
 	"DISCARD": "for them to discard", "TOP": "to put on top of the library", "BOTTOM": "to put on the bottom of the library", "THIRD": "to put third from the top",
 	"SHUFFLE": "to shuffle into the library", "STAY": ""}
+
+
+## What `by` can find in the library of `owner` (CR 701.23): nothing with "Players can't search libraries" (static no_search {who, own}; own:
+## only what they control themselves; PlayerState.no_search_turn), the top cards alone with "that player searches the top four cards of that
+## library instead" (static search_top {who, n}).
+static func open(engine: RulesEngine, by: int, owner: int) -> Array:
+	var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, owner)
+	if lib == null or cant(engine, by):
+		return []
+	var ids: Array = lib.object_ids
+	for pair in RuleWords.standing(engine.state, "search_top"):
+		var r: Dictionary = pair[1]["search_top"]
+		if str(r["who"]) == "EACH" or (pair[0] as GameObject).controller_id != by:
+			ids = ids.slice(0, int(r["n"]))
+	return ids
+
+
+static func cant(engine: RulesEngine, by: int) -> bool:
+	if engine.state.players[by].no_search_turn == engine.state.turn_number:
+		return true
+	for pair in RuleWords.standing(engine.state, "no_search"):
+		var r: Dictionary = pair[1]["no_search"]
+		if str(r["who"]) != "EACH" and (pair[0] as GameObject).controller_id == by:
+			continue
+		## ("Any player may pay {2} for that player to ignore this effect until end of turn.")
+		if bool(r.get("toll", false)) and int(engine.state.players[by].turn_facts.get("ignores_no_search", 0)) > 0:
+			continue
+		if not bool(r.get("own", false)) or engine.state.acting.is_empty() or (engine.state.acting.back() as StackEntry).controller_id == by:
+			return true
+	return false
 
 
 static func run(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
@@ -101,7 +132,7 @@ static func _options(ex: AbilityExecutor, engine: RulesEngine, owner: int, p: Di
 		var zone: Zone = engine.state.zones.get_zone(int(ZONES[str(z)]), owner)
 		if zone == null:
 			continue
-		for oid in zone.object_ids:
+		for oid in (open(engine, ref.controller_id if ref != null else owner, owner) if str(z) == "LIBRARY" else zone.object_ids):
 			var c: GameObject = engine.state.objects.get(oid)
 			if c == null or picked.has(int(oid)) or not Query._matches(c, ref, filt):
 				continue
@@ -178,6 +209,7 @@ static func _put(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, ow
 			if on != null:
 				on.tapped = on.tapped or bool(p.get("tapped", false))
 				entry.ctx["last_moved"] = on.object_id
+				(entry.ctx.get_or_add("landed_ids", []) as Array).append(on.object_id)
 			return on
 		"DISCARD":
 			return engine.discard_card(owner, c.object_id)
@@ -222,7 +254,14 @@ static func _name_meant(engine: RulesEngine, entry: StackEntry, source: GameObje
 	if what == "PICKED":
 		var got: Array = entry.ctx.get("picked_names", [])
 		return str(got[0]) if not got.is_empty() else ""
+	## ("cards with the same name as the exiled card")
+	if what == "EXILED":
+		var gone: Array = entry.ctx.get("exiled_defs", [])
+		return (gone[-1] as CardDefinition).name if not gone.is_empty() and gone[-1] is CardDefinition else ""
 	var id := int(entry.ctx.get("object_id", 0))
+	## ("if it has the same name as that card": the card the cost used)
+	if what == "PAID":
+		id = int(entry.ctx.get("paid_card", 0))
 	if what.begins_with("TARGET_"):
 		var slot := int(what.substr(7))
 		var known: Dictionary = entry.ctx.get("t_names", {})
@@ -230,6 +269,12 @@ static func _name_meant(engine: RulesEngine, entry: StackEntry, source: GameObje
 			return str(known[slot])
 		id = int(entry.targets[slot]) if slot < entry.targets.size() else 0
 	var o: GameObject = engine.state.objects.get(id)
+	## ("all tokens with the same name as that creature": it has left the battlefield)
+	if what == "EVENT" and (o == null or o.zone != EngineEnums.ZoneId.BATTLEFIELD):
+		## (a spell is still on the stack, and never was on the battlefield)
+		var left: Variant = engine.as_it_left(id).get("old")
+		if left is GameObject:
+			o = left
 	## (a face-down permanent has no name, CR 708.2a)
 	if o != null and o.face_down and o.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		return ""

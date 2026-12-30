@@ -2,6 +2,16 @@ class_name CardDatabase
 extends RefCounted
 
 const DEFAULT_IR_DIR := "res://engine/cards/ir"
+## Lines that only do something in a Conspiracy draft, or count what was noted or removed in one: nothing, in a deck that was built. Also what
+## replaces planeswalking: nobody planeswalks without a planar deck (CR 901.4), and there is none in a Commander game here.
+const DRAFT_ONLY := "^(?:if you would planeswalk, |reveal ~ as you draft it\\b|as you draft an? (?:creature )?card, |instead of drafting a card from a booster pack, |immediately after the draft, |during the draft, " \
+	+ "|as long as ~ is face up during the draft, |each player passes the last card from each booster pack " \
+	+ "|[^.]*\\b(?:chosen as you drafted|you exiled with|you noted for|you guessed correctly for a card named|you guessed correctly for) (?:cards named )?~[.,]" \
+	+ "|when ~ enters, you may search your hand and/or library for a card with a name noted as you drafted cards named ~\\." \
+	+ "|before you shuffle your deck to start the game, you may reveal ~ from your deck and exile [^.]* you drafted that (?:isn't|aren't) in your deck\\.$" \
+	+ "|~ enters with x \\+1/\\+1 counters on it, where x is the (?:highest number you noted for|number of cards you removed from the draft with) cards named ~\\.$" \
+	+ "|if you removed an? [^.]* from the draft with cards named ~, |other creatures you control of a type you noted for cards named ~ " \
+	+ "|as long as you control one or more creatures with a name you noted for cards named ~, |~ attacks a player you noted for cards named ~ )"
 
 var catalog: CatalogSource
 var ir: Dictionary = {}
@@ -50,6 +60,9 @@ func _abilities_for(d: CardDefinition) -> Array:
 
 ## OracleIr's reading of the card (spell abilities, else a permanent's lines), cached by everything the reader looks at.
 func _read_oracle(d: CardDefinition) -> Array:
+	## (what a sticker sheet says is about what its stickers are put on: Fair.on_sheet)
+	if d.type_line == "Stickers":
+		return []
 	var key := "\u001f".join(PackedStringArray([d.name, d.type_line, d.mana_cost, d.oracle_text, d.power, d.toughness, d.loyalty, ",".join(PackedStringArray(d.keywords))]))
 	if not _parsed.has(key):
 		var abs := OracleIr.translate(d)
@@ -91,7 +104,7 @@ func unread_lines(d: CardDefinition) -> Array:
 ## riot, "enters tapped unless ...", commander choice ...).
 func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> bool:
 	var low_line := line.to_lower()
-	if d.enters_tapped() and low_line.begins_with("~ enters"):
+	if d.enters_tapped() and RegEx.create_from_string("^~ enters(?: the battlefield)? tapped\\.?$").search(low_line) != null:
 		return true
 	## "If you control two or more other lands, ~ enters tapped." (read by EtbRules)
 	if not etb.is_empty() and low_line.begins_with("if you control") and low_line.contains("~ enters tapped"):
@@ -125,13 +138,10 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	## "Untap ~ during each other player's untap step." (TurnManager._untap)
 	if low_line == "untap ~ during each other player's untap step.":
 		return true
-	## "Creatures don't untap during their controllers' untap steps." (TurnManager._held_tapped)
-	if low_line in ["creatures don't untap during their controllers' untap steps.", "artifacts don't untap during their controllers' untap steps.", "lands don't untap during their controllers' untap steps."]:
-		return true
 
 
-	## Enforced while paying (Engine._creature_mana_only_ctx): only creatures' mana can pay for this spell.
-	if low_line.begins_with("spend only mana produced by creatures to cast"):
+	## Enforced while paying (RulesEngine._only_mana_from): only creatures' (basic lands') mana can pay for this spell.
+	if low_line.begins_with("spend only mana produced by creatures to cast") or low_line.begins_with("spend only mana produced by basic lands to cast"):
 		return true
 	## "No maximum hand size" is honoured by RulesEngine.max_hand_size (the cleanup discard, CR 514.1).
 	if low_line in ["you have no maximum hand size.", "players have no maximum hand size.", "each player has no maximum hand size."]:
@@ -148,12 +158,23 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	if low_line == "each player can't cast more than one spell each turn.":
 		return true
 	## Deck-building lines, enforced by CommanderValidator: Backgrounds, Doctor's companion, "a deck can have ...".
+	if low_line == "as you create your deck, circle two of the colors below.":
+		return true
 	if low_line == "choose a background" or low_line == "doctor's companion" or low_line.begins_with("a deck can have ") or low_line.begins_with("draft ~ face up"):
+		return true
+	if (low_line.begins_with("a deck with this commander ") or low_line.contains(" is your commander, the color identity of ") or low_line.contains(" is your commander, choose a color ")) and not CommanderValidator.deck_rule(line).is_empty():
+		return true
+	## What a card does while it's drafted (CR 905.2): there's no draft before a Commander game, so nothing is ever noted, removed or passed.
+	if RegEx.create_from_string(DRAFT_ONLY).search(low_line) != null:
+		return true
+	## No Contraption or teammate can be in a two-player Commander game (CR 717, 808).
+	if low_line == "if a rigger you control would assemble a contraption, it assembles two contraptions instead.":
 		return true
 	## Daybound's entry rule is done with the keyword (KeywordRules.sync_day_night).
 	if low_line.begins_with("if it's neither day nor night, it becomes day as"):
 		return true
-	if low_line.begins_with("if ~ is in your opening hand, you may begin the game with it on the battlefield"):
+	if low_line.begins_with("if ~ is in your opening hand, you may begin the game with it on the battlefield") or low_line.begins_with("if ~ is in your opening hand, you may begin the game with him on the battlefield") \
+			or low_line.begins_with("if ~ is in your opening hand, you may begin the game with her on the battlefield"):
 		return true
 
 	if low_line.begins_with("~ can't attack or block unless you control another creature with power"):
@@ -165,18 +186,25 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	if low_line == "you may choose not to untap ~ during your untap step." or low_line == "~ doesn't untap during your untap step." \
 			or low_line == "skip your draw step.":
 		return true
-	if low_line.begins_with("~ enters with") and not low_line.contains(" if ") and not ZoneManager.enters_with_counters(d).is_empty():
+	if ZoneManager.enters_with_counters(d, line).size() == 1:
+		return true
+	## What color it is is in its catalog row already (CR 604.3 characteristic-defining abilities)
+	if low_line == "~ is colorless." and d.colors.is_empty():
+		return true
+	if low_line in ["~ is all colors.", "~ is all colors. this ability doesn't affect its color identity."] and d.colors.size() == 5:
 		return true
 	if low_line == "you may play an additional land on each of your turns.":
 		return true
-	if low_line.ends_with("can be your commander.") or low_line.contains("causes a triggered ability of that creature to trigger"):
+	if low_line.ends_with("can be your commander.") or low_line.contains("entering under an opponent's control causes a triggered ability of that creature to trigger"):
 		return true
 	## ("... triggers an additional time" is read by OracleIr as an extra_trigger static; a variant it can't read stays unread.)
 	if low_line == "~ can't be countered." or low_line.contains("have riot") \
 			or low_line.contains("while you're the monarch, add an additional"):
 		return true
+	if str(etb.get("kind", "")) == "REVEAL_OR" and (low_line.begins_with("as ~ enters, you may reveal") or low_line.begins_with("as ~ enters, you may behold")):
+		return true
 	## "enters tapped unless ..." / reveal-or-tapped / shock: handled as it enters (EtbRules).
-	if not etb.is_empty() and low_line.contains("enters") and (low_line.contains("tapped") or low_line.contains("reveal") or low_line.contains("pay")):
+	if not etb.is_empty() and RegEx.create_from_string("^(?:~ enters tapped unless .+|~ enters tapped if it's not your turn\\.|as ~ enters, you may (?:reveal|pay) [^.]+\\. if you don't, (?:~|it) enters tapped\\.?)$").search(low_line) != null:
 		return true
 	return false
 
@@ -207,6 +235,10 @@ func _face_lines(d: CardDefinition) -> Array:
 	var out: Array = []
 	if d == null or d.is_basic_land() or not _ir_for(d).is_empty():
 		return out
+	if d.type_line == "Stickers":
+		for sticker in d.oracle_text.split("\n", false):
+			out.append({"line": str(sticker), "read": OracleIr.FairWords.sheet_line_reads(self, str(sticker))})
+		return out
 	var etb := EtbRules.parse(d)
 	var covered: Array = []
 	var noted: Array = []
@@ -222,13 +254,25 @@ func _face_lines(d: CardDefinition) -> Array:
 	if is_spell:
 		covered = covered_apart(d)
 	var lines: Array = []
+	var anchored := OracleIr.ChosenWords.anchors(text) if not is_spell else {}
 	for raw in text.split("\n"):
-		lines.append(str(raw).strip_edges())
+		var l0 := str(raw).strip_edges()
+		## (an anchor word's line counts for what it does: "• Khans — At the beginning of ...")
+		lines.append(str((anchored[l0] as Array)[1]) if anchored.has(l0) else l0)
+	var skipped: Array = []
+	var does := false
 	for i in lines.size():
 		var raw_line: String = lines[i]
 		var line := OracleIr.strip_ability_word(raw_line)
+		skipped.append(line.to_lower())
+		## Spree and tiered modes are counted one by one: "+ {1} — Destroy target artifact."
+		var priced := OracleIr.paid_mode(raw_line)
+		if not priced.is_empty():
+			out.append({"line": line, "read": OracleIr.mode_reads(str(priced["text"]))})
+			continue
 		if line == "" or line.begins_with("•") or _keyword_line(line) or _handled_elsewhere(d, line, etb):
 			continue
+		skipped.pop_back()
 		## A die's result rows ("1—9 | Draw a card.") are read with their "Roll a d20." line (OracleIr.die_table).
 		if OracleIr.die_row(line) != null:
 			continue
@@ -249,7 +293,9 @@ func _face_lines(d: CardDefinition) -> Array:
 		if (line.ends_with("—") and line.to_lower().contains("choose ")) or (is_spell and line.to_lower().begins_with("choose ") and i + 1 < lines.size() and str(lines[i + 1]).begins_with("•")):
 			## A "Choose one —" line and its bullets: read together as one modal ability.
 			if is_spell:
-				ok = not OracleIr.new()._read_modal(d, text).is_empty()
+				var mr := OracleIr.new()
+				mr._is_spell = true
+				ok = not mr._read_modal(d, text).is_empty()
 			else:
 				var bullets: Array = []
 				var j := i + 1
@@ -267,7 +313,10 @@ func _face_lines(d: CardDefinition) -> Array:
 				OracleIr.die_table.append(OracleIr.die_row(str(lines[rj])))
 				rj += 1
 			## Rules about casting it (target / self discounts, "cast ~ only during combat") are read by OracleIr.spell_rule.
-			ok = not OracleIr.spell_rule(clean).is_empty() or rd._read_effects(line)
+			ok = not OracleIr.spell_rule(clean).is_empty()
+			if not ok:
+				ok = rd._read_effects(line)
+				does = does or ok
 			OracleIr.die_table = []
 			## A line that changes the line above ("~ deals 3 damage to any target." / "Morbid — ~ deals 5 damage instead if a
 			## creature died this turn."): OracleIr._read reads a spell's lines into one effect list, so it's read after that line.
@@ -277,11 +326,28 @@ func _face_lines(d: CardDefinition) -> Array:
 				var prev_line := OracleIr.strip_ability_word(str(lines[i - 1]))
 				if not _keyword_line(prev_line) and rd2._read_effects(prev_line):
 					ok = rd2._read_effects(line)
+			## (OracleIr._read says it another way when that's what can be read)
+			if not ok:
+				var said := OracleIr.MoreWords.line_said(line)
+				ok = said != "" and OracleIr.new()._reads_fully(said)
 		elif noted.has(line):
 			ok = false
 		else:
-			ok = OracleIr.line_fully_read(d, clean)
-		out.append({"line": line, "read": ok})
+			ok = OracleIr.line_fully_read(d, clean) and not OracleIr.was_turned_down(d, clean)
+		out.append({"line": line, "read": ok and not (is_spell and OracleIr.rejected.has(d.name))})
+	## (every line can be read, but the card as a whole can't: a spell without an effect of its own does nothing)
+	if is_spell and does and not d.abilities.any(func(a: Variant) -> bool: return (a as Ability).kind == &"SPELL" and not (a as Ability).effects.is_empty()):
+		out[-1]["read"] = false
+	## A spell's lines read together say what they say alone, or the card isn't read: a sentence left over in the spell that no line answers for
+	## ("each of those creatures", after a line that makes a token).
+	if is_spell and not out.is_empty() and out.all(func(row: Dictionary) -> bool: return bool(row["read"])):
+		for a in d.abilities:
+			for fx in ((a as Ability).effects if (a as Ability).kind == &"SPELL" else []):
+				if str((fx as AbilityEffect).kind) != "NOTE_UNREAD":
+					continue
+				var left := str((fx as AbilityEffect).params.get("text", "")).to_lower().trim_suffix(".")
+				if OracleIr.spell_rule(str((fx as AbilityEffect).params.get("text", ""))).is_empty() and not skipped.any(func(l: String) -> bool: return l.contains(left)):
+					out[-1]["read"] = false
 	return out
 
 

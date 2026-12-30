@@ -8,7 +8,7 @@ extends RefCounted
 
 const PLURAL := {"auras": "aura", "curses": "curse", "roles": "role", "runes": "rune", "permanents": "permanent", "creatures": "creature", "lands": "land"}
 ## Effects that put cards onto the battlefield, so "attached to ..." can be said of them.
-const PUTS := ["RETURN_SELF_FROM_GY", "RETURN_FROM_GRAVEYARD", "RETURN_DIED", "RETURN_MOVED", "SEARCH_LIBRARY", "SEARCH", "TAKE_CARDS", "MOVE_ZONE", "PUT_FROM_HAND",
+const PUTS := ["BRING", "RETURN_SELF_FROM_GY", "RETURN_FROM_GRAVEYARD", "RETURN_DIED", "RETURN_MOVED", "SEARCH_LIBRARY", "SEARCH", "TAKE_CARDS", "MOVE_ZONE", "PUT_FROM_HAND",
 	"RETURN_ALL_GY", "EXILED_REST", "SELF_RETURN", "RETURN_TRANSFORMED", "GRAVE_CARD_MOVE"]
 const THAT := "it|him|her|that (?:creature|permanent|land|artifact|enchantment|aura|equipment|card|vehicle|planeswalker)"
 const KINDS := "auras?|equipment|curses?|roles?|permanents?|auras? (?:and|or|and/or) equipment"
@@ -586,7 +586,7 @@ static func static_line(r: OracleIr, line: String) -> Dictionary:
 	m = _m("^(enchanted|equipped) creature gets ([+-]\\d+)/([+-]\\d+) for each (.+ attached to an? .+)$", s)
 	if m != null:
 		var there: Variant = count(r, m.get_string(4))
-		return {"scope": m.get_string(1).to_upper(), "power": int(m.get_string(2)), "toughness": int(m.get_string(3)), "per": (there as Dictionary)["query"]} if there != null else {}
+		return {"scope": m.get_string(1).to_upper(), "power": int(m.get_string(2)), "toughness": int(m.get_string(3)), "per": (there as Dictionary)["query"]} if OracleIr.only_query(there) else {}
 	m = _m("^(.+?) gets? ([+-]\\d+)/([+-]\\d+) for each (%s) attached to (~|it|him|her|them)(?: and (?:has|have) (.+))?$" % KINDS, s)
 	if m == null:
 		return {}

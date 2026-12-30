@@ -6,11 +6,38 @@ extends RefCounted
 const Fixtures := preload("res://tests/engine/fixtures.gd")
 
 
-## A card database with the shipped catalog's rows for `names` (only those lines are parsed).
+## The catalog lines found for a list of names: a suite asks for the same cards before each of its tests.
+static var _lines_for: Dictionary = {}
+
+
+## A card database with the shipped catalog's rows for `names` (only those lines are parsed, anew each time: nothing a test does to a card
+## is seen by the next one).
 static func load_db(names: Array) -> CardDatabase:
 	var m := CatalogSource.Memory.new()
-	var f := FileAccess.open("res://data/scryfall/catalog.jsonl", FileAccess.READ)
 	var seen := {}
+	for raw in _catalog_lines(names):
+		var r: Variant = JSON.parse_string(raw)
+		if not (r is Dictionary):
+			continue
+		var full := str((r as Dictionary).get("name", ""))
+		var front := full.split(" // ")[0]
+		for n2 in names:
+			if (full == n2 or front == n2) and not seen.has(n2):
+				seen[n2] = true
+				m.add(r)
+				## A double-faced card is also found by its front face's name, as the real catalog does.
+				m.by_name[CatalogSource.Memory._norm(front)] = r
+	var db := CardDatabase.new()
+	db.setup(m)
+	return db
+
+
+static func _catalog_lines(names: Array) -> PackedStringArray:
+	var key := "|".join(PackedStringArray(names))
+	if _lines_for.has(key):
+		return _lines_for[key]
+	var out := PackedStringArray()
+	var f := FileAccess.open("res://data/scryfall/catalog.jsonl", FileAccess.READ)
 	## (the names are looked up, not searched for one by one in all 35,000 lines)
 	var wanted := {}
 	for n in names:
@@ -28,22 +55,10 @@ static func load_db(names: Array) -> CardDatabase:
 			var called := raw.substr(at + 8, end - at - 8)
 			hit = wanted.has(called) or wanted.has(called.get_slice(" // ", 0))
 			at = raw.find("\"name\":\"", end)
-		if not hit:
-			continue
-		var r: Variant = JSON.parse_string(raw)
-		if not (r is Dictionary):
-			continue
-		var full := str((r as Dictionary).get("name", ""))
-		var front := full.split(" // ")[0]
-		for n2 in names:
-			if (full == n2 or front == n2) and not seen.has(n2):
-				seen[n2] = true
-				m.add(r)
-				## A double-faced card is also found by its front face's name, as the real catalog does.
-				m.by_name[CatalogSource.Memory._norm(front)] = r
-	var db := CardDatabase.new()
-	db.setup(m)
-	return db
+		if hit:
+			out.append(raw)
+	_lines_for[key] = out
+	return out
 
 
 ## A 1v1 Commander game in player 0's first main phase on turn 3, both libraries stocked, player 0 holding priority.
@@ -159,12 +174,19 @@ static func to_step(engine: RulesEngine, step: int, answer: Callable = Callable(
 
 
 ## The active player attacks with `attackers`; `blocks` is {attacker: blocker or [blockers]}. Plays on until `until` begins.
-static func combat(engine: RulesEngine, attackers: Array, blocks: Dictionary = {}, until: int = EngineEnums.Step.POSTCOMBAT_MAIN, answer: Callable = Callable()) -> String:
+static func combat(engine: RulesEngine, attackers: Array, blocks: Dictionary = {}, until: int = EngineEnums.Step.POSTCOMBAT_MAIN, answer: Callable = Callable(),
+		at: Dictionary = {}) -> String:
 	to_step(engine, EngineEnums.Step.DECLARE_ATTACKERS, answer)
 	var a := GameAction.new()
 	a.kind = GameAction.Kind.DECLARE_ATTACKERS
 	a.player_id = engine.state.active_player_id
 	a.extra = {attackers = attackers.map(func(o: GameObject) -> int: return o.object_id)}
+	## (`at`: {attacker: the planeswalker or battle it attacks})
+	if not at.is_empty():
+		var aims := {}
+		for k in at:
+			aims[(k as GameObject).object_id] = (at[k] as GameObject).object_id
+		a.extra["at"] = aims
 	var r := engine.submit(a)
 	if not r.ok:
 		return r.error

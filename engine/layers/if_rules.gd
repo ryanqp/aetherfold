@@ -24,6 +24,51 @@ static func _exiled_enough(state: GameState, src: GameObject, want: Dictionary) 
 	return n >= int(want.get("min", 0)) and types.size() >= int(want.get("types", 0)) and values.size() >= int(want.get("values", 0))
 
 
+## "If all cards exiled with ~ share a card type" (All Good Things...; none at all share nothing)
+static func _exiled_alike(state: GameState, src: GameObject) -> bool:
+	var shared: Array = []
+	var any := false
+	for o in state.objects.values():
+		var card := o as GameObject
+		if card == null or card.zone != EngineEnums.ZoneId.EXILE or not (card.definition is CardDefinition) \
+				or not int(card.marks.get("exiled_with", 0)) in [src.object_id, src.linked_from if src.zone != EngineEnums.ZoneId.BATTLEFIELD else src.object_id]:
+			continue
+		var own := Array((card.definition as CardDefinition).type_line.split("—")[0].to_lower().split(" ", false)).filter(func(t: Variant) -> bool:
+			return str(t) in ["artifact", "battle", "creature", "enchantment", "instant", "kindred", "land", "planeswalker", "sorcery"])
+		shared = own if not any else shared.filter(func(t: Variant) -> bool: return own.has(t))
+		any = true
+	return any and not shared.is_empty()
+
+
+## MOST_LIFE, LEAST_HAND, MOST_Wizard, MOST_creature: the one player with the most (least) of it, [] when nobody is alone at the top.
+static func leader_of(state: GameState, who: String) -> Array:
+	var most := who.begins_with("MOST_")
+	var what := who.substr(5 if most else 6)
+	var best: Array = []
+	var top := 0
+	for p in state.players:
+		if p.lost:
+			continue
+		var n := 0
+		match what:
+			"LIFE":
+				n = p.life
+			"HAND":
+				n = state.zones.get_zone(EngineEnums.ZoneId.HAND, p.player_id).object_ids.size()
+			_:
+				var q := {"type": what} if what == what.to_lower() else {"subtype": what}
+				for oid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+					var o: GameObject = state.objects.get(oid)
+					if o != null and o.controller_id == p.player_id and Query._matches(o, null, q):
+						n += 1
+		if best.is_empty() or (n > top if most else n < top):
+			best = [p.player_id]
+			top = n
+		elif n == top:
+			best.append(p.player_id)
+	return best if best.size() == 1 else []
+
+
 static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: int, cond: Dictionary) -> bool:
 	var me: PlayerState = state.players[pid] if pid >= 0 and pid < state.players.size() else null
 	var ctx := layers.event_ctx
@@ -31,8 +76,28 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 		var v: Variant = cond[key]
 		var ok := true
 		match str(key):
+			## (Eminence, "if ~ is in the command zone", "if ~ is suspended")
+			"self_zone":
+				ok = src != null and (v as Array).any(func(z: Variant) -> bool: return Query._zone_id(str(z)) == src.zone)
+			"paired_with":
+				var mate: GameObject = state.objects.get(src.paired_with) if src != null and src.paired_with != 0 else null
+				ok = mate != null and mate.zone == EngineEnums.ZoneId.BATTLEFIELD and Query._matches(mate, src, v)
+			"fewest":
+				var least := 1 << 30
+				var mine := 1 << 30
+				for each in state.players:
+					if each.lost:
+						continue
+					var has_now := _count(state, src, each.player_id, v["query"])
+					least = mini(least, has_now)
+					if (str(v["who"]) == "YOU") == (each.player_id == pid):
+						mine = mini(mine, has_now)
+				ok = mine <= least
 			"solved":
 				ok = src != null and src.marks.has("solved") == bool(v)
+			## "only if you were dealt damage this turn by a red instant or sorcery spell"
+			"burnt_by":
+				ok = OracleIr.RuleWords.burner(state, pid, v) >= 0
 			## "Whenever a player casts a spell, if it's not their turn, ...": the player the trigger is about
 			"as_player":
 				var seat := int(v["seat"]) if (v as Dictionary).has("seat") else _seat(state, ctx, str(v["who"]))
@@ -41,6 +106,12 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 					ok = seat == pid
 				elif ok:
 					ok = not (bool(v.get("not_you", false)) and seat == pid) and layers.condition_met(state, _standing_in(src, seat), v["cond"] as Dictionary)
+			"extra_turn":
+				ok = state.extra_turn_now == bool(v)
+			"played_land":
+				ok = pid >= 0 and state.engine != null and (state.engine.get_ref() as RulesEngine).land_drops_used(pid) > 0 == bool(v)
+			"devoured":
+				ok = src != null and (src.marks.get("devoured", []) as Array).is_empty() != bool(v)
 			"their_turn":
 				ok = ctx.has("player_id") and (int(ctx["player_id"]) == state.active_player_id) == bool(v)
 			## "Whenever ~ deals damage to a creature, if that creature was dealt excess damage this turn"
@@ -49,8 +120,15 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 				ok = it is GameObject and int((it as GameObject).marks.get("excess_turn", -1)) == state.turn_number
 			"exiled_with":
 				ok = src != null and _exiled_enough(state, src, v as Dictionary)
+			## "If ~ is the first spell you've cast this game" (asked before it's cast)
+			"first_this_game":
+				ok = me != null and me.spells_cast.is_empty() == bool(v)
+			"exiled_share_type":
+				ok = src != null and _exiled_alike(state, src)
 			"blessing":
 				ok = pid >= 0 and LayerManager.citys_blessing(state, pid)
+			"dungeon_done":
+				ok = me != null and me.dungeons_completed.any(func(n: Variant) -> bool: return str(n).to_lower() == str(v))
 			"dungeons_min":
 				ok = me != null and me.dungeons_completed.size() >= int(v)
 			"speed_min":
@@ -70,19 +148,138 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 				ok = state.step >= EngineEnums.Step.BEGIN_COMBAT and state.step <= EngineEnums.Step.END_COMBAT if str(v) == "COMBAT" else state.step == EngineEnums.Step[str(v)]
 			"gift":
 				ok = (bool(ctx.get("gift", false)) or (src != null and src.gift_promised)) == bool(v)
+			## "as long as they all share a color"
+			"share_color":
+				var hues: Variant = null
+				for sid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+					var one: GameObject = state.objects.get(sid)
+					if one != null and not one.phased_out and Query._matches(one, src if src != null else one, v):
+						var its := Array(one.colors_now())
+						hues = its if hues == null else (hues as Array).filter(func(h: Variant) -> bool: return its.has(h))
+				ok = hues == null or not (hues as Array).is_empty()
 			"paid_mode":
 				ok = src != null and (src.cast_mode == str(v) or str(src.marks.get("paid_mode", "")) == str(v))
 			"fact":
 				ok = _players(state, pid, str(v["who"])).any(func(p: PlayerState) -> bool: return int(p.turn_facts.get(str(v["what"]), 0)) >= int(v["min"]))
 			"damage_taken":
 				ok = _players(state, pid, str(v["who"])).any(func(p: PlayerState) -> bool: return p.damage_this_turn >= int(v["min"]))
+			"was_monarch":
+				ok = state.monarch_was == pid
+			## "if ~'s additional cost was paid" (one that may be declined)
+			"extra_paid":
+				ok = src != null and src.marks.has("extra_paid") == bool(v)
+			"none_attack_you":
+				var fight := state.combat as CombatState
+				ok = fight == null or not fight.attacker_ids.any(func(aid: int) -> bool: return int(fight.defenders.get(aid, -1)) == pid and not fight.attacked.has(aid))
+			## "you've done all four this turn": waterbend, earthbend, firebend and airbend
+			"bent_all":
+				ok = me != null and ["WATERBENDS", "EARTHBENDS", "FIREBENDS", "AIRBENDS"].all(func(way: String) -> bool: return me.turn_facts.has("did " + way))
+			## "if that spell targets a permanent you control": what the spell in that slot is aimed at
+			"spell_aims":
+				var amount_by: Variant = (state.engine.get_ref() as RulesEngine).amount_entry if state.engine != null else null
+				ok = false
+				if amount_by is StackEntry and int(v["slot"]) < (amount_by as StackEntry).targets.size() and state.stack is MagicStack:
+					var aimed_at := int((amount_by as StackEntry).targets[int(v["slot"])])
+					for on_it in (state.stack as MagicStack).entries:
+						if (on_it as StackEntry).stack_id in [aimed_at, aimed_at - TargetingManager.STACK_ID_BASE]:
+							ok = (on_it as StackEntry).targets.any(func(tid: Variant) -> bool:
+								var hit: GameObject = state.objects.get(int(tid))
+								return hit != null and Query._matches(hit, src if src != null else hit, v["query"]))
+			"self_left":
+				ok = src == null or state.objects.get(src.object_id) == null or src.zone != EngineEnums.ZoneId.BATTLEFIELD
+			"turn_fact":
+				ok = me != null and int(me.turn_facts.get(str(v), 0)) > 0
+			"regenerated":
+				ok = src != null and int((src.marks.get("regenerated", [-1, 0]) as Array)[0]) == state.turn_number
+			## (a clash, a vote ...: "if you won")
+			"event_is":
+				ok = (v as Dictionary).keys().all(func(k: Variant) -> bool: return bool((ctx.get("is", {}) as Dictionary).get(k, ctx.get(k, false))) == bool(v[k]))
+			## "if it's the first time that creature has become tapped this turn"
+			"first_tap":
+				var tapped_one: Variant = ctx.get("was", state.objects.get(int(ctx.get("object_id", 0))))
+				ok = tapped_one is GameObject and int(((tapped_one as GameObject).marks.get("taps", [-1, 0]) as Array)[1]) == 1
+			## "if no opponent has more life than that player" (the one attacked)
+			"no_foe_richer":
+				var hit := int(ctx.get("defender", ctx.get("player_id", -1)))
+				ok = hit >= 0 and state.players.all(func(p: PlayerState) -> bool: return p.player_id == pid or p.lost or p.life <= state.players[hit].life)
+			"cast_cond":
+				ok = bool((ctx.get("cast_conds", {}) as Dictionary).get(str(v), false))
+			## "if ~ attacked this combat": whatever became of it since
+			"attacked_combat":
+				ok = src != null and state.combat is CombatState and int(src.marks.get("attacked_combat", 0)) == state.combat.get_instance_id()
+			"deck_began":
+				ok = me != null and me.deck_began >= int(v)
+			## "unless it shares a color with the most common color among all permanents": what ~ is attached to
+			"host_common":
+				var worn_by: GameObject = state.objects.get(src.attached_to) if src != null else null
+				ok = worn_by != null and _common_colors(state).any(func(c: String) -> bool: return Query._matches(worn_by, worn_by, {"color": c}))
+			"yard_above":
+				ok = false
+				var yard: Zone = state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, src.owner_id) if src != null else null
+				var at: int = yard.object_ids.find(src.object_id) if yard != null else -1
+				## ("with three or more creature cards above it")
+				if v.has("min"):
+					ok = at >= 0 and yard.object_ids.slice(0, at).filter(func(i: int) -> bool:
+						return state.objects.has(i) and Query._matches(state.objects[i], src, v["query"])).size() >= int(v["min"])
+				elif at > 0:
+					var over: GameObject = state.objects.get(int(yard.object_ids[at - 1]))
+					ok = over != null and Query._matches(over, src, v)
+			"opp_last_turn":
+				ok = state.players.any(func(p: PlayerState) -> bool:
+					return p.player_id != pid and (p.life_lost_last_turn > 0 if str(v) == "LOST_LIFE" else p.noncombat_damaged_turn == state.turn_number - 1))
+			"unhurt_since":
+				ok = me != null and me.combat_damaged_turn <= me.last_turn_ended
+			## "a player controls more Wizards than each other player" (whoever it is: AbilityExecutor._leader)
+			"leader":
+				ok = not leader_of(state, str(v)).is_empty()
+			"life_leader":
+				var lives: Array = state.players.filter(func(p: PlayerState) -> bool: return not p.lost).map(func(p: PlayerState) -> int: return p.life)
+				ok = lives.size() < 2 or lives.count(lives.max()) == 1
+			"entered_last":
+				ok = state.entered_last_turn.any(func(e: Dictionary) -> bool:
+					return int(e["controller"]) == pid and e["obj"] != src and Query._matches(e["obj"], src if src != null else e["obj"], (v as Dictionary).merged({"controller": "ANY"}, true)))
+			"life_lost_last":
+				ok = me != null and (me.life_lost_last_turn > 0) == bool(v)
+			"turns_max":
+				ok = me != null and state.active_player_id == pid and me.turns_taken <= int(v)
+			"has_bearer":
+				var worn_by: GameObject = state.objects.get(me.ring_bearer) if me != null and me.ring_bearer != 0 else null
+				ok = (worn_by != null and worn_by.zone == EngineEnums.ZoneId.BATTLEFIELD and worn_by.controller_id == pid) == bool(v)
+			## "Whenever the Ring tempts you, if you chose a creature other than ~ as your Ring-bearer, ..."
+			"ring_other":
+				ok = src != null and int(ctx.get("ring_chosen", 0)) != 0 and (int(ctx.get("ring_chosen", 0)) != src.object_id) == bool(v)
+			## "If ~ is the first spell you've cast this game, ..."
+			"first_spell":
+				ok = (state.players[pid].cast_this_game == 0) == bool(v)
+			## "Whenever a creature an opponent controls dies, if ~ dealt damage to it this turn, ..."
+			"hurt_the_dead":
+				ok = src != null and (ctx.get("damaged_by", []) as Array).has(src.object_id) == bool(v)
+			## "if mana from a Treasure was spent to cast it": {kinds | mine, min, of SELF | EVENT}
+			"spent_from":
+				var used: Variant = src.marks.get("spent_from") if src != null else null
+				if str((v as Dictionary).get("of", "SELF")) == "EVENT":
+					var put_there := state.cast_entries.get(int(ctx.get("spell_stack_id", 0))) as StackEntry
+					used = put_there.ctx.get("spent_from") if put_there != null else (layers.event_object.marks.get("spent_from") if layers.event_object != null else null)
+				ok = ManaPool.came_from(used, v, src.object_id if src != null else 0) >= int(v.get("min", 1))
+			"nothing_spent":
+				ok = src != null and (src.mana_spent == 0) == bool(v)
+			"lives_max":
+				ok = state.players.all(func(p: PlayerState) -> bool: return p.lost or p.life <= int(v))
+			"same_named":
+				var named := {}
+				for nid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+					var no: GameObject = state.objects.get(nid)
+					if no != null and src != null and not no.face_down and no.definition is CardDefinition and Query._matches(no, src, v["query"]):
+						var called := (no.definition as CardDefinition).name
+						named[called] = int(named.get(called, 0)) + 1
+				ok = not named.is_empty() and int(named.values().max()) >= int(v["min"])
 			"life_lost":
 				ok = _players(state, pid, str(v["who"])).any(func(p: PlayerState) -> bool: return p.life_lost_this_turn >= int(v["min"]))
 			"deaths":
 				var n := 0
 				for d in state.deaths_this_turn:
 					var gone: GameObject = d["obj"]
-					if (str(v["who"]) == "YOU") == (int(d["controller"]) == pid) and Query._matches(gone, src if src != null else gone, v["query"]) \
+					if (str(v["who"]) == "ANY" or (str(v["who"]) == "YOU") == (int(d["controller"]) == pid)) and Query._matches(gone, src if src != null else gone, v["query"]) \
 							and not (bool(v.get("other", false)) and src != null and gone.object_id == src.object_id):
 						n += 1
 				ok = n >= int(v["min"])
@@ -106,10 +303,20 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 			"life_vs_start":
 				var start := int(state.rules.starting_life) if state.rules != null else 40
 				ok = me != null and ((me.life > start) if str(v["cmp"]) == "more" else (me.life < start)) or (me != null and bool(v.get("or_equal", false)) and me.life == start)
+			"foe_attacked_last_turn":
+				ok = me != null and state.players.any(func(p: PlayerState) -> bool:
+					return p.player_id != pid and p.last_turn_ended >= 0 and int(me.attacked_by.get(p.player_id, -1)) == p.last_turn_ended)
+			"you_defend":
+				ok = int(ctx.get("defender", -1)) == pid
+			"attacked_a":
+				ok = src != null and state.attacks_this_turn.any(func(a: Dictionary) -> bool: return int(a["id"]) == src.object_id and str(a.get("kind", "PLAYER")) == str(v))
 			"x_max":
 				ok = src != null and src.x_paid <= int(v)
 			"nth_resolve":
 				ok = int(ctx.get("nth_resolve", 0)) == int(v)
+			## "if this ability has been activated four or more times this turn"
+			"acts_min":
+				ok = src != null and state.engine != null and (state.engine.get_ref() as RulesEngine).acts_this_turn(src, str(ctx.get("act_key", ""))) >= int(v)
 			"ring_bearer":
 				ok = src != null and state.players.any(func(p: PlayerState) -> bool: return p.ring_bearer != 0 and p.ring_bearer == src.object_id and p.player_id == src.controller_id)
 			"counter_parity":
@@ -127,7 +334,7 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 				var pile: Zone = state.zones.get_zone(int(EngineEnums.ZoneId[str(v["zone"])]), pid) if pid >= 0 else null
 				var top: GameObject = null
 				if pile != null and not pile.object_ids.is_empty():
-					top = state.objects.get(pile.object_ids[0] if str(v["zone"]) == "LIBRARY" else pile.object_ids[-1])
+					top = state.objects.get(pile.object_ids[0])
 				ok = top != null and Query._matches(top, src if src != null else top, v["query"])
 			"common_color":
 				ok = _common_colors(state).has(str(v))

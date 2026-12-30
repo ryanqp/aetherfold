@@ -56,7 +56,28 @@ static func sentence(r: OracleIr, text: String) -> bool:
 	var e0 := r._effects.size()
 	var t0 := r._targets.size()
 	var before_it := r._effects.duplicate(true)
-	if not r._clause(said) or r._effects.size() <= e0 or not _in_place(r, e0, rules, says):
+
+	var ok := r._clause(said)
+	## ("It gains "When ~ dies, draw a card."": no end is named, so it lasts as long as the permanent does, CR 611.2a. Read as if it did end.)
+	if not ok and _m("\\b(?:until|for as long as|as long as|this turn|this combat)\\b", said) == null and _m("\\bgains? " + stand + "$", said) != null and says.size() + rules.size() > 0:
+		r._effects.clear()
+		r._effects.append_array(before_it)
+		r._targets.resize(t0)
+		## (what a spell still on the stack gains stays with the permanent it becomes, CR 400.7a)
+		if r._own_cast or r._spell_trigger:
+			if rules.size() > 0 or _m("^(?:~|it|that spell|that creature) gains? " + stand + "$", said) == null or (said.begins_with("~") and not r._own_cast) or not r._other_it and not r._own_cast:
+				return false
+			r._effects.append({"kind": "SPELL_RIDER", "params": {"rider": {"then": [{"kind": "PUMP", "params": {"self": true, "keywords": [], "grant_text": "\n".join(PackedStringArray(says)), "duration": "PERMANENT"}}]}}})
+			return true
+		ok = r._clause(said + " until end of turn")
+
+		for i in range(e0, r._effects.size()):
+			var given: Dictionary = r._effects[i]
+			if str(given["kind"]) != "PUMP" or str((given["params"] as Dictionary).get("duration", "")) != "END_OF_TURN" or (given["params"] as Dictionary).get("keywords") != [CombatWords.STAND_IN]:
+				ok = false
+				break
+			(given["params"] as Dictionary)["duration"] = "PERMANENT"
+	if not ok or r._effects.size() <= e0 or not _in_place(r, e0, rules, says):
 		## ("It has flying" may have been put into the token made before it)
 		r._effects.clear()
 		r._effects.append_array(before_it)

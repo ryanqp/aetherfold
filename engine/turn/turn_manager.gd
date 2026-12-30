@@ -4,6 +4,7 @@ extends RefCounted
 const PlayEffects = preload("res://engine/abilities/play_effects.gd")
 const Lasting = preload("res://engine/layers/lasting.gd")
 const Holding = preload("res://engine/layers/holding.gd")
+const TurnRules = preload("res://engine/turn/turn_rules.gd")
 const STEPS: Array[int] = [
 	EngineEnums.Step.UNTAP,
 	EngineEnums.Step.UPKEEP,
@@ -69,6 +70,7 @@ func _enter_current_step() -> void:
 	st.passed_since_action.clear()
 	_sync_phase(st)
 	PlayEffects.expire(st, st.step)
+	SbaManager.Holding.settle(eng)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
 		step = st.step,
 		phase = st.phase,
@@ -95,8 +97,11 @@ func resume_after_combat_damage() -> void:
 
 
 func _finish_step_and_enter_next() -> void:
+	_note_who_could_attack()
 	var eng := _eng()
 	if eng == null:
+		return
+	if eng.state.step == EngineEnums.Step.UPKEEP and TurnRules.offers_skip(eng):
 		return
 	## Nobody said how they block: no blocks. What triggers on that is played out before the damage.
 	if eng.state.step == EngineEnums.Step.DECLARE_BLOCKERS and eng.settle_blocks(true):
@@ -105,30 +110,54 @@ func _finish_step_and_enter_next() -> void:
 			eng.state.passed_since_action.clear()
 			eng.priority.give(eng.state, eng.state.active_player_id)
 			return
+	## First strike makes two combat damage steps, and players may act in both (CR 510.4).
+	if eng.state.step == EngineEnums.Step.COMBAT_DAMAGE and eng.state.combat is CombatState and (eng.state.combat as CombatState).by_steps \
+			and (eng.state.combat as CombatState).damage_split and (eng.state.combat as CombatState).damage_passes_done == 1:
+		eng.mana.on_step_end()
+		AbilityExecutor.DipperEffects.MerlinEffects.burnt(eng, eng.mana.last_lost)
+		eng.state.passed_since_action.clear()
+		if eng.apply_combat_damage():
+			eng.priority.give(eng.state, eng.state.active_player_id)
+		return
+	if eng.state.step == EngineEnums.Step.DECLARE_ATTACKERS and eng.triggers.attack_step_begins(eng):
+		eng.state.passed_since_action.clear()
+		eng.priority.give(eng.state, eng.state.active_player_id)
+		return
 	var guard := 0
-	while guard < 24:
+	var passed_over := false
+	while guard < 60:
 		guard += 1
 		var st := eng.state
 		eng.mana.on_step_end()
-		st.log.append(EngineEnums.EventType.STEP_END, st.active_player_id, {
-			step = st.step,
-			phase = st.phase,
-		})
+		AbilityExecutor.DipperEffects.MerlinEffects.burnt(eng, eng.mana.last_lost)
+		if not passed_over:
+			st.log.append(EngineEnums.EventType.STEP_END, st.active_player_id, {
+				step = st.step,
+				phase = st.phase,
+			})
+		passed_over = false
 		if st.step == EngineEnums.Step.CLEANUP:
 			_rotate_turn(st)
 		else:
 			_queue_additional_phases(st)
 			if not st.step_queue.is_empty():
-				st.step = int(st.step_queue.pop_front())
+				st.step = TurnRules.take(st)
 			else:
 				st.step = _next_step(st.step)
 			## CR 508.8: no attackers means the declare blockers and combat damage steps are skipped.
 			if st.step == EngineEnums.Step.DECLARE_BLOCKERS and not _has_attackers(st):
-				st.step = EngineEnums.Step.END_COMBAT
-				while not st.step_queue.is_empty() and int(st.step_queue[0]) in [EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT]:
-					st.step_queue.pop_front()
+				_to_end_of_combat(st)
+		## "Skip your next combat phase." (CR 614.10): as though it weren't there, with everything that would happen in it.
+		if TurnRules.skipped(st):
+			PlayEffects.expire(st, st.step)
+			if st.step == EngineEnums.Step.BEGIN_COMBAT:
+				_to_end_of_combat(st)
+			passed_over = true
+			continue
 		_sync_phase(st)
 		PlayEffects.expire(st, st.step)
+		## ("until your next upkeep", "until the next end step" are over as the step begins, before anything happens in it)
+		SbaManager.Holding.settle(eng)
 		st.passed_since_action.clear()
 		st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
 			step = st.step,
@@ -141,6 +170,43 @@ func _finish_step_and_enter_next() -> void:
 		if _receives_priority(st.step):
 			eng.priority.give(st, st.active_player_id)
 			return
+
+
+func _to_end_of_combat(st: GameState) -> void:
+	st.step = EngineEnums.Step.END_COMBAT
+	while not st.step_queue.is_empty() and st.step_queue[0] is int and int(st.step_queue[0]) in [EngineEnums.Step.DECLARE_ATTACKERS, EngineEnums.Step.DECLARE_BLOCKERS,
+			EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT]:
+		st.step_queue.pop_front()
+
+
+## "End the combat phase" (CR 723.2, Mandate of Peace): nothing is attacking or blocking any more, and the next phase begins. The end of
+## combat step is skipped, but what lasts "until end of combat" is over.
+func end_the_combat() -> void:
+	var eng := _eng()
+	if eng == null or not eng.state.step in TurnRules.COMBAT_STEPS:
+		return
+	var st := eng.state
+	_leave_combat(st)
+	if eng.layers != null:
+		eng.layers.clear_until_combat(st)
+	_to_end_of_combat(st)
+	_sync_phase(st)
+	_finish_step_and_enter_next()
+
+
+func _leave_combat(st: GameState) -> void:
+	if not (st.combat is CombatState):
+		return
+	var cs := st.combat as CombatState
+	cs.attacker_ids.clear()
+	cs.blockers.clear()
+	cs.defenders.clear()
+	cs.attacked.clear()
+	cs.blocks_declared = false
+	cs.damage_plans.clear()
+	cs.damage_passes_done = 0
+	cs.damage_split = false
+	cs.by_steps = false
 
 
 ## "End the turn" (CR 723, Time Stop): everything else leaves the stack and the game goes straight to the cleanup step.
@@ -168,22 +234,40 @@ func _rotate_turn(st: GameState) -> void:
 	var n := st.players.size()
 	if n <= 0:
 		return
-	var next_pid := (st.active_player_id + 1) % n
-	var lose_this_turn := false
-	if not st.extra_turns.is_empty():
-		var et: Dictionary = st.extra_turns.pop_front()
-		next_pid = int(et.get("pid", next_pid))
-		lose_this_turn = bool(et.get("lose", false))
-	else:
-		## "You skip your next turn." (CR 500.7): that player's turn is passed over (as many times as they must skip).
-		var guard := 0
-		while guard < n and st.players[next_pid].turns_to_skip > 0:
-			guard += 1
-			st.players[next_pid].turns_to_skip -= 1
-			st.log.append(EngineEnums.EventType.NOTE, next_pid, {"text": "%s skips this turn." % st.players[next_pid].name})
-			next_pid = (next_pid + 1) % n
+	## Extra turns first (CR 500.7), then the player after the one whose normal turn came last. "You skip your next turn." (CR 614.10): that
+	## player's turn is passed over, as many times as they must skip.
+	var last := st.turn_from if st.turn_from >= 0 else st.active_player_id
+	var next_pid := -1
+	var extra := {}
+	var guard := 0
+	while next_pid < 0 and guard < 200:
+		guard += 1
+		extra = st.extra_turns.pop_front() if not st.extra_turns.is_empty() else {}
+		if extra.is_empty():
+			last = posmod(last + st.turn_way, n)
+		var could := int(extra.get("pid", last))
+		if not extra.is_empty() and TurnRules.no_extra(st, could):
+			st.log.append(EngineEnums.EventType.NOTE, could, {"text": "%s skips the extra turn." % st.players[could].name})
+		elif st.players[could].turns_to_skip > 0:
+			st.players[could].turns_to_skip -= 1
+			st.log.append(EngineEnums.EventType.NOTE, could, {"text": "%s skips this turn." % st.players[could].name})
+		else:
+			next_pid = could
+	if next_pid < 0:
+		next_pid = last
+	st.turn_from = last if not extra.is_empty() else -1
+	st.extra_turn_now = not extra.is_empty()
+	if st.extra_turn_now:
+		st.players[next_pid].extra_turns_begun += 1
+	var lose_this_turn := bool(extra.get("lose", false))
+	if st.active_player_id >= 0 and st.active_player_id < st.players.size():
+		st.players[st.active_player_id].last_turn_ended = st.turn_number
+		st.players[st.active_player_id].idle_last_turn = st.players[st.active_player_id].spells_cast.is_empty() and st.players[st.active_player_id].put_permanent_turn != st.turn_number
 	st.active_player_id = next_pid
 	st.turn_number += 1
+	TurnRules.turn_begins(st)
+	for sk_what in extra.get("skip", []):
+		st.players[next_pid].skips.append({"what": str(sk_what), "turn": st.turn_number})
 	## "... until your next turn" ends as that player's turn begins (CR 611.2b).
 	var lasting: Array = []
 	for ce in st.effects:
@@ -200,11 +284,16 @@ func _rotate_turn(st: GameState) -> void:
 			LayerManager.end_copy(co)
 	if lose_this_turn:
 		st.lose_at_end_turn = st.turn_number
+	## "During that turn, damage can't be prevented."
+	for so_then in extra.get("marks", []):
+		st.turn_marks[str(so_then)] = st.turn_number
 	st.draw_pending = false
 	st.pending_phases = []
 	st.step_queue = []
 	st.combats_this_turn = 0
+	st.end_steps_this_turn = 0
 	st.turn_mana.clear()
+	st.draw_rules.clear()
 	st.next_spell_copies.clear()
 	st.next_spell_kw.clear()
 	st.uncounterable.clear()
@@ -222,11 +311,17 @@ func _clear_damage(st: GameState) -> void:
 	var bf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return
+	## ("Damage isn't removed from ~ during cleanup steps.")
+	var keep: Array = OracleIr.RuleWords.standing(st, "keeps_damage").map(func(p: Array) -> int: return (p[0] as GameObject).object_id)
 	for oid in bf.object_ids:
 		var obj: GameObject = st.objects.get(oid)
-		if obj != null:
+		if obj != null and not keep.has(obj.object_id):
 			obj.damage_marked = 0
 			obj.deathtouch_damage = false
+		## (a regeneration shield is for "the next time this turn", CR 701.19a)
+		if obj != null:
+			obj.regen_shields = 0
+			obj.marks.erase("regen_then")
 
 
 func _start_tba(eng: RulesEngine, st: GameState) -> void:
@@ -241,18 +336,22 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 			if not skip and _has_skip_draw(st, st.active_player_id):
 				skip = true
 			if not skip:
-				if eng.manual_draw_seats.has(st.active_player_id):
+				if eng.manual_draw_seats.has(st.active_player_id) and not eng.DrawRules.cant(st, st.active_player_id):
 					st.draw_pending = true
 				else:
 					eng.draw_card(st.active_player_id)
 		EngineEnums.Step.BEGIN_COMBAT:
 			## An additional combat phase (CR 500.8): the creatures of the last combat were removed from combat as it ended (CR 511.3).
 			st.combats_this_turn += 1
+			st.players[st.active_player_id].combats += 1
+			if not st.combat_note.erase("fresh"):
+				st.combat_note = {}
 			if st.combats_this_turn > 1 and st.combat is CombatState:
 				var pcs := st.combat as CombatState
 				pcs.attacker_ids.clear()
 				pcs.blockers.clear()
 				pcs.defenders.clear()
+				pcs.attacked.clear()
 				pcs.blocks_declared = false
 				pcs.damage_plans.clear()
 				pcs.damage_passes_done = 0
@@ -260,6 +359,8 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 		EngineEnums.Step.DECLARE_BLOCKERS:
 			eng.settle_blocks(false)
 		EngineEnums.Step.COMBAT_DAMAGE:
+			if st.combat is CombatState:
+				(st.combat as CombatState).by_steps = true
 			eng.apply_combat_damage()
 		EngineEnums.Step.END_COMBAT:
 			## Decayed (CR 702.147a) and "When ~ attacks or blocks, sacrifice it at end of combat.": done as the end of combat step
@@ -268,6 +369,8 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 			if bfz != null:
 				for soid in bfz.object_ids.duplicate():
 					var so: GameObject = st.objects.get(soid)
+					if so != null and so.controller_id == st.active_player_id:
+						so.marks.erase("attack_next")
 					if so != null and bool(so.marks.get("sacrifice at end of combat", false)):
 						so.marks.erase("sacrifice at end of combat")
 						so.marks["sacrificed"] = true
@@ -275,7 +378,8 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 					## "Destroy that creature at end of combat." (Infernal Medusa, Cockatrice)
 					elif so != null and bool(so.marks.get("destroy at end of combat", false)):
 						so.marks.erase("destroy at end of combat")
-						eng.destroy_permanent(so)
+						if eng.destroy_permanent(so):
+							st.felled.append([int(soid), st.turn_number])
 					## "Whenever ~ blocks, return it to its owner's hand at end of combat." (Wall of Junk)
 					elif so != null and int(so.marks.get("return_hand_end_combat", -1)) == st.turn_number:
 						so.marks.erase("return_hand_end_combat")
@@ -285,7 +389,9 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 					eng.sba.check(eng)
 			if eng.layers != null:
 				eng.layers.clear_until_combat(st)
+				eng.layers.end_watches(st, false, -1, true)
 		EngineEnums.Step.CLEANUP:
+			eng.triggers._fire_delayed(eng, "CLEANUP", st.active_player_id)
 			## Spider Climb cast when a sorcery couldn't have been: "the controller of the permanent it becomes sacrifices it at the
 			## beginning of the next cleanup step."
 			var cbf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
@@ -312,11 +418,13 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 				cs.attacker_ids.clear()
 				cs.blockers.clear()
 				cs.defenders.clear()
+				cs.attacked.clear()
 				cs.blocks_declared = false
 				cs.damage_plans.clear()
 				cs.damage_passes_done = 0
 				cs.damage_split = false
 		EngineEnums.Step.END:
+			st.end_steps_this_turn += 1
 			## "At the beginning of that turn's end step, you lose the game" (Last Chance).
 			if st.lose_at_end_turn == st.turn_number:
 				st.players[st.active_player_id].lost = true
@@ -342,20 +450,24 @@ func _untap(st: GameState) -> void:
 		return
 	var eng := _eng()
 	var optional: Array = []
+	var ready: Array = []
+	if eng != null:
+		TurnRules.others(eng, st)
 	for oid in bf.object_ids:
 		var obj: GameObject = st.objects.get(oid)
-		## "Untap ~ during each other player's untap step." (Bender's Waterskin, Ivorytusk Fortress-style): it untaps on other turns too.
-		if obj != null and obj.controller_id != st.active_player_id and obj.tapped and obj.definition is CardDefinition \
-				and OracleIr.normalize(obj.definition as CardDefinition).to_lower().contains("untap ~ during each other player's untap step") \
-				and not (eng != null and eng.layers != null and eng.layers.loses_abilities(st, obj)):
-			eng.untap(obj)
-			continue
 		if obj != null and obj.controller_id == st.active_player_id:
 			if eng != null and eng.layers != null and _held_tapped(st, eng.layers, obj):
 				continue
 			## "Doesn't untap during its controller's next untap step" (frozen): this is that step.
+			## (or one of its next two)
 			if obj.marks.has("frozen"):
-				obj.marks.erase("frozen")
+				var still := int(obj.marks["frozen"]) - 1
+				if still > 0:
+					obj.marks["frozen"] = still
+				else:
+					obj.marks.erase("frozen")
+				continue
+			if TurnRules.held_back(st, obj):
 				continue
 			## "That creature doesn't untap during its controller's untap step for as long as you control ~." (Icefall Regent,
 			## Frost Titan-style): held while that permanent is still on the battlefield under the same player.
@@ -363,7 +475,12 @@ func _untap(st: GameState) -> void:
 				if not Lasting.over(st, obj.marks["frozen_while"], obj.object_id):
 					continue
 				obj.marks.erase("frozen_while")
+			if obj.tapped and TurnRules.fee_unpaid(st, obj):
+				continue
 			## Stun counter (CR 122.1g): instead of untapping, a stunned permanent loses one stun counter.
+			## "Stun counters can't be removed from permanents your opponents control.": then it just stays tapped
+			if obj.tapped and int(obj.counters.get("stun", 0)) > 0 and OracleIr.RuleWords.standing(st, "stuns_stay").any(func(p: Array) -> bool: return (p[0] as GameObject).controller_id != obj.controller_id):
+				continue
 			if obj.tapped and int(obj.counters.get("stun", 0)) > 0:
 				obj.counters["stun"] = int(obj.counters["stun"]) - 1
 				if int(obj.counters["stun"]) <= 0:
@@ -375,9 +492,17 @@ func _untap(st: GameState) -> void:
 				optional.append(obj)
 				continue
 			if eng != null:
-				eng.untap(obj)
+				ready.append(obj)
 			else:
 				obj.tapped = false
+	st.players[st.active_player_id].no_untap.clear()
+	if eng != null:
+		TurnRules.untap_all(eng, st, ready)
+	## "During your next untap step, as you untap your permanents, return ~ to its owner's hand."
+	for hid in (st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) as Zone).object_ids.duplicate():
+		var back: GameObject = st.objects.get(hid)
+		if back != null and back.controller_id == st.active_player_id and back.marks.has("home at untap"):
+			st.zones.move(back.object_id, EngineEnums.ZoneId.HAND, back.owner_id)
 	for o in optional:
 		var fx := AbilityEffect.new()
 		fx.kind = &"UNTAP_CHOICE"
@@ -405,20 +530,8 @@ func _held_tapped(st: GameState, layers: LayerManager, obj: GameObject) -> bool:
 		if bool(sp.get("unless_monarch", false)) and st.monarch_id == obj.controller_id:
 			continue
 		return true
-	## "Creatures don't untap during their controllers' untap steps." (Intruder Alarm) and the artifact / land versions, from any
-	## permanent on the battlefield.
-	## (the card types only, before the dash: "Creature — Kor Islander" isn't a land)
-	var tl := (obj.definition as CardDefinition).type_line.to_lower().split("—")[0] if obj.definition is CardDefinition else ""
-	var hbf: Zone = st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
-	if hbf != null:
-		for hid in hbf.object_ids:
-			var h: GameObject = st.objects.get(hid)
-			if h == null or not (h.definition is CardDefinition) or layers.loses_abilities(st, h):
-				continue
-			var ht := (h.definition as CardDefinition).oracle_text.to_lower()
-			for kind in ["creature", "artifact", "land"]:
-				if ht.contains("%ss don't untap during their controllers' untap steps" % kind) and tl.contains(kind):
-					return true
+	## ("Creatures don't untap during their controllers' untap steps.", "Nonbasic lands don't untap ...": the static with "Doesn't untap",
+	## asked as `stays_tapped` above)
 	return false
 
 
@@ -444,6 +557,18 @@ func _clear_sickness(st: GameState, player_id: int) -> void:
 
 func _has_attackers(st: GameState) -> bool:
 	return st.combat is CombatState and not (st.combat as CombatState).attacker_ids.is_empty()
+
+
+## "... except for creatures that couldn't attack": looked at as the first main phase ends and as attackers are declared.
+func _note_who_could_attack() -> void:
+	var engine: RulesEngine = _eng()
+	if engine == null:
+		return
+	var st: GameState = engine.state
+	if not st.step in [EngineEnums.Step.PRECOMBAT_MAIN, EngineEnums.Step.BEGIN_COMBAT] or st.active_player_id < 0 or not engine._battlefield_text_has("couldn't attack"):
+		return
+	for id in engine.legal_attacker_ids(st.active_player_id):
+		(st.objects[int(id)] as GameObject).marks["could_attack_turn"] = st.turn_number
 
 
 func _receives_priority(step: int) -> bool:
@@ -474,11 +599,7 @@ func _queue_additional_phases(st: GameState) -> void:
 	for pp2 in due:
 		var steps: Array = []
 		for ph in (pp2 as Dictionary).get("phases", []):
-			if str(ph) == "COMBAT":
-				steps.append_array([EngineEnums.Step.BEGIN_COMBAT, EngineEnums.Step.DECLARE_ATTACKERS, EngineEnums.Step.DECLARE_BLOCKERS,
-					EngineEnums.Step.COMBAT_DAMAGE, EngineEnums.Step.END_COMBAT])
-			elif str(ph) == "MAIN":
-				steps.append(EngineEnums.Step.POSTCOMBAT_MAIN)
+			steps.append_array(TurnRules.steps_of(str(ph), pp2))
 		inserted = steps + inserted
 	## then what would have come next (unless steps were already queued after this one)
 	if st.step_queue.is_empty():

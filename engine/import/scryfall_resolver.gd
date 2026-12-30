@@ -182,6 +182,8 @@ func _normalize_api_card(card: Dictionary) -> Dictionary:
 		out_row["produced_mana"] = card.get("produced_mana")
 	if not token_names.is_empty():
 		out_row["token_names"] = token_names
+	if card.get("attraction_lights") is Array and not (card.get("attraction_lights") as Array).is_empty():
+		out_row["attraction_lights"] = card.get("attraction_lights")
 	return with_front_face(out_row, card)
 
 

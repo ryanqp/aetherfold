@@ -614,7 +614,7 @@ func _connect_timeout(token: int, address: String) -> void:
 
 
 ## Bump this whenever an RPC signature or the lobby / match flow changes: host and guest must match (see T-001).
-const PROTOCOL_VERSION := 5
+const PROTOCOL_VERSION := 6
 const VERSION_WAIT := 5.0
 
 ## Peers that connected but have not yet said which version they run (host only).
@@ -816,6 +816,9 @@ func receive_view(data: Dictionary) -> void:
 	var blocks_tmp := v.blocks_for_you
 	v.blocks_for_you = v.blocks_for_rival
 	v.blocks_for_rival = blocks_tmp
+	var boss_tmp := v.block_boss_you
+	v.block_boss_you = v.block_boss_rival
+	v.block_boss_rival = boss_tmp
 	var draw_tmp := v.draw_waiting_you
 	v.draw_waiting_you = v.draw_waiting_rival
 	v.draw_waiting_rival = draw_tmp

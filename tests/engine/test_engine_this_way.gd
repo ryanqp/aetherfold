@@ -358,10 +358,12 @@ func test_every_kind_of_effect_is_done_somewhere() -> void:
 	for ln in RegEx.create_from_string("(?m)^.*\\bkind\\b.*(?:==| in ).*$").search_all(code):
 		for w in word.search_all(ln.get_string()):
 			done[w.get_string(1)] = true
-	for f in DirAccess.get_files_at("res://engine/abilities"):
-		if f.ends_with(".gd"):
-			for list in RegEx.create_from_string("(?s)const \\w*KINDS\\w* :?= \\[(.*?)\\]").search_all(FileAccess.get_file_as_string("res://engine/abilities/" + f)):
-				if f != "attach_effects.gd":
+	var files := Array(DirAccess.get_files_at("res://engine/abilities")).map(func(f: String) -> String: return "res://engine/abilities/" + f)
+	files.append("res://engine/keywords/player_wards.gd")
+	for f in files:
+		if str(f).ends_with(".gd"):
+			for list in RegEx.create_from_string("(?s)const \\w*KINDS\\w* :?= \\[(.*?)\\]").search_all(FileAccess.get_file_as_string(str(f))):
+				if str(f).get_file() != "attach_effects.gd":
 					for w in word.search_all(list.get_string(1)):
 						done[w.get_string(1)] = true
 	var missing := IrLoader.EFFECT_PARAM_KEYS.keys().filter(func(k: Variant) -> bool: return not done.has(str(k)))

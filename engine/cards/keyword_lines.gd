@@ -34,8 +34,23 @@ static func parse(def: CardDefinition) -> Dictionary:
 			_one(str(part).strip_edges(), out)
 	var bands := read_bands(OracleIr.normalize(def))
 	if not bands.is_empty():
+		_creature_band(def, bands)
 		out["bands"] = bands
 	return out
+
+
+## A Spacecraft with a power and toughness is an artifact creature from one of its bands on (CR 721.2b): the one its reminder text names ("It's
+## an artifact creature at 9+"), else the last.
+static func _creature_band(def: CardDefinition, bands: Array) -> void:
+	if not def.power.is_valid_int() or not def.toughness.is_valid_int() or bands.any(func(b: Dictionary) -> bool: return str(b["counter"]) != "charge" or int(b["power"]) >= 0):
+		return
+	var said := RegEx.create_from_string("artifact creature at (\\d+)\\+").search(def.oracle_text)
+	var it: Dictionary = bands[-1]
+	for b in bands:
+		if said != null and int((b as Dictionary)["min"]) == int(said.get_string(1)):
+			it = b
+	it["power"] = int(def.power)
+	it["toughness"] = int(def.toughness)
 
 
 ## Level up (CR 711) and station (CR 721) bands: "LEVEL 2-6" / "STATION 8+" then the band's P/T and abilities.
@@ -75,17 +90,27 @@ static func read_bands(text: String) -> Array:
 	return out
 
 
-## The band a permanent is in now (its level or charge counters), or {}.
+## The band a permanent is in now (its level or charge counters), or {}. Every station band it has reached counts (CR 721.2a).
 static func band_for(def: CardDefinition, counters: Dictionary) -> Dictionary:
 	if def == null:
 		return {}
 	var bands: Array = def.kw().get("bands", [])
+	var out: Dictionary = {}
 	for b in bands:
 		var bd: Dictionary = b
 		var n := int(counters.get(str(bd.counter), 0))
-		if n >= int(bd.min) and (int(bd.max) < 0 or n <= int(bd.max)):
-			return bd
-	return {}
+		if n < int(bd.min) or (int(bd.max) >= 0 and n > int(bd.max)):
+			continue
+		if out.is_empty():
+			out = bd
+			continue
+		out = out.duplicate()
+		out["keywords"] = (out["keywords"] as Array) + (bd["keywords"] as Array)
+		out["lines"] = (out["lines"] as Array) + (bd["lines"] as Array)
+		if int(bd["power"]) >= 0:
+			out["power"] = bd["power"]
+			out["toughness"] = bd["toughness"]
+	return out
 
 
 ## True when the text is a keyword line this reader knows (used to skip it when reading spell effects).
@@ -98,13 +123,13 @@ static func is_keyword_line(text: String) -> bool:
 const COSTED := ["buyback", "entwine", "overload", "replicate", "surge", "spectacle", "bestow", "evoke", "blitz",
 	"unearth", "scavenge", "foretell", "disturb", "plot", "warp", "sneak", "mayhem", "freerunning", "offspring",
 	"squad", "cleave", "web-slinging", "harmonize", "mutate", "transmute", "fortify", "outlast", "level up",
-	"reconfigure", "more than meets the eye", "aura swap", "transfigure", "recover", "encore", "eternalize", "embalm",
+	"reconfigure", "sticker kicker", "more than meets the eye", "aura swap", "transfigure", "recover", "encore", "eternalize", "embalm",
 	"escalate"]
 ## Keywords followed by a number: "Modular 2", "Saddle 3" ... (key -> n).
 const NUMBERED := ["tribute", "amplify", "devour", "modular", "graft", "soulshift", "poisonous", "frenzy", "afflict",
 	"absorb", "backup", "mobilize", "firebending", "casualty", "teamwork", "dredge", "ripple", "saddle", "toxic"]
 ## Keywords whose cost can be something else than mana.
-const PAID := "buyback|kicker|entwine|escalate|replicate|squad|flashback|evoke|freerunning|madness|morph|megamorph|cycling|unearth|warp|blitz|bestow"
+const PAID := "eternalize|buyback|kicker|entwine|escalate|replicate|squad|flashback|evoke|freerunning|madness|morph|megamorph|cycling|unearth|warp|blitz|bestow"
 ## Keywords that are just a word.
 const FLAGS := ["convoke", "delve", "extort", "flanking", "banding", "enlist", "rebound", "phasing", "demonstrate",
 	"improvise", "split second", "storm", "gravestorm", "epic", "conspire", "cipher", "haunt", "unleash", "wither",
@@ -153,7 +178,9 @@ static func _one(low: String, out: Dictionary) -> bool:
 	## "Buyback—Sacrifice a land", "Flashback—{1}{U}, Pay 3 life", "Evoke—Exile a blue card from your hand" ...
 	m = _m("^(" + PAID + ")[ ]?—[ ]?(.+)$", low)
 	if m != null and _m("^" + MANA + "$", m.get_string(2)) == null:
-		var pp := CastCosts.read_paid(m.get_string(2))
+		## ("Remove X loyalty counters ... If you cast this spell this way, X can't be 0.")
+		var pp := CastCosts.read_paid(RegEx.create_from_string("remove x (\\w+ counters from among planeswalkers you control)\\. if you cast (?:~|this spell) this way, x can't be 0\\.?$") \
+			.sub(m.get_string(2), "remove x (not 0) $1"))
 		if pp.is_empty():
 			return false
 		var pkey := m.get_string(1)
@@ -204,11 +231,7 @@ static func _one(low: String, out: Dictionary) -> bool:
 		spaid["splice"] = {"parts": sp, "text": m.get_string(2)}
 		out["paid"] = spaid
 		return true
-	## Craft with <materials> {cost} (CR 702.167).
-	m = _m("^craft with (.+?) " + MANA + "$", low)
-	if m != null:
-		out["craft"] = {"materials": m.get_string(1), "cost": _cost(m.get_string(2))}
-		return true
+
 	## Champion a creature / a Faerie (CR 702.72).
 	m = _m("^champion an? ([a-z]+(?: or [a-z]+)?)$", low)
 	if m != null:
@@ -220,7 +243,7 @@ static func _one(low: String, out: Dictionary) -> bool:
 		out["offering"] = m.get_string(1)
 		return true
 	## Landwalk (CR 702.14): islandwalk, nonbasic landwalk, legendary landwalk, snow swampwalk ...
-	m = _m("^((?:nonbasic |legendary |snow |desert )?(?:plains|island|swamp|mountain|forest|land|desert))walk$", low)
+	m = _m("^((?:nonbasic |legendary |snow |desert |artifact )?(?:plains|island|swamp|mountain|forest|land|desert|cave|gate|lair|locus|mine|planet|power-plant|sphere|tower|town|urza's))walk$", low)
 	if m != null:
 		var lw: Array = out.get("landwalk", [])
 		lw.append(m.get_string(1))
@@ -231,6 +254,9 @@ static func _one(low: String, out: Dictionary) -> bool:
 	m = _m("^as an additional cost to cast (?:this spell|~), (you may )?waterbend \\{(\\d+)\\}$", low)
 	if m != null:
 		out["waterbend_cost"] = {"n": int(m.get_string(2)), "optional": m.get_string(1) != ""}
+		return true
+	if _m("^as an additional cost to cast (?:this spell|~), waterbend \\{x\\}$", low) != null:
+		out["waterbend_cost"] = {"n": "X", "optional": false}
 		return true
 	## "Collect evidence N" as an optional additional cost (CR 701.59c).
 	m = _m("^as an additional cost to cast (?:this spell|~), you may collect evidence (\\d+)(?:\\. (?:this spell|~) costs " + MANA + " less to cast if evidence was collected)?$", low)
@@ -268,8 +294,10 @@ static func _one(low: String, out: Dictionary) -> bool:
 		out["free_commander"] = true
 		return true
 	## Any other alternative cost (CR 118.9): "[If <condition>,] you may <costs> rather than pay ~'s mana cost [if <condition>]."
-	var alt := CastCosts.read_alternative(low)
+	var alt := CastCosts.read_alternative(low.trim_suffix(". spend only mana produced by treasures to cast it this way"))
 	if not alt.is_empty():
+		if low.ends_with("spend only mana produced by treasures to cast it this way"):
+			alt["only_from"] = ["treasure"]
 		out["alt_cost"] = (out.get("alt_cost", []) as Array) + [alt]
 		return true
 	## Dash, prowl ... handled below; "Companion — <condition>" is deck building only.
@@ -281,6 +309,7 @@ static func _one(low: String, out: Dictionary) -> bool:
 		return true
 	if low == "kicker {x}. x can't be 0":
 		out["kicker"] = ["{X}"]
+		out["kicker_x_least"] = 1
 		return true
 	m = _m("^kicker " + MANA + "(?: and/or " + MANA + ")?$", low)
 	if m != null:
@@ -323,9 +352,31 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if m != null:
 		out["flashback"] = _cost(m.get_string(1))
 		return true
-	m = _m("^escape[ —-]+" + MANA + ", exile (a|one|two|three|four|five|six|\\d+) other cards? from your graveyard$", low)
+	## "Flashback {8}{G}{G}. This spell costs {X} less to cast this way, where X is the greatest mana value of a commander you own on the
+	## battlefield or in the command zone." (KeywordRules, "flashback")
+	m = _m("^flashback[ —-]+" + MANA + "\\. (?:this spell|~) costs \\{x\\} less to cast this way, where x is the greatest mana value of a commander you own on the battlefield or in the command zone\\.?$", low)
+	if m != null:
+		out["flashback"] = _cost(m.get_string(1))
+		out["flashback_commander"] = true
+		return true
+	m = _m("^escape[ —-]+" + MANA + ", exile (a|one|two|three|four|five|six|seven|eight|nine|ten|\\d+) other cards? from your graveyard$", low)
 	if m != null:
 		out["escape"] = {"cost": _cost(m.get_string(1)), "n": OracleIr._num(m.get_string(2))}
+		return true
+	## "Escape—{4}{G}{U}, Exile a land you control, Exile five other cards from your graveyard."
+	m = _m("^escape[ —-]+" + MANA + ", (exile an? [a-z ]+ you control), exile (\\w+) other cards from your graveyard$", low)
+	if m != null and OracleIr._num(m.get_string(3)) > 0:
+		var also := CastCosts.read_paid(m.get_string(2))
+		if also.is_empty():
+			return false
+		out["escape"] = {"cost": _cost(m.get_string(1)), "n": OracleIr._num(m.get_string(3))}
+		var with_it: Dictionary = out.get("paid", {})
+		with_it["escape"] = {"parts": also, "text": m.get_string(2)}
+		out["paid"] = with_it
+		return true
+	m = _m("^escape[ —-]+" + MANA + ", exile any number of other cards from your graveyard with (\\w+) or more card types among them$", low)
+	if m != null and OracleIr._num(m.get_string(2)) > 0:
+		out["escape"] = {"cost": _cost(m.get_string(1)), "n": 1, "types": OracleIr._num(m.get_string(2))}
 		return true
 	if low == "retrace":
 		out["retrace"] = true
@@ -343,10 +394,15 @@ static func _one(low: String, out: Dictionary) -> bool:
 	if m != null:
 		out["cycling"] = {"cost": _cost(m.get_string(2)), "type": m.get_string(1).strip_edges()}
 		return true
-	m = _m("^(basic landcycling|[a-z]+cycling) " + MANA + "$", low)
+	m = _m("^(basic landcycling|artifact landcycling|[a-z]+cycling) " + MANA + "$", low)
 	if m != null:
-		var typ := m.get_string(1).trim_suffix("cycling").strip_edges()
-		out["cycling"] = {"cost": _cost(m.get_string(2)), "type": "basic land" if typ == "basic land" else typ}
+		out["cycling"] = {"cost": _cost(m.get_string(2)), "type": m.get_string(1).trim_suffix("cycling").strip_edges()}
+		return true
+	## Commander ninjutsu (CR 702.49d): ninjutsu that works from the command zone too.
+	m = _m("^commander ninjutsu[ —-]+" + MANA + "$", low)
+	if m != null:
+		out["ninjutsu"] = _cost(m.get_string(1))
+		out["commander_ninjutsu"] = true
 		return true
 	for key2 in ["bloodthirst", "vanishing", "fading", "crew", "bushido", "rampage"]:
 		m = _m("^" + key2 + " (\\d+)$", low)
@@ -364,6 +420,24 @@ static func _one(low: String, out: Dictionary) -> bool:
 	m = _m("^ward[ —-]+" + MANA + "$", low)
 	if m != null:
 		out["ward"] = {"cost": _cost(m.get_string(1)), "life": 0}
+		return true
+	## "Ward—Waterbend {4}": artifacts and creatures can be tapped for it (CR 701.67).
+	m = _m("^ward[ —-]+waterbend \\{(\\d+)\\}$", low)
+	if m != null:
+		out["ward"] = {"cost": "{%s}" % m.get_string(1), "life": 0, "bend": int(m.get_string(1))}
+		return true
+	## "Reconfigure—Pay {2} or {E}{E}{E}."
+	m = _m("^reconfigure[ —-]+pay ((?:\\{[0-9wubrg]+\\})+) or ((?:\\{e\\})+)$", low)
+	if m != null:
+		out["reconfigure"] = _cost(m.get_string(1))
+		out["reconfigure_energy"] = m.get_string(2).count("{e}")
+		return true
+	if low == "recover—pay half your life, rounded up":
+		out["recover"] = "half life"
+		return true
+	if low == "casualty x. the copy isn't legendary and has starting loyalty x":
+		out["casualty"] = 0
+		out["casualty_x"] = true
 		return true
 	m = _m("^ward[ —-]+pay (\\d+) life$", low)
 	if m != null:

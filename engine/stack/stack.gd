@@ -65,10 +65,13 @@ func resolve_top(engine: RulesEngine) -> bool:
 	if engine.executor != null:
 		done = engine.executor.resolve(engine, entry)
 	if not done:
+		_keep_on_top(engine, entry)
 		return false
 	## An effect may have put something new on top (a free cast), so remove this entry by id.
 	remove_by_stack_id(entry.stack_id)
 	if entry.kind != StackEntry.Kind.SPELL:
+		if entry.ctx.has("final_mv") and not bool(entry.ctx.get("fizzled", false)):
+			engine.triggers.final_chapter_done(engine, entry)
 		return true
 	var obj: GameObject = engine.state.objects.get(entry.object_id)
 	if entry.object_id == 0 and bool(entry.ctx.get("copy", false)):
@@ -102,8 +105,34 @@ func resolve_top(engine: RulesEngine) -> bool:
 		## "Return ~ to its owner's hand." as the spell's own instruction (Research the Deep)
 		if bool(entry.ctx.get("hand_self", false)):
 			dest = EngineEnums.ZoneId.HAND
-		var landed: GameObject = engine.state.zones.move(obj.object_id, dest, obj.owner_id)
-		if dest == EngineEnums.ZoneId.LIBRARY:
+		var place := int(entry.ctx.get("place_self", 0)) if dest != EngineEnums.ZoneId.EXILE else 0
+		if place > 0:
+			dest = EngineEnums.ZoneId.LIBRARY
+		## "Exile that card instead of putting it into your graveyard as it resolves. If you do, return it to your hand at the beginning of the next end step."
+		var homeward: Dictionary = entry.ctx.get("homeward", {}) if dest == EngineEnums.ZoneId.GRAVEYARD and not bool(entry.ctx.get("bottom_self", false)) else {}
+		if not homeward.is_empty():
+			dest = EngineEnums.ZoneId.EXILE
+		## "Exile that card with three time counters on it instead of putting it into your graveyard as it resolves." (Gandalf of the Secret Fire)
+		var shelf := int(entry.ctx.get("shelf", 0)) if dest == EngineEnums.ZoneId.GRAVEYARD and not bool(entry.ctx.get("bottom_self", false)) else 0
+		if shelf > 0:
+			dest = EngineEnums.ZoneId.EXILE
+		var bottom := bool(entry.ctx.get("bottom_self", false)) and dest != EngineEnums.ZoneId.EXILE
+		var landed: GameObject = engine.put_library_bottom(obj.object_id, obj.owner_id) if bottom else engine.state.zones.move(obj.object_id, dest, obj.owner_id)
+		## ("exile that spell instead of putting it into its owner's graveyard as it resolves": exiled with the permanent that said so)
+		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and entry.ctx.has("exiled_by"):
+			landed.marks["exiled_with"] = int(entry.ctx["exiled_by"])
+		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and not homeward.is_empty():
+			engine.state.delayed.append({"step": "END", "whose": "ANY", "turn": engine.state.turn_number, "step_index": int(engine.state.step), "controller": int(homeward["pid"]),
+				"object_id": landed.object_id, "action": "RETURN_HAND_FROM_EXILE", "source_id": int(homeward["source"])})
+		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and shelf > 0:
+			landed.counters["time"] = shelf
+			landed.cast_mode = "suspend"
+		## "Put ~ into its owner's library seventh from the top."
+		if landed != null and place > 0:
+			var deck: Array[int] = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, obj.owner_id).object_ids
+			deck.erase(landed.object_id)
+			deck.insert(mini(place - 1, deck.size()), landed.object_id)
+		elif dest == EngineEnums.ZoneId.LIBRARY and not bottom:
 			engine.shuffle_library(obj.owner_id)
 		## "Exile ~ with three time counters on it." (Inspiring Refrain): a card with suspend is suspended again (CR 702.62a).
 		if landed != null and dest == EngineEnums.ZoneId.EXILE and int(entry.ctx.get("exile_time", 0)) > 0:
@@ -119,6 +148,15 @@ func resolve_top(engine: RulesEngine) -> bool:
 	return true
 
 
+## What is asking a question is still resolving (CR 608.2): what triggered since it began waits beneath it until it's done, so the answer goes
+## to the right place.
+func _keep_on_top(engine: RulesEngine, entry: StackEntry) -> void:
+	var dec := engine.state.pending_decision as PlayerDecision
+	if dec != null and dec.stack_id == entry.stack_id and top() != entry and entries.has(entry):
+		entries.erase(entry)
+		entries.append(entry)
+
+
 ## A copy of a permanent spell becomes a token as it resolves (CR 608.3f, 707.10f). A copy of an instant or sorcery just ceases to exist.
 func _land_copy(engine: RulesEngine, entry: StackEntry) -> void:
 	var def := entry.ctx.get("copy_def") as CardDefinition
@@ -132,7 +170,7 @@ func _land_copy(engine: RulesEngine, entry: StackEntry) -> void:
 	o.kicked = int(choices.get("kicked", 0))
 	o.x_paid = int(choices.get("x_paid", 0))
 	for mk in choices.get("marks", {}):
-		if not str(mk) in ["mutating", "spent_amounts", "paid_types", "cost_exiled", "counted as cast", "lent"]:
+		if not str(mk) in ["mutating", "spent_amounts", "spent_snow", "paid_types", "cost_exiled", "counted as cast", "lent"]:
 			o.marks[mk] = choices["marks"][mk]
 	var landed: GameObject = engine.state.zones.move(o.object_id, EngineEnums.ZoneId.BATTLEFIELD)
 	if landed != null and entry.ctx.has("aura_target"):
@@ -151,7 +189,8 @@ func push_spell(moved: GameObject, player_id: int, targets: Array, next_id: int,
 	if moved != null and moved.definition is CardDefinition:
 		var def := moved.definition as CardDefinition
 		var sp: Ability = def.spell_ability()
-		if sp != null:
+		## (face down it has no text: a face-down Aura doesn't look for something to enchant, CR 708.4)
+		if sp != null and not moved.face_down:
 			entry.ability_id = sp.ability_id
 			entry.effects = sp.effects.duplicate()
 	entry.targets = targets.duplicate()

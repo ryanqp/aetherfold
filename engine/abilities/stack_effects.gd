@@ -15,6 +15,8 @@ const CardEffects = preload("res://engine/abilities/card_effects.gd")
 
 
 static func entry_of(engine: RulesEngine, entry: StackEntry, of: Variant) -> StackEntry:
+	if of is Dictionary and (of as Dictionary).has("stack_id"):
+		return on_stack(engine, int(of["stack_id"]))
 	if of is Dictionary:
 		var i := int((of as Dictionary).get("target", 0))
 		return on_stack(engine, int(entry.targets[i])) if i >= 0 and i < entry.targets.size() else null
@@ -23,7 +25,10 @@ static func entry_of(engine: RulesEngine, entry: StackEntry, of: Variant) -> Sta
 	return KeywordActions._cast_entry(engine, int(entry.ctx.get("spell_stack_id", 0)))
 
 
+## (`stack_id` may be a target as a slot holds it: a "target spell" slot holds the plain id, a "spell or permanent" one has STACK_ID_BASE added)
 static func on_stack(engine: RulesEngine, stack_id: int) -> StackEntry:
+	if stack_id >= TargetingManager.STACK_ID_BASE:
+		stack_id -= TargetingManager.STACK_ID_BASE
 	for e in (engine.state.stack as MagicStack).entries:
 		if (e as StackEntry).stack_id == stack_id:
 			return e as StackEntry
@@ -66,6 +71,30 @@ static func fits(engine: RulesEngine, e: StackEntry, src: GameObject, spec: Dict
 		if not aimed(engine, e, src, q["aim"]):
 			return false
 		q.erase("aim")
+	## "... that isn't the target of an ability from another creature named ~"
+	if q.has("unaimed_kin"):
+		q.erase("unaimed_kin")
+		for other in (engine.state.stack as MagicStack).entries:
+			var from_kin := object_of(engine, other) if (other as StackEntry).kind != StackEntry.Kind.SPELL and (other as StackEntry).targets.has(e.stack_id) else null
+			if from_kin != null and src != null and from_kin != src and from_kin.object_id != src.object_id and Query.called(from_kin) == Query.called(src):
+				return false
+	## "Counter target loyalty ability of a planeswalker"
+	if q.has("loyalty"):
+		q.erase("loyalty")
+		var its: Ability = null
+		var from_card := object_of(engine, e)
+		for a in ((from_card.definition as CardDefinition).abilities if from_card != null and from_card.definition is CardDefinition else []):
+			if (a as Ability).ability_id == e.ability_id:
+				its = a
+		if its == null or not its.restrictions.has("LOYALTY"):
+			return false
+	## "Counter target spell that's the second spell cast this turn"
+	if q.has("nth_cast"):
+		var nth := int(q["nth_cast"])
+		q.erase("nth_cast")
+		var casts := engine.state.log.since(engine.state.turn_seq).filter(func(ev: GameEvent) -> bool: return ev.type == EngineEnums.EventType.SPELL_CAST)
+		if casts.size() < nth or int((casts[nth - 1] as GameEvent).payload.get("stack_id", 0)) != e.stack_id:
+			return false
 	if bool(q.get("not_cast", false)):
 		if not bool(e.ctx.get("copy", false)):
 			return false
@@ -81,7 +110,7 @@ static func fits(engine: RulesEngine, e: StackEntry, src: GameObject, spec: Dict
 	return spell != null and Query._matches(spell, src, q)
 
 
-## "with a single target" {"single"}, "that targets only ~" {"only": [...]}, "that targets you or a creature you control" {"has": [...]}.
+## "with a single target" {"single"}, "with one or more targets" {"any"}, "that targets only ~" {"only": [...]}, "that targets you or a creature you control" {"has": [...]}.
 ## In the lists: SELF, HOST, YOU, OPPONENT, PLAYER or a query for a permanent.
 static func aimed(engine: RulesEngine, e: StackEntry, src: GameObject, aim: Dictionary) -> bool:
 	var at: Array = e.targets.filter(func(t: Variant) -> bool: return int(t) != TargetingManager.NO_TARGET)
@@ -126,7 +155,13 @@ static func copy_entry(engine: RulesEngine, e: StackEntry, controller: int, same
 	var copy: StackEntry = null
 	if e.kind == StackEntry.Kind.SPELL:
 		copy = PreconEffects.copy_spell(engine, e, controller, same_targets or aim_at >= 0)
+		if copy == null:
+			return null
 	else:
+		## ("This ability can't be copied")
+		var made: Ability = engine._ability_on(engine.state.objects.get(e.source_id), e.ability_id)
+		if made != null and made.restrictions.any(func(b: Variant) -> bool: return b is Dictionary and (b as Dictionary).has("no_copy")):
+			return null
 		copy = StackEntry.new()
 		copy.stack_id = engine.state.next_stack_id
 		engine.state.next_stack_id += 1
@@ -233,6 +268,12 @@ static func _worth_copying(engine: RulesEngine, e: StackEntry, pid: int) -> bool
 static func _copy_for_each(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, e: StackEntry, p: Dictionary) -> void:
 	var now: Array = e.targets.filter(func(t: Variant) -> bool: return int(t) != TargetingManager.NO_TARGET)
 	var ids: Array = []
+	## ("each other creature they control": the spell's caster)
+	p = p.duplicate(true)
+	for q in p["each"]:
+		if q is Dictionary and str((q as Dictionary).get("controller", "")) == "ITS_CONTROLLER":
+			(q as Dictionary).erase("controller")
+			(q as Dictionary)["controller_id"] = e.controller_id
 	for o in engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
 		if not now.has(int(o)) and (p["each"] as Array).any(func(a: Variant) -> bool: return _is_one(engine, int(o), source, a)) and could_target(engine, e, int(o)):
 			ids.append(int(o))
@@ -280,7 +321,7 @@ static func _options(engine: RulesEngine, e: StackEntry, i: int, picked: Array, 
 	for tid in engine.targeting.legal_ids(engine, e.target_slots[i], sid):
 		var t := int(tid)
 		## (a spell can't be aimed at itself, CR 115.5; two "target ..." of one kind can't share one, CR 601.2c)
-		if t == e.stack_id or picked.has(t) or not TargetingManager.fits_with(engine, e.target_slots[i], picked, t):
+		if t == e.stack_id or TargetingManager.taken(e.target_slots[i], picked, t) or not TargetingManager.fits_with(engine, e.target_slots[i], picked, t):
 			continue
 		if only >= 0 and t != only:
 			continue
@@ -317,7 +358,7 @@ static func retarget(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 		return
 	if p.has("if_aim") and not aimed(engine, e, source, p["if_aim"]):
 		return
-	var pid := entry.controller_id
+	var pid := int(p.get("by_seat", entry.controller_id))
 	var change := bool(p.get("change", false))
 	var old: Array = e.targets.duplicate()
 	if not engine.interactive_seats.has(pid):
@@ -381,9 +422,13 @@ static func take_off(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 		var i := int(p.get("target", 0))
 		tid = int(entry.targets[i]) if i >= 0 and i < entry.targets.size() else TargetingManager.NO_TARGET
 	var to: int = EngineEnums.ZoneId.HAND if str(p.get("to", "")) == "HAND" else EngineEnums.ZoneId.EXILE
+	## (LIBRARY_2: second from the top of its owner's library)
+	var deep := int(str(p.get("to", "")).trim_prefix("LIBRARY_")) if str(p.get("to", "")).begins_with("LIBRARY_") else 0
+	if deep > 0:
+		to = EngineEnums.ZoneId.LIBRARY
 	var o: GameObject = engine.state.objects.get(tid)
 	if o != null and o.zone == EngineEnums.ZoneId.BATTLEFIELD:
-		engine.state.zones.move(tid, to, o.owner_id)
+		_sink(engine, engine.state.zones.move(tid, to, o.owner_id), deep)
 		return
 	var e := on_stack(engine, tid if tid < TargetingManager.STACK_ID_BASE else tid - TargetingManager.STACK_ID_BASE)
 	if e == null or e.kind != StackEntry.Kind.SPELL:
@@ -391,7 +436,16 @@ static func take_off(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	(engine.state.stack as MagicStack).remove_by_stack_id(e.stack_id)
 	var spell: GameObject = engine.state.objects.get(e.object_id) if e.object_id != 0 else null
 	if spell != null and spell.zone == EngineEnums.ZoneId.STACK:
-		engine.state.zones.move(spell.object_id, to, spell.owner_id)
+		_sink(engine, engine.state.zones.move(spell.object_id, to, spell.owner_id), deep)
+
+
+## A card just put on top of its owner's library goes `deep` cards down.
+static func _sink(engine: RulesEngine, card: GameObject, deep: int) -> void:
+	if deep <= 0 or card == null or card.zone != EngineEnums.ZoneId.LIBRARY:
+		return
+	var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, card.owner_id)
+	lib.object_ids.erase(card.object_id)
+	lib.object_ids.insert(mini(deep - 1, lib.object_ids.size()), card.object_id)
 
 
 ## Where a countered spell goes (CR 701.6a): the graveyard, or what the effect says instead.
@@ -424,18 +478,29 @@ static func countered_to(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 
 
 static func _note_countered(engine: RulesEngine, entry: StackEntry, e: StackEntry) -> void:
+	engine.note_countered(e)
 	entry.ctx["countered_source"] = e.source_id if e.kind != StackEntry.Kind.SPELL else 0
+	entry.ctx["countered_seat"] = e.controller_id
 	if e.kind == StackEntry.Kind.SPELL:
 		RulesEngine.Events.tell(engine, "EV_COUNTERED", {"player": entry.controller_id, "at": e.controller_id, "ctx": {"object_id": e.object_id}})
 
 
 ## "If a permanent's ability is countered this way, destroy that permanent." (COUNTERED_SOURCE {do: DESTROY / LOCK})
-static func countered_source(engine: RulesEngine, entry: StackEntry, p: Dictionary) -> void:
+static func countered_source(engine: RulesEngine, entry: StackEntry, p: Dictionary, ex: AbilityExecutor = null, source: GameObject = null) -> void:
 	var o: GameObject = engine.state.objects.get(int(entry.ctx.get("countered_source", 0)))
 	if o == null or o.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return
 	if str(p.get("do", "")) == "DESTROY":
 		engine.destroy_permanent(o)
+	## ("If an ability of an artifact, creature, or planeswalker is countered this way, that permanent loses all abilities for as long as ~ remains ...")
+	elif str(p.get("do", "")) == "BLANK":
+		if ex != null and Query._matches(o, o, p.get("query", {})):
+			entry.targets.append(o.object_id)
+			var fx := AbilityEffect.new()
+			fx.kind = &"PUMP"
+			fx.params = {"target": entry.targets.size() - 1, "keywords": [], "lose_all": true, "duration": {"while": "SOURCE"}}
+			ex._apply(engine, entry, source, fx)
+			entry.targets.pop_back()
 	else:
 		o.marks["no_activate_turn"] = engine.state.turn_number
 
@@ -454,6 +519,10 @@ static func activation_fits(engine: RulesEngine, src: GameObject, trig: Dictiona
 			return false
 	elif of is Dictionary and not Query._matches(from, src, of):
 		return false
+	## ("an ability of a card in your graveyard")
+	if of is Dictionary and str((of as Dictionary).get("zone", "")) == "GRAVEYARD" and from.zone != EngineEnums.ZoneId.GRAVEYARD \
+			and not (ab != null and (ab.restrictions.has("FROM_GRAVEYARD") or ab.restrictions.has("GRAVEYARD"))):
+		return false
 	if trig.has("words"):
 		var hit := false
 		for w in trig["words"]:
@@ -462,7 +531,7 @@ static func activation_fits(engine: RulesEngine, src: GameObject, trig: Dictiona
 			return false
 	if ab == null:
 		return trig.has("words")
-	if is_mana(ab):
+	if is_mana(ab) and not bool(trig.get("mana_too", false)):
 		return false
 	if bool(trig.get("loyalty", false)) and not ab.restrictions.has("LOYALTY"):
 		return false
@@ -473,6 +542,5 @@ static func activation_fits(engine: RulesEngine, src: GameObject, trig: Dictiona
 	return not trig.has("aim") or (e != null and aimed(engine, e, src, trig["aim"]))
 
 
-## CR 605.1a: it could add mana, has no target and isn't a loyalty ability.
 static func is_mana(ab: Ability) -> bool:
-	return ab.targets.is_empty() and not ab.restrictions.has("LOYALTY") and ab.effects.any(func(f: Variant) -> bool: return f is AbilityEffect and (f as AbilityEffect).kind == &"ADD_MANA")
+	return IrLoader.is_mana_ability(ab)

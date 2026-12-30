@@ -56,3 +56,29 @@ The `godot_ai` editor plugin discovers the same `res://tests/**/test_*.gd` files
 3. Implement `suite_name()` and methods named `test_*`.
 4. Use `assert_eq` / `assert_true` from `McpTestSuite`.
 5. Do not name helpers `test_*.gd`.
+
+## Playing real cards in a test
+
+`tests/engine/catalog_play.gd` (`Play`) plays cards straight from the catalog, read the way the game reads them:
+
+```gdscript
+const Play := preload("res://tests/engine/catalog_play.gd")
+var db := Play.load_db(PackedStringArray(["Island", "Shock", "Grizzly Bears"]))
+var e := Play.new_game(db, "Island")
+Play.lands(e, db, 0, "Mountain", 1)
+var bear := Play.put(e, db, 1, EngineEnums.ZoneId.BATTLEFIELD, "Grizzly Bears")
+Play.cast(e, 0, Play.put(e, db, 0, EngineEnums.ZoneId.HAND, "Shock"), [bear.object_id])
+Play.resolve(e)
+```
+
+Things that surprise:
+
+- `put` into a library puts the card on top. Index 0 is the top of a library *and* of a graveyard.
+- `put` onto the battlefield isn't casting: "as ~ enters" choices run at the next `process_zone_events`, and what you put there counts as having entered this turn
+  (set `entered_turn` when the card asks about that).
+- `on_battlefield` looks for the name of the face that's up now; `Query.called` gives the whole name of a two-faced card.
+- Exile, hand, library and graveyard belong to a player (`get_zone(EXILE, pid)`); the battlefield and the stack are shared.
+- Nobody is asked anything unless `e.interactive_seats` names their seat. The answers are raw values (`d.candidates`), their labels are in `d.info`.
+- A sorcery-speed card of the other player needs their own main phase.
+- Dice and coins: `e.state.rng.setup(n)` in a loop, and collect what came up.
+- Tests that need a deck store use `DeckStore.scratch("label")` and `wipe()`, never the real one.

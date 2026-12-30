@@ -145,7 +145,7 @@ static func _start(r: OracleIr, s: String) -> bool:
 		elif said == "x":
 			if x == null and r._x_override != null:
 				x = r._x_override
-			if x == null and not r._is_spell and not r._no_event:
+			if x == null and not r._is_spell and not r._no_event and not r._own_cast and not paid_x(r):
 				return false
 			p["n"] = x if x != null else {"expr": "X"}
 		else:
@@ -276,6 +276,9 @@ static func _where(r: OracleIr, said: String) -> Array:
 ## A card phrase ("up to two creature cards with mana value 3 or less") -> {n, up_to, any, filter}; {} when it isn't understood.
 static func _kind(r: OracleIr, phrase: String) -> Dictionary:
 	var t := phrase.strip_edges().replace(" and/or ", " or ")
+	var rare := OracleIr.HemWords.NookWords.BrimWords.CrestWords.DuneWords.card_phrase(r, t)
+	if not rare.is_empty():
+		return rare
 	var named := _m("^((?:an?|one|up to (?:one|two|three|four)|any number of) (?:.+ )?cards?) (?:with (?:that name|the chosen name)|of the chosen name)$", t)
 	if named != null:
 		if not named.get_string(0).to_lower().ends_with("the chosen name") and not r._named_now():
@@ -308,10 +311,18 @@ static func _kind(r: OracleIr, phrase: String) -> Dictionary:
 	return got
 
 
+## Was {X} just paid? ("you may pay {X}. If you do, reveal the top X cards ...")
+static func paid_x(r: OracleIr) -> bool:
+	return (r._effects + OracleIr.MoreWords.outer).any(func(f: Dictionary) -> bool: return str(f["kind"]) == "PAY_OPTIONAL" and str((f["params"] as Dictionary).get("cost", "")).contains("{X}"))
+
+
 static func _x_value(r: OracleIr) -> Variant:
 	if x != null:
+		## ("Look at twice X cards ... Put X cards from among them into your hand": X itself, not the number looked at)
+		if x is Dictionary and str((x as Dictionary).get("expr", "")) == "X" and int((x as Dictionary).get("mult", 1)) != 1:
+			return {"expr": "X"}
 		return x
-	return r._x_override if r._x_override != null else ({"expr": "X"} if r._is_spell or r._no_event else null)
+	return r._x_override if r._x_override != null else ({"expr": "X"} if r._is_spell or r._no_event or r._own_cast else null)
 
 
 # --- What becomes of them -------------------------------------------------------------------------------------------------------------------

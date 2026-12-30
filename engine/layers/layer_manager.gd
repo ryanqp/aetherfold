@@ -6,6 +6,7 @@ extends RefCounted
 const TypeChanges := preload("res://engine/layers/type_changes.gd")
 const CombatWords := preload("res://engine/cards/combat_words.gd")
 const IfRules := preload("res://engine/layers/if_rules.gd")
+const Borrowed := preload("res://engine/keywords/borrowed.gd")
 
 ## mode "full": everything. "type": the type line, subtypes and keywords from effects only (no +N/+N or keyword statics: "is it a creature?").
 ## "kw": keywords too, with the keyword-granting statics but without working out power and toughness. These two are what most callers
@@ -48,6 +49,13 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 			type_line = "Creature"
 			keywords = PackedStringArray()
 			subtypes = PackedStringArray()
+			## ("They're 2/2 Cyberman artifact creatures.")
+			if obj.marks.has("down_as"):
+				var down_as: Dictionary = obj.marks["down_as"]
+				printed_p = int(down_as.get("p", 0))
+				printed_t = int(down_as.get("t", 0))
+				type_line = str(down_as.get("type_line", "Creature"))
+				subtypes = _subtypes_of(type_line)
 			if obj.ward_extra != "":
 				keywords.append("Ward")
 		## Level up / station bands (CR 711.2, 721.2): the band's P/T and keywords; a Spacecraft with a P/T band
@@ -128,10 +136,16 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 			var lost_kw := str(loss[1]).to_lower()
 			var kept := PackedStringArray()
 			for k in keywords:
-				if str(k).to_lower() != lost_kw and lost_kw != "*":
+				## (losing hexproof loses "hexproof from red" too, CR 702.11h)
+				## (and losing protection or ward every one of those)
+				if str(k).to_lower() != lost_kw and lost_kw != "*" and not (lost_kw == "hexproof" and str(k).to_lower().begins_with("hexproof from ")) \
+						and not (lost_kw == "protection" and str(k).to_lower().begins_with("protection from ")) \
+						and not (lost_kw == "ward" and (str(k).to_lower().begins_with("ward {") or str(k).to_lower().begins_with("ward—"))):
 					kept.append(k)
 			for gr in grants:
-				if (int(gr[0]) > int(loss[0]) or (lost_kw == "*" and int(gr[0]) == int(loss[0]))) and (str(gr[1]).to_lower() == lost_kw or lost_kw == "*") and not kept.has(str(gr[1])):
+				if (int(gr[0]) > int(loss[0]) or (lost_kw == "*" and int(gr[0]) == int(loss[0]))) and (str(gr[1]).to_lower() == lost_kw or lost_kw == "*" \
+						or (lost_kw == "protection" and str(gr[1]).to_lower().begins_with("protection from ")) or (lost_kw == "ward" and str(gr[1]).to_lower().begins_with("ward"))) \
+						and not kept.has(str(gr[1])):
 					kept.append(str(gr[1]))
 				## ("can't block this turn" isn't an ability it has: losing all abilities doesn't end it)
 				elif lost_kw == "*" and CombatWords.is_rule(str(gr[1])) and not kept.has(str(gr[1])):
@@ -151,19 +165,29 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 		if int((last as ContinuousEffect).timestamp) < int(now.base_at):
 			continue
 		if (last as ContinuousEffect).sets_power:
-			power = (last as ContinuousEffect).set_power
+			power = _live_size(state, obj, (last as ContinuousEffect).live_power, (last as ContinuousEffect).set_power)
 		if (last as ContinuousEffect).sets_toughness:
-			toughness = (last as ContinuousEffect).set_toughness
-	## Status effects that give a keyword: dash and suspend haste, suspect's menace.
+			toughness = _live_size(state, obj, (last as ContinuousEffect).live_toughness, (last as ContinuousEffect).set_toughness)
+	## Status effects that give a keyword: dash and suspend haste, a suspected creature's menace and "can't block" (CR 701.60c).
 	if obj != null:
 		if obj.dashed or obj.granted_haste:
 			keywords.append("Haste")
 		if obj.suspected:
 			keywords.append("Menace")
+			keywords.append("Can't block")
 	var base_p := power
 	var base_t := toughness
 	power += mod_p
 	toughness += mod_t
+	## "Creature spells you control and creature cards you own in any zone other than the battlefield or the stack get +3/+3."
+	if obj != null and state != null and obj.zone != EngineEnums.ZoneId.BATTLEFIELD and state.zones != null:
+		for by_id in board(state)["beyond"]:
+			var giver: GameObject = state.objects.get(int(by_id))
+			var more: Variant = KeywordRules.static_of(giver.definition as CardDefinition, "beyond", null) if giver != null and not giver.face_down else null
+			if more is Dictionary and _is_creature_line(type_line) and (obj.controller_id if obj.zone == EngineEnums.ZoneId.STACK else obj.owner_id) == giver.controller_id \
+					and not loses_abilities(state, giver):
+				power += int(more["p"])
+				toughness += int(more["t"])
 	if obj != null and _is_creature_line(type_line):
 		var by := _counter_delta(obj)
 		power += by.x
@@ -185,13 +209,22 @@ func _snapshot_inner(state: GameState, obj: GameObject, mode: String) -> Diction
 		subtypes = subtypes,
 		keywords = keywords,
 		every_type = now.every_type,
+		losses = losses,
 		## (for abilities_for: the static abilities at work here, when it last lost all abilities, whether its printed text gave way to a land type)
 		applied = now.applied,
 		lost_at = now.lost_at,
+		mana_lost = bool(now.get("mana_lost", false)),
 		land_lost = now.land_lost,
 	}
 
 
+
+
+## A base power or toughness a lasting effect sets: a number, or an amount worked out again whenever it's asked ("this creature's power and
+## toughness are each equal to the number of lands you control").
+func _live_size(state: GameState, obj: GameObject, counts: Variant, plain: int) -> int:
+	var counter: RulesEngine = state.engine.get_ref() as RulesEngine if counts is Dictionary and state != null and state.engine != null else null
+	return counter.amount_now(obj, counts) if counter != null else plain
 
 
 ## Layers 4 to 7b: everything that changes what `obj` is, oldest first (CR 613.7). What only applies once something else has changed it
@@ -214,6 +247,10 @@ func _change_types(now: Dictionary, state: GameState, obj: GameObject, _mode: St
 	for e in state.effects:
 		if e is ContinuousEffect:
 			waiting.append([(e as ContinuousEffect).timestamp, waiting.size(), null, e])
+			## ('becomes a Construct artifact creature with "~'s power and toughness are each equal to the number of charge counters on it."')
+			for lent in (e as ContinuousEffect).add_abilities:
+				if lent is Ability and (lent as Ability).kind == &"STATIC" and (lent as Ability).static_spec.has("cda_pt") and _affects(state, e as ContinuousEffect, obj):
+					waiting.append([(e as ContinuousEffect).timestamp, waiting.size(), obj, (lent as Ability).static_spec])
 	if waiting.is_empty():
 		return
 	if waiting.size() > 1:
@@ -241,6 +278,9 @@ func _apply_spec(now: Dictionary, state: GameState, obj: GameObject, src: GameOb
 	if bool(sp.get("lose_abilities", false)):
 		now.keywords = PackedStringArray()
 		now.lost_at = maxi(int(now.lost_at), src.timestamp)
+		## ("All lands lose all abilities except mana abilities.")
+		if not bool(sp.get("mana_kept", false)):
+			now["mana_lost"] = true
 		(now.losses as Array).append([src.timestamp, "*"])
 	if sp.has("set_type_line"):
 		now.type_line = str(sp["set_type_line"])
@@ -285,13 +325,23 @@ func _apply_spec(now: Dictionary, state: GameState, obj: GameObject, src: GameOb
 			now.t = cda_n
 	if sp.has("base_pt"):
 		var bpt: Array = sp["base_pt"]
-		now.p = int(bpt[0])
-		now.t = int(bpt[1])
+		## (null: only the other one is set, "have base toughness 1")
+		var bpt_eng: RulesEngine = state.engine.get_ref() as RulesEngine if state.engine != null else null
+		if bpt[0] is Dictionary or bpt[1] is Dictionary:
+			## ("... each equal to the number of creatures you control")
+			bpt = bpt.map(func(v: Variant) -> Variant: return (bpt_eng.amount_now(src, v) if bpt_eng != null else null) if v is Dictionary else v)
+		now.p = int(bpt[0]) if bpt[0] != null else now.p
+		now.t = int(bpt[1]) if bpt[1] != null else now.t
 		now.base_at = src.timestamp
 	if bool(sp.get("pt_mv", false)):
 		var mv := (obj.definition as CardDefinition).cmc if obj.definition is CardDefinition and not obj.face_down else 0
 		now.p = mv
 		now.t = mv
+		now.base_at = src.timestamp
+	## ("a creature with power and toughness each equal to the number of loyalty counters on it")
+	if sp.has("pt_counters"):
+		now.p = int(obj.counters.get(str(sp["pt_counters"]), 0))
+		now.t = now.p
 		now.base_at = src.timestamp
 	if bool(sp.get("imprint_pt", false)):
 		var card := _imprinted_creature(state, obj)
@@ -343,11 +393,14 @@ func _apply_effect(now: Dictionary, fx: ContinuousEffect) -> void:
 	now.mod_t = int(now.mod_t) + fx.toughness
 	for kw in fx.add_keywords:
 		_give(now, fx.timestamp, str(kw))
+	for nkw in fx.never_keywords:
+		(now.losses as Array).append([1 << 60, nkw])
 	for rkw in fx.remove_keywords:
 		(now.losses as Array).append([fx.timestamp, str(rkw)])
 	if fx.lose_all:
 		(now.losses as Array).append([fx.timestamp, "*"])
 		now.lost_at = maxi(int(now.lost_at), fx.timestamp)
+		now["mana_lost"] = true
 	var type_line := str(now.type_line)
 	var subtypes: PackedStringArray = now.subtypes
 	if fx.only_types:
@@ -378,6 +431,19 @@ func _apply_effect(now: Dictionary, fx: ContinuousEffect) -> void:
 	now.subtypes = subtypes
 
 
+## "Your devotion to each color and each combination of colors is increased by one." (Altar of the Pantheon)
+func more_devotion(state: GameState, o: GameObject) -> int:
+	var n := int(KeywordRules.static_of(o.definition as CardDefinition, "devotion_more", 0))
+	return n if n > 0 and not loses_abilities(state, o) else 0
+
+
+## "Equip {=mv}", "gets +=mv/+0": what is handed out with the mana value of the permanent that gets it (Bludgeon Brawl).
+static func _sized(text: String, o: GameObject) -> String:
+	if not text.contains("=mv"):
+		return text
+	return text.replace("=mv", str(0 if o == null or o.face_down or not o.definition is CardDefinition else (o.definition as CardDefinition).cmc))
+
+
 ## The permanents out there whose static abilities change what others are: {chars, losers, colors, elsewhere}, lists of ids. Found again
 ## whenever a permanent comes, goes or becomes something else (GameObject.def_changes).
 var _board: Dictionary = {}
@@ -387,12 +453,12 @@ var _board_of: Array = []
 func board(state: GameState) -> Dictionary:
 	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) if state.zones != null else null
 	if bf == null:
-		return {"chars": [], "losers": [], "colors": [], "elsewhere": [], "late": [], "shields": []}
+		return {"chars": [], "losers": [], "colors": [], "elsewhere": [], "late": [], "shields": [], "borrow": [], "beyond": []}
 	var stamp: Array = [state.get_instance_id(), GameObject.def_changes, bf.object_ids.size(), bf.emblem_ids.size()]
 	if stamp == _board_of:
 		return _board
 	_board_of = stamp
-	_board = {"chars": [], "losers": [], "colors": [], "elsewhere": [], "late": [], "shields": []}
+	_board = {"chars": [], "losers": [], "colors": [], "elsewhere": [], "late": [], "shields": [], "borrow": [], "beyond": []}
 	for oid in bf.sources():
 		var o: GameObject = state.objects.get(oid)
 		if o == null or not (o.definition is CardDefinition):
@@ -402,6 +468,10 @@ func board(state: GameState) -> Dictionary:
 			(_board["shields"] as Array).append(oid)
 		if not (_statics_of(o.definition as CardDefinition)["late"] as Array).is_empty():
 			(_board["late"] as Array).append(oid)
+		if KeywordRules.static_of(o.definition as CardDefinition, "beyond", null) != null:
+			(_board["beyond"] as Array).append(oid)
+		if not (_statics_of(o.definition as CardDefinition)["borrow"] as Array).is_empty():
+			(_board["borrow"] as Array).append(oid)
 		if specs.is_empty():
 			continue
 		(_board["chars"] as Array).append(oid)
@@ -506,9 +576,39 @@ func colors_may_change(state: GameState) -> bool:
 func line_now(state: GameState, obj: GameObject) -> String:
 	if obj == null or not (obj.definition is CardDefinition):
 		return ""
-	if not obj.face_down and state.effects.is_empty() and not _own_line(obj) and not _may_change(state):
+	if not obj.face_down and not _effects_change_lines(state) and not _own_line(obj) and not _may_change(state):
 		return (obj.definition as CardDefinition).type_line
 	return str(snapshot(state, obj, "type")["type_line"])
+
+
+## Whether a lasting effect may be changing what something is ("gains haste" doesn't: with only such effects around the printed line stands).
+func _effects_change_lines(state: GameState) -> bool:
+	for e in state.effects:
+		var fx := e as ContinuousEffect
+		if fx != null and (fx.lose_all or fx.only_types or not (fx.change.is_empty() and fx.add_types.is_empty() and fx.set_subtypes.is_empty() \
+				and fx.add_subtypes.is_empty() and fx.creature_types.is_empty() and fx.add_abilities.is_empty())):
+			return true
+	return false
+
+
+## Whether a lasting effect gives `obj` an ability that listens to `on` ("gains persist until end of turn").
+func effects_give(state: GameState, obj: GameObject, on: String) -> bool:
+	for e in state.effects:
+		var fx := e as ContinuousEffect
+		if fx == null or (fx.add_keywords.is_empty() and fx.add_abilities.is_empty() and fx.gain_ability_ids.is_empty()):
+			continue
+		var gives := not fx.gain_ability_ids.is_empty() or fx.add_abilities.any(func(a: Variant) -> bool: return _listens(a, on))
+		if not gives:
+			for kw in fx.add_keywords:
+				gives = gives or keyword_abilities(str(kw)).any(func(a: Variant) -> bool: return _listens(a, on))
+		if gives and _affects(state, fx, obj):
+			return true
+	return false
+
+
+static func _listens(a: Variant, on: String) -> bool:
+	var ab := a as Ability
+	return ab != null and ab.kind == &"TRIGGERED" and (str(ab.trigger.get("on", "")) == on or (ab.trigger.get("also_on", []) as Array).has(on))
 
 
 ## Whether this permanent's type line isn't the printed one because of something about itself: bestowed, a Licid that is an Aura, impending,
@@ -526,6 +626,16 @@ func is_land(state: GameState, obj: GameObject) -> bool:
 
 func power(state: GameState, obj: GameObject) -> int:
 	return int(snapshot(state, obj).get("power", 0))
+
+
+## What a permanent is right now, in words, for "if the sacrificed creature was a ..." after it's gone: "Creature — Human Warrior", with
+## "Commander" for a commander and EVERY_TYPE for a changeling.
+const EVERY_TYPE := "every creature type"
+
+func type_words(state: GameState, obj: GameObject) -> String:
+	var now := snapshot(state, obj)
+	return str(now.get("type_line", (obj.definition as CardDefinition).type_line if obj.definition is CardDefinition else "")) \
+		+ (" Commander" if obj.is_commander else "") + (" " + EVERY_TYPE if bool(now.get("every_type", false)) else "") + (" MULTICOLORED" if obj.colors_now().size() > 1 else "")
 
 
 func has_subtype(state: GameState, obj: GameObject, subtype_name: String) -> bool:
@@ -553,27 +663,35 @@ func has_keyword(state: GameState, obj: GameObject, keyword: String) -> bool:
 
 func abilities_for(state: GameState, obj: GameObject) -> Array:
 	var out: Array = []
-	if obj == null or not (obj.definition is CardDefinition) or obj.face_down:
+	if obj == null or not (obj.definition is CardDefinition):
 		return out
 	## "Loses all abilities" (CR 613.1f): nothing printed is left, only what was given at the same time or later ("{T}: Add {C}.", CR 613.7).
 	## A land whose type is now a basic one lost what's printed on it but nothing else (CR 305.7).
 	var lost_at := -1
-	var printed_gone := false
+	## (nothing printed on it counts while it's face down, CR 708.2: only what other things give it)
+	var printed_gone := obj.face_down
+	var mana_stays := false
 	if state != null and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		if _may_change(state):
 			var snap := snapshot(state, obj, "type")
 			lost_at = int(snap["lost_at"])
-			printed_gone = bool(snap["land_lost"])
+			printed_gone = printed_gone or bool(snap["land_lost"])
+			mana_stays = lost_at >= 0 and not bool(snap["mana_lost"])
 			for ap in snap["applied"]:
 				if str((ap[1] as Dictionary).get("grant_mana", "")) != "" and (ap[0] as GameObject).timestamp >= lost_at:
 					out.append(_tap_for_mana(str((ap[1] as Dictionary)["grant_mana"])))
-			if lost_at < 0 and str(snap["type_line"]).split("—")[0].contains("Land"):
+			if (lost_at < 0 or mana_stays) and str(snap["type_line"]).split("—")[0].contains("Land"):
 				for sub in snap["subtypes"]:
 					var basic := CardDatabase.basic_mana(str(sub))
 					if basic != null and (printed_gone or (obj.definition as CardDefinition).find_ability(basic.ability_id) == null):
 						out.append(basic)
 		else:
 			lost_at = timed_loss(state, obj)
+		if printed_gone:
+			mana_stays = false
+		printed_gone = printed_gone or lost_at >= 0
+	elif state != null and obj.zone == EngineEnums.ZoneId.GRAVEYARD:
+		lost_at = yards_mute(state)
 		printed_gone = printed_gone or lost_at >= 0
 	var gained := {}
 	if state != null:
@@ -593,7 +711,7 @@ func abilities_for(state: GameState, obj: GameObject) -> Array:
 		## Granted by the card's own conditional static ("as long as ..., ~ has '{R}: ...'", celebration).
 		for a0 in (obj.definition as CardDefinition).abilities:
 			var sab := a0 as Ability
-			if sab == null or sab.kind != &"STATIC" or not sab.static_spec.has("grant_ability_ids"):
+			if sab == null or obj.face_down or sab.kind != &"STATIC" or not sab.static_spec.has("grant_ability_ids"):
 				continue
 			if obj.zone == EngineEnums.ZoneId.BATTLEFIELD and static_applies(state, obj, sab.static_spec, obj):
 				for gid in sab.static_spec["grant_ability_ids"]:
@@ -605,9 +723,9 @@ func abilities_for(state: GameState, obj: GameObject) -> Array:
 		if ab.unparsed:
 			continue
 		if ab.granted:
-			if gained.has(str(ab.ability_id)):
+			if gained.has(str(ab.ability_id)) and not obj.face_down:
 				out.append(ab)
-		elif not printed_gone:
+		elif not printed_gone or (mana_stays and ab.kind == &"MANA"):
 			out.append(ab)
 	## "Lands you control have '{T}: Add one mana of any color.'" (Chromatic Lantern, Cryptolith Rite): another permanent's static.
 	if state != null and state.zones != null and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
@@ -635,8 +753,37 @@ func abilities_for(state: GameState, obj: GameObject) -> Array:
 				## 'Enchanted creature has "{T}: ~ deals 1 damage to any target."' (an Aura, Equipment or anthem granting a quoted ability)
 				for gab_spec in _statics_of(gsrc.definition as CardDefinition).get("grant_ab", []):
 					if static_applies(state, gsrc, gab_spec, obj) and stands(state, gsrc, gab_spec):
-						for gab in granted_abilities(str((gab_spec as Dictionary)["grant_text"]), gsrc):
+						for gab in granted_abilities(_sized(str((gab_spec as Dictionary)["grant_text"]), obj), gsrc):
 							_add_once_more(out, gab)
+				## "~ has all activated abilities of all creature cards in all graveyards."
+				for bspec in _statics_of(gsrc.definition as CardDefinition).get("borrow", []):
+					if static_applies(state, gsrc, bspec, obj) and stands(state, gsrc, bspec):
+						for bab in Borrowed.abilities(self, state, gsrc, bspec):
+							_add_once_more(out, bab)
+	## "Mana abilities of ~ cost an additional 1 life to activate." (Thran Portal)
+	var toll := int(_statics_of(obj.definition as CardDefinition).get("mana_life", 0))
+	if toll > 0 and not printed_gone and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		for i in out.size():
+			if (out[i] as Ability).is_mana():
+				var dearer := copy_ability(out[i], str((out[i] as Ability).ability_id))
+				var life := AbilityCost.new()
+				life.kind = &"PAY_LIFE"
+				life.mana = str(toll)
+				dearer.costs = dearer.costs + [life]
+				out[i] = dearer
+	return out
+
+
+## The keyword abilities `obj` has because it has all activated abilities of something else (KeywordRules.kw_of).
+func borrowed_keywords(state: GameState, obj: GameObject) -> Dictionary:
+	var out := {}
+	for sid in board(state)["borrow"]:
+		var src: GameObject = state.objects.get(sid)
+		if src == null or src.face_down or loses_abilities(state, src):
+			continue
+		for spec in _statics_of(src.definition as CardDefinition).get("borrow", []):
+			if static_applies(state, src, spec, obj):
+				out.merge(Borrowed.keywords(state, src, spec))
 	return out
 
 
@@ -646,7 +793,8 @@ static func _add_once_more(out: Array, ab: Ability) -> void:
 	if not out.has(ab):
 		out.append(ab)
 		return
-	if ab.kind != &"TRIGGERED" and not (ab.kind == &"ACTIVATED" and LIMITS.any(func(l: String) -> bool: return ab.restrictions.has(l))):
+	if ab.kind != &"TRIGGERED" and not (ab.kind == &"ACTIVATED" and (LIMITS.any(func(l: String) -> bool: return ab.restrictions.has(l)) \
+			or ab.restrictions.any(func(r: Variant) -> bool: return r is Dictionary and (r as Dictionary).has("times_each_turn")))):
 		return
 	var n := 2
 	while true:
@@ -657,7 +805,7 @@ static func _add_once_more(out: Array, ab: Ability) -> void:
 		n += 1
 
 
-const LIMITS := ["ONCE_EACH_TURN", "TWICE_EACH_TURN", "EXHAUST", "POWER_UP"]
+const LIMITS := ["ONCE_EACH_TURN", "TWICE_EACH_TURN", "EXHAUST", "POWER_UP", "ONLY_ONCE"]
 static var _twins: Dictionary = {}
 
 
@@ -681,7 +829,7 @@ static func copy_ability(ab: Ability, id: String) -> Ability:
 ## "creatures with power 2 or less", "with power or toughness 1 or less": rules about those are looked at once everything else is (CR 613.11).
 static func _asks_size(q: Dictionary) -> bool:
 	for k in ["power_min", "power_max", "toughness_min", "toughness_max"]:
-		if q.has(k):
+		if q.has(k) or (q.get("limits", {}) as Dictionary).has(k):
 			return true
 	return q.get("any") is Array and (q["any"] as Array).any(func(sub: Variant) -> bool: return sub is Dictionary and _asks_size(sub))
 
@@ -700,18 +848,24 @@ func _statics_of(def: CardDefinition) -> Dictionary:
 	var tapmana: Array = []
 	var dmgmods: Array = []
 	var late: Array = []
+	var borrows: Array = []
+	var looses: Array = []
 	var shields := false
 	var gy_trig := false
+	var stacked := false
+	var locks := false
 	for a in def.abilities:
 		var ab := a as Ability
 		if ab != null and ab.kind == &"TRIGGERED" and not ab.unparsed:
-			gy_trig = gy_trig or str(ab.trigger.get("zone", "")) == "GRAVEYARD"
+			gy_trig = gy_trig or str(ab.trigger.get("zone", "")) != ""
 			trig_ons[str(ab.trigger.get("on", ""))] = true
 			for also in ab.trigger.get("also_on", []):
 				trig_ons[str(also)] = true
 		if ab == null or ab.kind != &"STATIC" or ab.unparsed or ab.static_spec.is_empty():
 			continue
 		var spec: Dictionary = ab.static_spec
+		stacked = stacked or bool(spec.get("from_stack", false))
+		locks = locks or spec.has("cant_activate") or spec.has("no_activate") or (spec.has("ban") and (spec["ban"] as Dictionary).has("activate"))
 		for k in CHAR_KEYS:
 			if spec.has(k):
 				chars.append(spec)
@@ -726,23 +880,40 @@ func _statics_of(def: CardDefinition) -> Dictionary:
 		if spec.has("grant_tap_mana"):
 			grants.append(spec)
 		if spec.has("lend_kw") and not bool((spec["lend_kw"].get("cards", {}) as Dictionary).get("self", false)):
-			lends.append(spec["lend_kw"])
+			lends.append(gated(spec, "lend_kw", "condition"))
 		if spec.has("ban"):
 			bans.append(spec)
 		if spec.has("tap_mana"):
-			tapmana.append(spec["tap_mana"])
+			tapmana.append(gated(spec, "tap_mana", "cond"))
 		shields = shields or spec.has("shield")
 		if spec.has("damage_mod"):
-			dmgmods.append(spec["damage_mod"])
+			dmgmods.append(gated(spec, "damage_mod", "cond"))
 		if spec.has("grant_text"):
 			grant_abs.append(spec)
-	def.layer_cache = {"n": def.abilities.size(), "late": late, "shields": shields, "dmgmods": dmgmods, "tapmana": tapmana, "char": chars, "mod": mods, "grant": grants, "grant_ab": grant_abs, "grant_kw": grant_kws, "lend": lends, "ban": bans, "trig_ons": trig_ons, "gy_trig": gy_trig, "gy": def.oracle_text.to_lower().contains("is in your graveyard")}
+		if spec.has("borrow"):
+			borrows.append(spec)
+		if spec.has("loose"):
+			looses.append(spec)
+	def.layer_cache = {"stacked": stacked, "locks": locks, "n": def.abilities.size(), "borrow": borrows, "loose": looses, "late": late, "shields": shields, "dmgmods": dmgmods, "tapmana": tapmana, "char": chars, "mod": mods, "grant": grants, "grant_ab": grant_abs, "grant_kw": grant_kws, "lend": lends, "ban": bans, "trig_ons": trig_ons, "gy_trig": gy_trig, "gy": def.oracle_text.to_lower().contains("is in your graveyard")}
 	return def.layer_cache
 
 
 ## What a permanent gives spells and cards outside the battlefield (LentKeywords).
 static func lends_of(def: CardDefinition) -> Array:
 	return _cached(def, "lend")
+
+
+## The rule under `key` with the condition the whole static has ("Max speed — If a source you control would deal damage ...", a Class's
+## level) put in with its own, under the name that rule keeps it.
+static func gated(spec: Dictionary, key: String, own: String) -> Dictionary:
+	var outer: Variant = spec.get("condition")
+	if not (outer is Dictionary) or (outer as Dictionary).is_empty():
+		return spec[key]
+	var out: Dictionary = (spec[key] as Dictionary).duplicate(true)
+	var cond: Dictionary = (outer as Dictionary).duplicate(true)
+	cond.merge(out.get(own, {}))
+	out[own] = cond
+	return out
 
 
 ## What a permanent keeps players from doing (Bans).
@@ -753,6 +924,11 @@ static func bans_of(def: CardDefinition) -> Array:
 ## What a permanent does to mana made by tapping something (TapMana).
 static func tap_mana_of(def: CardDefinition) -> Array:
 	return _cached(def, "tapmana")
+
+
+## What its controller may pay with mana as though it were of any color (LooseMana).
+static func loose_of(def: CardDefinition) -> Array:
+	return _cached(def, "loose")
 
 
 ## How a permanent changes damage (DamageMods).
@@ -786,7 +962,7 @@ static func keyword_abilities(keyword: String) -> Array:
 			var loader := IrLoader.new()
 			for i in read.size():
 				var d: Dictionary = (read[i] as Dictionary).duplicate(true)
-				if d.is_empty() or bool((d.get("trigger", {}) as Dictionary).get("enters_with", false)):
+				if d.is_empty():
 					continue
 				d["ability_id"] = "given_%s_%d" % [low.replace(" ", "_"), i]
 				d["text"] = low.capitalize() if not low.contains(" ") else low.substr(0, 1).to_upper() + low.substr(1)
@@ -842,6 +1018,83 @@ var _grants_val: bool = false
 ## (an emblem arrived: look again at who gives abilities)
 func forget_grants() -> void:
 	_grants_seq = -1
+	_gives_seq = -1
+
+
+## Whether a static ability gives others an ability that listens to `on` (Fervent Charge does for attacks; Chromatic Lantern for nothing at
+## all). Worked out once per log position too.
+var _gives_seq: int = -1
+var _gives: Dictionary = {}
+
+func statics_give(state: GameState, on: String) -> bool:
+	if state == null or state.zones == null:
+		return false
+	var at := state.log.seq() if state.log != null else -1
+	if at < 0 or at != _gives_seq:
+		_gives = {}
+		_gives_seq = at
+	if not _gives.has(on):
+		_gives[on] = static_sources(state).any(func(id: int) -> bool: return _gives_this(state.objects.get(id), on))
+	return bool(_gives[on])
+
+
+func _gives_this(o: GameObject, on: String) -> bool:
+	if o == null or not (o.definition is CardDefinition):
+		return false
+	var has := _statics_of(o.definition as CardDefinition)
+	return (has.get("grant_ab", []) as Array).any(func(s: Dictionary) -> bool: return granted_abilities(str(s["grant_text"]), o).any(func(a: Variant) -> bool: return _listens(a, on))) \
+		or (has.get("grant_kw", []) as Array).any(func(s: Dictionary) -> bool: return (s["keywords"] as Array).any(func(k: Variant) -> bool: return keyword_abilities(str(k)).any(func(a: Variant) -> bool: return _listens(a, on)))) \
+		or (has.get("borrow", []) as Array).any(func(s: Dictionary) -> bool: return bool((s["borrow"] as Dictionary).get("triggered", false)))
+
+
+## Static abilities permanents were given in quotation marks ("All Sliver creatures have "~ gets +1/+1 as long as you control a Swamp.""),
+## with who has them: [[permanent, Ability], ...]. Everything "~" and "you" say is seen from that permanent (CR 113.7a).
+func handed_statics(state: GameState) -> Array:
+	var out: Array = []
+	if state == null or state.zones == null:
+		return out
+	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
+	if bf == null:
+		return out
+	if any_ability_grants(state):
+		for sid in bf.sources():
+			var src: GameObject = state.objects.get(sid)
+			if src == null or src.face_down or not (src.definition is CardDefinition):
+				continue
+			for spec in _statics_of(src.definition as CardDefinition).get("grant_ab", []):
+				var each_own := str((spec as Dictionary)["grant_text"]).contains("=mv")
+				var lasting := granted_abilities(_sized(str((spec as Dictionary)["grant_text"]), src), src).filter(func(a: Ability) -> bool: return a.kind == &"STATIC")
+				if lasting.is_empty() or bool((spec as Dictionary).get("from_graveyard", false)) or not stands(state, src, spec):
+					continue
+				for hid in bf.object_ids:
+					var holder: GameObject = state.objects.get(hid)
+					if holder != null and not holder.face_down and static_applies(state, src, spec, holder):
+						if each_own:
+							lasting = granted_abilities(_sized(str((spec as Dictionary)["grant_text"]), holder), src).filter(func(a: Ability) -> bool: return a.kind == &"STATIC")
+						for ab in lasting:
+							if stands(state, holder, (ab as Ability).static_spec):
+								out.append([holder, ab])
+	for e in state.effects:
+		if not (e is ContinuousEffect) or not (e as ContinuousEffect).add_abilities.any(func(a: Variant) -> bool: return a is Ability and (a as Ability).kind == &"STATIC"):
+			continue
+		for hid2 in bf.object_ids:
+			var held: GameObject = state.objects.get(hid2)
+			## ("loses all other abilities": what it was given then or later works, what it was given before is gone)
+			if held != null and _affects(state, e, held) and timed_loss(state, held) <= (e as ContinuousEffect).timestamp and not _lost_since(state, held, (e as ContinuousEffect).timestamp):
+				for ab2 in (e as ContinuousEffect).add_abilities:
+					if (ab2 as Ability).kind == &"STATIC":
+						out.append([held, ab2])
+	return out
+
+
+## Whether a static ability that came after `ts` takes all of its abilities away (CR 613.7).
+func _lost_since(state: GameState, obj: GameObject, ts: int) -> bool:
+	return (board(state)["losers"] as Array).any(func(id: Variant) -> bool:
+		var by: GameObject = state.objects.get(int(id))
+		if by == null or by == obj or by.face_down or by.timestamp <= ts:
+			return false
+		return (_statics_of(by.definition as CardDefinition)["char"] as Array).any(func(spec: Dictionary) -> bool:
+			return bool(spec.get("lose_abilities", false)) and static_applies(state, by, spec, obj)))
 
 
 func any_ability_grants(state: GameState) -> bool:
@@ -864,6 +1117,21 @@ func any_ability_grants(state: GameState) -> bool:
 
 
 ## Statics on the battlefield with key `key` that apply to `obj` (Auras on it: doesn't untap, can't attack or block).
+## Whether anything around could keep abilities from being activated (RulesEngine.activation_locked), so that needn't be asked for every land.
+func locks_around(state: GameState) -> bool:
+	if not state.bans.is_empty():
+		return true
+	for e in state.effects:
+		var fx := e as ContinuousEffect
+		if fx != null and (fx.add_keywords.has("Can't activate abilities") or not fx.add_abilities.is_empty()):
+			return true
+	for oid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).sources():
+		var src: GameObject = state.objects.get(oid)
+		if src != null and (src.marks.has("no_activate_turn") or (src.definition is CardDefinition and bool(_statics_of(src.definition as CardDefinition)["locks"]))):
+			return true
+	return false
+
+
 func attached_specs(state: GameState, obj: GameObject, key: String) -> Array:
 	var out: Array = []
 	if state == null or obj == null or state.zones == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
@@ -879,6 +1147,12 @@ func attached_specs(state: GameState, obj: GameObject, key: String) -> Array:
 			var ab := a as Ability
 			if ab != null and ab.kind == &"STATIC" and not ab.unparsed and ab.static_spec.has(key) and static_applies(state, src, ab.static_spec, obj):
 				out.append(ab.static_spec)
+	## (one it has itself for as long as an effect lasts: "~ has outlast {1}" on a sticker)
+	for e in state.effects:
+		if e is ContinuousEffect and not (e as ContinuousEffect).add_abilities.is_empty() and _affects(state, e, obj):
+			for given in (e as ContinuousEffect).add_abilities:
+				if given is Ability and (given as Ability).kind == &"STATIC" and (given as Ability).static_spec.has(key) and str((given as Ability).static_spec.get("scope", "")) == "SELF":
+					out.append((given as Ability).static_spec)
 	return out
 
 
@@ -901,17 +1175,29 @@ func _static_mods(state: GameState, obj: GameObject, mode: String = "full", lost
 		for spec in _statics_of(src.definition as CardDefinition)["late" if mode == "late" else "mod"]:
 			if in_gy != bool(spec.get("from_graveyard", false)):
 				continue
+			_add_mod(mods, state, src, spec, obj, mode, lost_at)
+	if mode != "late":
+		for pair in handed_statics(state):
+			var given: Dictionary = (pair[1] as Ability).static_spec
+			if given.has("power") or given.has("toughness") or given.has("keywords") or given.has("lose_keywords") or given.has("x_power") or given.has("x_toughness"):
+				_add_mod(mods, state, pair[0], given, obj, mode, lost_at, true)
+	return mods
+
+
+## (`handed`: an ability it was given, which it still has though its own are gone: handed_statics)
+func _add_mod(mods: Dictionary, state: GameState, src: GameObject, spec: Dictionary, obj: GameObject, mode: String, lost_at: int, handed: bool = false) -> void:
 			if mode == "kw" and not spec.has("keywords") and not spec.has("lose_keywords"):
-				continue
-			if not static_applies(state, src, spec, obj) or not stands(state, src, spec):
-				continue
+				return
+			if not static_applies(state, src, spec, obj) or (not handed and not stands(state, src, spec)):
+				return
 			var mult := 1
 			## "+1/+1 for each artifact you control", "+X/+X where X is the greatest mana value among your commanders".
 			if spec.has("per_counter"):
 				mult = int(src.counters.get(str(spec["per_counter"]), 0))
 			elif spec.has("per"):
 				## ("Each creature you control gets +2/+0 for each Equipment attached to it": counted for each of them)
-				mult = Query.count_objects(state, obj if bool(spec.get("per_own", false)) else src, spec["per"])
+				## ("for every seven cards in your graveyard": `per_div`)
+				mult = Query.count_objects(state, obj if bool(spec.get("per_own", false)) else src, spec["per"]) / maxi(1, int(spec.get("per_div", 1)))
 			elif bool(spec.get("x_commander_mv", false)):
 				mult = _commander_max_mv(state, src.controller_id)
 			mods["power"] = int(mods["power"]) + int(spec.get("power", 0)) * mult
@@ -931,7 +1217,9 @@ func _static_mods(state: GameState, obj: GameObject, mode: String = "full", lost
 			## "Enchanted creature gets -2/-0 and loses flying." (layer 6)
 			for lk in spec.get("lose_keywords", []):
 				(mods["lose_keywords"] as Array).append([src.timestamp, str(lk)])
-	return mods
+			## "... and can't have or gain flying": nothing gives it back, however new (CR 101.2)
+			for never in spec.get("cant_have", []):
+				(mods["lose_keywords"] as Array).append([1 << 60, str(never)])
 
 
 ## Bonuses being worked out now: two that count each other's creatures would never end.
@@ -955,18 +1243,32 @@ func _counted_bonus(state: GameState, src: GameObject, from: GameObject, amount:
 ## graveyard", Anger). A static says which it is with `from_graveyard`.
 func static_sources(state: GameState) -> Array:
 	var out: Array = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).sources().duplicate()
+	## ("As long as ~ is on the stack, ...": Torrent of Lava)
+	for e in ((state.stack as MagicStack).entries if state.stack is MagicStack else []):
+		var card: GameObject = state.objects.get((e as StackEntry).object_id) if (e as StackEntry).kind == StackEntry.Kind.SPELL else null
+		if card != null and card.definition is CardDefinition and not card.face_down and bool(_statics_of(card.definition as CardDefinition).get("stacked", false)):
+			out.append(card.object_id)
+	var silent := false
+	var asked := false
 	for pid in state.players.size():
 		var gy: Zone = state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, pid)
 		if gy != null:
 			for gid in gy.object_ids:
 				var gobj: GameObject = state.objects.get(gid)
 				if gobj != null and gobj.definition is CardDefinition and bool(_statics_of(gobj.definition as CardDefinition).get("gy", false)):
-					out.append(gid)
+					if not asked:
+						asked = true
+						silent = yards_mute(state) >= 0
+					if not silent:
+						out.append(gid)
 	return out
 
 
 ## Does the static ability `spec` of permanent `src` apply to `obj`?
 func static_applies(state: GameState, src: GameObject, spec: Dictionary, obj: GameObject) -> bool:
+	## ("each creature card in your graveyard", "permanent spells you control": nowhere else)
+	if spec.has("only_zone") and obj.zone != Query._zone_id(str(spec["only_zone"])):
+		return false
 	var cond: Variant = spec.get("condition", {})
 	if cond is Dictionary and not condition_met(state, src, cond):
 		return false
@@ -985,6 +1287,9 @@ func static_applies(state: GameState, src: GameObject, spec: Dictionary, obj: Ga
 			if partner == null or partner.zone != EngineEnums.ZoneId.BATTLEFIELD or partner.paired_with != src.object_id:
 				return false
 			return obj.object_id == src.object_id or obj.object_id == partner.object_id
+		## "The chosen creature gets +3/+3" (Tyrannical Pitlord)
+		"CHOSEN":
+			return int(src.marks.get("chosen_object", 0)) == obj.object_id and obj.zone == EngineEnums.ZoneId.BATTLEFIELD
 		"OTHERS":
 			if src.object_id == obj.object_id:
 				return false
@@ -994,8 +1299,37 @@ func static_applies(state: GameState, src: GameObject, spec: Dictionary, obj: Ga
 			return false
 	var q: Variant = spec.get("query", {})
 	if q is Dictionary and not (q as Dictionary).is_empty():
+		if (q as Dictionary).has("kin_of") or (q as Dictionary).has("not_kin_of") or str((q as Dictionary).get("hue_of", "")) == "HOST":
+			q = _like_its_host(state, src, q)
+			if (q as Dictionary).is_empty():
+				return false
 		return Query._matches(obj, src, q)
 	return true
+
+
+## "Creatures that share a color / a creature type with equipped creature": the query with that creature's types or colors in it, {} when
+## there is no such creature.
+func _like_its_host(state: GameState, src: GameObject, query: Dictionary) -> Dictionary:
+	var of := str(query.get("kin_of", query.get("not_kin_of", "HOST")))
+	var model: GameObject = src if of == "SELF" else state.objects.get(src.attached_to)
+	if model == null or model.zone != EngineEnums.ZoneId.BATTLEFIELD:
+		return {}
+	var out := query.duplicate()
+	if str(query.get("hue_of", "")) == "HOST":
+		var hues := Array(model.colors_now())
+		if hues.is_empty():
+			return {}
+		out.erase("hue_of")
+		out["any"] = hues.map(func(c: Variant) -> Dictionary: return {"color": str(c)})
+	if query.has("kin_of") or query.has("not_kin_of"):
+		var words: Array = ["*"] if every_type(state, model) else Array(Query._subtype_words(line_now(state, model))).filter(func(w: String) -> bool: return SubtypeDb.is_creature_type(w))
+		out.erase("kin_of")
+		out.erase("not_kin_of")
+		if query.has("not_kin_of"):
+			out["none"] = (out.get("none", []) as Array) + [{"kin": words}]
+		else:
+			out["kin"] = words
+	return out
 
 
 ## "This creature can't attack or block unless you control seven or more lands."
@@ -1067,18 +1401,48 @@ static func end_copy(o: GameObject) -> void:
 	if o.printed_def == o.marks["copy_revert"]:
 		o.printed_def = null
 	o.definition = o.marks["copy_revert"]
+	ZoneManager.Rooms.resettle(o)
 	o.marks.erase("copy_revert")
 	o.marks.erase("copy_until")
+	o.marks.erase("copy_lasts")
 
 
 ## Triggers that last "this turn" (eot) or "until your next turn" (`turn_of` begins their turn) are over.
-func end_watches(state: GameState, eot: bool, turn_of: int = -1) -> void:
+## What a permanent gained for good (PreconEffects.watch_while) goes with it, and works for whoever controls it.
+func settle_watches(state: GameState) -> void:
+	var gone := false
+	for w in state.watches:
+		if not (w as Dictionary).has("while_here"):
+			continue
+		var on: GameObject = state.objects.get(int(w["while_here"]))
+		var says: GameObject = state.objects.get(int(w["object_id"]))
+		if on == null or on.zone != EngineEnums.ZoneId.BATTLEFIELD or loses_abilities(state, on):
+			state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).emblem_ids.erase(int(w["object_id"]))
+			gone = true
+		elif says != null:
+			says.controller_id = on.controller_id
+			if not state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).emblem_ids.has(says.object_id):
+				state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).emblem_ids.append(says.object_id)
+				gone = true
+	state.watches = state.watches.filter(func(w: Variant) -> bool:
+		if not (w as Dictionary).has("while_here"):
+			return true
+		var on: GameObject = state.objects.get(int(w["while_here"]))
+		return on != null and on.zone == EngineEnums.ZoneId.BATTLEFIELD)
+	if gone:
+		forget_grants()
+
+
+func end_watches(state: GameState, eot: bool, turn_of: int = -1, combat: bool = false) -> void:
 	if state.watches.is_empty():
 		return
 	var still: Array = []
 	var bf: Zone = state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	for w in state.watches:
-		if (eot and bool(w.eot)) or (turn_of >= 0 and int(w.until_turn_of) == turn_of):
+		## ("until the end of defending player's next turn")
+		var after: Array = (w as Dictionary).get("after", [])
+		var over := eot and not after.is_empty() and state.active_player_id == int(after[0]) and int(state.players[int(after[0])].turns_taken) > int(after[1])
+		if over or (eot and bool(w.eot)) or (turn_of >= 0 and int(w.until_turn_of) == turn_of) or (combat and bool((w as Dictionary).get("combat", false))):
 			bf.emblem_ids.erase(int(w.object_id))
 		else:
 			still.append(w)
@@ -1098,7 +1462,7 @@ func clear_until_eot(state: GameState) -> void:
 	if bf != null:
 		for oid in bf.object_ids:
 			var o: GameObject = state.objects.get(oid)
-			if o != null and o.marks.has("copy_revert") and not o.marks.has("copy_until"):
+			if o != null and o.marks.has("copy_revert") and not o.marks.has("copy_until") and not o.marks.has("copy_lasts"):
 				end_copy(o)
 
 	var kept: Array = []
@@ -1124,9 +1488,58 @@ func _affects(state: GameState, fx: ContinuousEffect, obj: GameObject) -> bool:
 
 ## "Protection from the chosen color", "Protection from creatures of the chosen type": the keyword with what `src` chose in its place.
 ## "" while nothing is chosen.
+## "protection from each color that's not in your commander's color identity", "from each mana value among artifacts you control", "from each of the
+## exiled card's card types": what that is right now, "" for nothing.
+static func _protection_now(kw: String, src: GameObject) -> String:
+	var st: GameState = src.game.get_ref() as GameState if src != null and src.game != null else null
+	if st == null:
+		return ""
+	var from: Array = []
+	if kw.ends_with("identity"):
+		## (with no commander the quality isn't defined: protection from nothing)
+		var eng: Variant = st.engine.get_ref() if st.engine != null else null
+		if eng == null or st.players[src.controller_id].commander_ids.is_empty():
+			return ""
+		var mine: Array = eng.commander_identity(src.controller_id)
+		for hue in [["W", "white"], ["U", "blue"], ["B", "black"], ["R", "red"], ["G", "green"]]:
+			if not mine.has(hue[0]):
+				from.append(hue[1])
+	elif kw.ends_with("artifacts you control"):
+		for oid in st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+			var o: GameObject = st.objects.get(oid)
+			if o != null and o.controller_id == src.controller_id and not o.phased_out and Query._matches(o, src, {"type": "artifact"}):
+				var said := "mana value %d" % (o.definition as CardDefinition).cmc
+				if o.definition is CardDefinition and not from.has(said):
+					from.append(said)
+	else:
+		for p in st.players:
+			for xid in st.zones.get_zone(EngineEnums.ZoneId.EXILE, p.player_id).object_ids:
+				var gone: GameObject = st.objects.get(xid)
+				if gone == null or int(gone.marks.get("exiled_with", 0)) != src.object_id or not (gone.definition is CardDefinition):
+					continue
+				for kind in [["Artifact", "artifacts"], ["Battle", "battles"], ["Creature", "creatures"], ["Enchantment", "enchantments"], ["Instant", "instants"],
+						["Land", "lands"], ["Planeswalker", "planeswalkers"], ["Sorcery", "sorceries"]]:
+					if (gone.definition as CardDefinition).type_line.get_slice("—", 0).contains(kind[0]) and not from.has(kind[1]):
+						from.append(kind[1])
+	return "" if from.is_empty() else "Protection from " + " and from ".join(PackedStringArray(from))
+
+
 static func settled_keyword(kw: String, src: GameObject) -> String:
 	if not kw.contains(" the chosen "):
 		## ("can't attack you": the player who controls what says so)
+		## "~ has protection from each color among permanents you control."
+		if kw.ends_with("from each color among permanents you control"):
+			var hues := {}
+			var st: GameState = src.game.get_ref() as GameState if src != null and src.game != null else null
+			for oid in (st.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids if st != null else []):
+				var o: GameObject = st.objects.get(oid)
+				if o != null and o.controller_id == src.controller_id and not o.phased_out:
+					for h in (o.definition as CardDefinition).colors if o == src and o.definition is CardDefinition else o.colors_now():
+						hues[{"W": "white", "U": "blue", "B": "black", "R": "red", "G": "green"}.get(str(h), "")] = true
+			hues.erase("")
+			return "" if hues.is_empty() else "Protection from " + " and from ".join(PackedStringArray(hues.keys()))
+		if kw.contains(" from each ") and (kw.ends_with("commander's color identity") or kw.ends_with("among artifacts you control") or kw.ends_with("exiled card's card types")):
+			return _protection_now(kw, src)
 		return kw if src == null or not CombatWords.is_rule(kw) else CombatWords.settle(kw, src.controller_id, src)
 	if kw.contains("the chosen color"):
 		if src == null or src.chosen_color == "":
@@ -1135,6 +1548,16 @@ static func settled_keyword(kw: String, src: GameObject) -> String:
 		var hue := str(WORDS.get(src.chosen_color, src.chosen_color))
 		## ("can't be blocked by creatures of the chosen color")
 		return kw.replace("creatures of the chosen color", hue + " creatures").replace("the chosen color", hue)
+	if kw.ends_with("each mana value of the chosen quality"):
+		return "" if src == null or not src.marks.has("chosen_word") else "Protection from %s mana values" % str(src.marks["chosen_word"])
+	if kw.ends_with("each mana value other than the chosen number"):
+		return "" if src == null or not src.marks.has("chosen_number") else "Protection from mana values other than %d" % int(src.marks["chosen_number"])
+	if kw.ends_with("from the chosen card name"):
+		return "" if src == null or src.chosen_name == "" else "Protection from the name " + src.chosen_name
+	if kw.ends_with("from the chosen card type"):
+		return "" if src == null or src.chosen_type == "" else "Protection from " + ("sorceries" if src.chosen_type == "sorcery" else src.chosen_type + "s")
+	if kw.to_lower().ends_with("landwalk of the chosen type"):
+		return "" if src == null or src.chosen_type == "" else src.chosen_type + "walk"
 	if kw.contains("creatures of the chosen type"):
 		return "" if src == null or src.chosen_type == "" else kw.replace("creatures of the chosen type", src.chosen_type + " creatures")
 	return ""
@@ -1186,7 +1609,7 @@ func _with_subtypes(type_line: String, subtypes: PackedStringArray) -> String:
 ## Conditions a static ability can have (CR 611.3a "as long as ..."):
 ##   controls {query}, min n          you control at least n matching permanents
 ##   celebration n                    n or more nonland permanents entered under your control this turn
-##   opp_poison_min n                 an opponent has n or more poison counters (corrupted)
+##   opp_poison_min n                 an opponent has n or more poison counters (corrupted); poison_min n: you have
 ##   monarch true / false             you are (are not) the monarch
 var _measuring: bool = false
 
@@ -1211,18 +1634,35 @@ func condition_about(state: GameState, src: GameObject, cond: Dictionary, about:
 var event_ctx: Dictionary = {}
 
 
+## Whose ability asks, while a condition is about the event's object ("if it entered from your graveyard": yours, not its controller's).
+var _asked_by: GameObject = null
+
+
+## A condition about the object of the event, as the ability of `src` means it.
+func _of_event(state: GameState, src: GameObject, cond: Dictionary) -> bool:
+	if event_object == null:
+		return false
+	var was := _asked_by
+	_asked_by = src
+	var ok := condition_met(state, event_object, cond)
+	_asked_by = was
+	return ok
+
+
 func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 	if cond.is_empty():
 		return true
 	## Two conditions, both needed ("if you control an Urza's Mine and an Urza's Tower")
-	for part in cond.get("all", []):
+	for part in cond.get("all", []) + cond.get("every", []):
 		if not condition_met(state, src, part as Dictionary):
 			return false
+	if cond.get("some") is Array and not (cond["some"] as Array).any(func(part: Variant) -> bool: return condition_met(state, src, part as Dictionary)):
+		return false
 	## One of several is enough ("if you control a Desert or there is a Desert card in your graveyard")
 	if cond.get("any") is Array and not (cond["any"] as Array).any(func(part: Variant) -> bool: return condition_met(state, src, part as Dictionary)):
 		return false
 	## About the spell or permanent the trigger is about, not the source.
-	if cond.has("of_trigger") and (event_object == null or not condition_met(state, event_object, cond["of_trigger"] as Dictionary)):
+	if cond.has("of_trigger") and not _of_event(state, src, cond["of_trigger"] as Dictionary):
 		return false
 	## ("if it was attacking": the permanent that left, as it last was)
 	if cond.has("left_was"):
@@ -1237,7 +1677,7 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 		if hits < int(cond.get("n_min", 1)):
 			return false
 	## "if ~ entered this turn" / "as long as ~ is attacking": the permanent itself matches a query
-	if cond.has("self_is") and (src == null or not Query._matches(src, src, cond["self_is"] as Dictionary)):
+	if cond.has("self_is") and (src == null or not Query._matches(src, _asked_by if _asked_by != null else src, cond["self_is"] as Dictionary)):
 		return false
 	## "if ~ attacked or blocked this combat" / "... this turn"
 	if cond.has("fought"):
@@ -1248,18 +1688,33 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 	if cond.has("attacked_itself") and (src != null and src.attacked_turn == state.turn_number) != bool(cond["attacked_itself"]):
 		return false
 	## "if ~ was cast using teamwork": a choice made as it was cast (KeywordRules marks)
+	if cond.has("picked") and (src == null or not (src.marks.get("picked_words", []) as Array).has(str(cond["picked"]))):
+		return false
+	## "if ~ started the turn untapped"
+	if cond.has("began_untapped") and (src == null or not state.began_untapped.has(src.object_id)):
+		return false
 	if cond.has("mark") and (src == null or not src.marks.has(str(cond["mark"]))):
 		return false
 	## "if at least four mana was spent to cast it" / "if {W}{W} was spent to cast it" (GameObject.mana_spent, marks.spent_amounts)
 	if cond.has("spent_total_min") and (src == null or src.mana_spent < int(cond["spent_total_min"])):
 		return false
+	## "if {S} was spent to cast it" / "if {S} of any of that spell's colors was spent to cast it" (marks.spent_snow)
+	if cond.has("spent_snow"):
+		var cold: Dictionary = src.marks.get("spent_snow", {}) if src != null else {}
+		if str(cond["spent_snow"]) == "OWN_COLORS":
+			var hues: Array = snapshot(state, src).get("colors", []) if src != null else []
+			if not cold.keys().any(func(ck: Variant) -> bool: return hues.has(str(ck))):
+				return false
+		elif cold.is_empty():
+			return false
+
 	if cond.has("spent_each"):
 		var paid_with: Dictionary = src.marks.get("spent_amounts", {}) if src != null else {}
 		for sc0 in cond["spent_each"]:
 			if int(paid_with.get(str(sc0), 0)) < int((cond["spent_each"] as Dictionary)[sc0]):
 				return false
 	## "if that spell's mana value is 5 or greater" / "if that spell was kicked"
-	if cond.has("is") and (src == null or not Query._matches(src, src, cond["is"] as Dictionary)):
+	if cond.has("is") and (src == null or not Query._matches(src, _asked_by if _asked_by != null else src, cond["is"] as Dictionary)):
 		return false
 	if cond.has("was_kicked") and (src == null or src.kicked <= 0):
 		return false
@@ -1300,6 +1755,8 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 	if cond.has("celebration"):
 		if pid < 0 or pid >= state.players.size() or state.players[pid].nonland_entered_this_turn < int(cond["celebration"]):
 			return false
+	if cond.has("poison_min") and state.players[pid].poison < int(cond["poison_min"]):
+		return false
 	if cond.has("opp_poison_min"):
 		var hit := false
 		for p in state.players:
@@ -1326,6 +1783,14 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 		if not blocking:
 			return false
 	## Level up / station bands (CR 711, 721): the permanent's level or charge counters are within [min, max] (max -1 = no top).
+	if cond.has("chosen_word") and (src == null or str(src.marks.get("chosen_word", "")) != str(cond["chosen_word"])):
+		return false
+	## (the controller of what ~ is on had its rule ignored for this turn)
+	if cond.has("ignored"):
+		var let_go: Dictionary = src.marks.get("ignored", {}) if src != null else {}
+		var on: GameObject = state.objects.get(src.attached_to) if src != null else null
+		if (int(let_go.get("turn", -1)) == state.turn_number and on != null and on.controller_id == int(let_go.get("seat", -1))) != bool(cond["ignored"]):
+			return false
 	if src != null and cond.has("counter_band"):
 		var cb: Dictionary = cond["counter_band"]
 		var cn := int(src.counters.get(str(cb.get("name", "level")), 0))
@@ -1348,7 +1813,7 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 		if state.combat is CombatState:
 			var cs := state.combat as CombatState
 			for aid in cs.attacker_ids:
-				if int(cs.defenders.get(aid, cs.defending_player_id)) == pid:
+				if int(cs.defenders.get(aid, cs.defending_player_id)) == pid and not cs.attacked.has(aid):
 					hit = true
 		if hit != bool(cond["attacked_me"]):
 			return false
@@ -1369,6 +1834,7 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 				var dob: GameObject = state.objects.get(doid)
 				if dob == null or dob.controller_id != pid or not (dob.definition is CardDefinition) or dob.face_down:
 					continue
+				devotion += more_devotion(state, dob)
 				for sym in RegEx.create_from_string("\\{([^}]+)\\}").search_all((dob.definition as CardDefinition).mana_cost):
 					var parts := (sym as RegExMatch).get_string(1).split("/")
 					for c in colors:
@@ -1383,7 +1849,12 @@ func condition_met(state: GameState, src: GameObject, cond: Dictionary) -> bool:
 	if cond.has("amount"):
 		var amt_eng: Variant = state.engine.get_ref() if state.engine != null else null
 		var amt_n := int(amt_eng.amount_now(src, cond["amount"])) if amt_eng != null and src != null else 0
-		if amt_n < int(cond.get("n_min", 0)) or (cond.has("n_max") and amt_n > int(cond["n_max"])):
+		if (cond.has("n_min") and amt_n < int(cond["n_min"])) or (cond.has("n_max") and amt_n > int(cond["n_max"])):
+			return false
+	## (the same, as effects write it)
+	if cond.has("done") and src != null and state.engine != null and state.engine.get_ref() is RulesEngine:
+		var done_n := (state.engine.get_ref() as RulesEngine).amount_now(src, cond["done"])
+		if done_n < (state.engine.get_ref() as RulesEngine).amount_now(src, cond.get("min", 0 if cond.has("max") else 1)) or done_n > (state.engine.get_ref() as RulesEngine).amount_now(src, cond.get("max", 1000000)):
 			return false
 	if cond.has("x_min") and (src == null or src.x_paid < int(cond["x_min"])):
 		return false
@@ -1451,7 +1922,7 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 	## "if you've sacrificed an artifact this turn": the type lines of what the player sacrificed
 	if cond.has("sacrificed"):
 		var swant := str(cond["sacrificed"])
-		if pid < 0 or not state.players[pid].sacrificed_this_turn.any(func(tl) -> bool: return swant == "permanent" or str(tl).to_lower().contains(swant)):
+		if pid < 0 or not state.players[pid].sacrificed_this_turn.any(func(tl) -> bool: return swant == "permanent" or swant == "nontoken" and not str(tl).begins_with("Token ") or swant != "nontoken" and str(tl).to_lower().contains(swant)):
 			return false
 	if cond.has("opp_graveyard_min") or cond.has("opp_spells_min"):
 		var some_opp := false
@@ -1535,6 +2006,8 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 	if cond.has("self_counter") and (src == null or int(src.counters.get(str(cond["self_counter"]), 0)) <= 0):
 		return false
 	## "if it's the first combat phase of the turn" (CR 500.8: an additional combat phase is not the first one)
+	if cond.has("first_end_step") and state.end_steps_this_turn > 1:
+		return false
 	if cond.has("first_combat") and state.combats_this_turn > 1:
 		return false
 	var me: PlayerState = state.players[pid] if pid >= 0 and pid < state.players.size() else null
@@ -1565,9 +2038,14 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 		return false
 	if cond.has("paid_has") or cond.has("paid_lacks"):
 		var paid: Array = src.marks.get("paid_types", []) if src != null else []
+		## (sacrificed as the ability resolves, not as a cost: Minsc & Boo, Surtland Flinger)
+		var paid_eng: Variant = state.engine.get_ref() if state.engine != null else null
+		if paid_eng != null and paid_eng.amount_entry is StackEntry and (paid_eng.amount_entry as StackEntry).ctx.has("paid_types"):
+			paid = (paid_eng.amount_entry as StackEntry).ctx["paid_types"]
 		var hit := false
+		var paid_is := str(cond.get("paid_has", cond.get("paid_lacks", "")))
 		for tl in paid:
-			if str(tl).contains(str(cond.get("paid_has", cond.get("paid_lacks", "")))):
+			if str(tl).contains(paid_is) or (str(tl).contains(EVERY_TYPE) and SubtypeDb.is_creature_type(paid_is)):
 				hit = true
 		if cond.has("paid_has") and not hit:
 			return false
@@ -1631,7 +2109,7 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 		var cs := state.combat as CombatState
 		var at_me := false
 		for aid in cs.attacker_ids:
-			if int(cs.defenders.get(aid, cs.defending_player_id)) == pid:
+			if int(cs.defenders.get(aid, cs.defending_player_id)) == pid and not cs.attacked.has(aid):
 				at_me = true
 		if at_me == bool(cond["no_attacker_at_me"]):
 			return false
@@ -1804,7 +2282,17 @@ func _more_conditions(state: GameState, src: GameObject, pid: int, cond: Diction
 
 
 ## True when an effect makes `obj` lose all its abilities (Kenrith's Transformation, Imprisoned in the Moon).
+## "Cards in graveyards lose all abilities." (Yixlid Jailer): since when (its timestamp), or -1.
+func yards_mute(state: GameState) -> int:
+	var since := -1
+	for pair in RulesEngine.RuleWords.standing(state, "yards_mute"):
+		since = maxi(since, (pair[0] as GameObject).timestamp)
+	return since
+
+
 func loses_abilities(state: GameState, obj: GameObject) -> bool:
+	if state != null and obj != null and obj.zone == EngineEnums.ZoneId.GRAVEYARD:
+		return yards_mute(state) >= 0
 	if state == null or obj == null or obj.zone != EngineEnums.ZoneId.BATTLEFIELD:
 		return false
 	return silence(state, obj) != 0 or _statics_of(obj.definition as CardDefinition)["char"].any(func(s: Dictionary) -> bool:
@@ -1834,7 +2322,7 @@ func timed_loss(state: GameState, obj: GameObject) -> int:
 
 ## Statics on the battlefield that change `obj`'s characteristics (not just +N/+N or keywords).
 const CHAR_KEYS := ["add_chosen_subtype", "cda_pt", "lose_abilities", "set_type_line", "set_subtypes", "add_subtypes", "base_pt", "imprint_pt", "char_keywords", "lose_types",
-	"pt_mv", "land_set", "land_add", "card_set", "card_add", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set", "color_set", "color_add"]
+	"pt_mv", "pt_counters", "land_set", "land_add", "card_set", "card_add", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set", "color_set", "color_add"]
 
 
 ## The newest creature card exiled with an imprint ability of `obj` (Duplicant), or null.
@@ -1880,7 +2368,8 @@ func _tap_for_mana(mana: String) -> Ability:
 
 ## The trigger events ("ENTERS_BATTLEFIELD", "DIES" ...) the card has abilities for, as {on: true}: lets the trigger manager skip cards
 ## that can't possibly care about an event without building their full ability list.
-## A triggered ability of this card works while it's in the graveyard ("... return ~ from your graveyard to your hand", CR 113.6k).
+## A triggered ability of this card works somewhere other than the battlefield: in the graveyard ("... return ~ from your graveyard to your
+## hand", CR 113.6k), in exile or in the command zone.
 func graveyard_trigger(def: CardDefinition) -> bool:
 	return bool(_statics_of(def)["gy_trig"])
 

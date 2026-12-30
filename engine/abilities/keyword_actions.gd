@@ -15,8 +15,8 @@ const Holding = preload("res://engine/layers/holding.gd")
 
 const KINDS := ["MOVE_COUNTERS", "GRAFT_MOVE", "POISON", "MENTOR", "MOBILIZE", "FIREBEND", "INCREMENT", "EXPLOIT",
 	"BACKUP", "MARK", "PROVOKE", "AS_ENTERS", "CHAMPION", "STORM", "RIPPLE", "SOULBOND", "EQUIP_TOKEN", "TRIPLE_PT",
-	"EXCHANGE_CONTROL", "EXCHANGE_LIFE", "REGENERATE", "TRANSFORM", "FLIP", "DETAIN", "MONSTROSITY", "VOTE", "EXERT",
-	"VENTURE", "TAKE_INITIATIVE", "RING_TEMPTS", "VILLAINOUS_CHOICE", "TIME_TRAVEL", "FORAGE", "MANIFEST_DREAD",
+	"EXCHANGE_CONTROL", "EXCHANGE_LIFE", "REGENERATE", "TRANSFORM", "FLIP", "DETAIN", "MONSTROSITY", "EXERT",
+	"VENTURE", "TAKE_INITIATIVE", "RING_TEMPTS", "TIME_TRAVEL", "FORAGE", "MANIFEST_DREAD",
 	"ENDURE", "HARNESS", "AIRBEND", "EARTHBEND", "BLIGHT", "HEAL", "RECRUIT", "COPY_SPELL_N", "EPIC", "EPIC_COPY", "CIPHER",
 	"HAUNT", "MELD", "SECTOR_PICK", "PARADIGM_COPY", "BLITZ_DRAW", "OFFSPRING_COPY", "SQUAD_COPIES", "COUNTERS_X",
 	"SAC_SELF", "AWAKEN", "RECOVER", "AURA_SWAP", "PREPARE"]
@@ -39,16 +39,18 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			var ill := ex._value(engine, entry, source, p.get("n", 1))
 			for d in poisoned:
 				if int(d) >= 0 and int(d) < engine.state.players.size():
-					engine.state.players[int(d)].poison += maxi(0, ill)
+					engine.give_player_counters(int(d), "poison", ill, entry.controller_id)
 			engine.sba.check(engine)
 		"MENTOR":
 			_mentor(engine, source)
 		"MOBILIZE":
-			_mobilize(engine, entry, source, int(p.get("n", 1)))
+			_mobilize(engine, entry, source, ex._value(engine, entry, source, p.get("n", 1)))
 		"FIREBEND":
 			var pool: ManaPool = engine.mana.pool(entry.controller_id)
-			pool.r += int(p.get("n", 1))
-			engine.state.combat_mana[entry.controller_id] = int(engine.state.combat_mana.get(entry.controller_id, 0)) + int(p.get("n", 1))
+			var fire := maxi(0, ex._value(engine, entry, source, p.get("n", 1)))
+			pool.r += fire
+			engine.state.combat_mana[entry.controller_id] = int(engine.state.combat_mana.get(entry.controller_id, 0)) + fire
+			AbilityExecutor.HemEffects.NookEffects.bent(engine, entry.controller_id, "FIREBENDS")
 		"INCREMENT":
 			_increment(engine, entry, source)
 		"EXPLOIT":
@@ -81,6 +83,9 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"REGENERATE":
 			for o in ex._affected(engine, entry, source, fx):
 				(o as GameObject).regen_shields += 1
+				## ("When it regenerates this way, ...")
+				if fx.params.has("then") or (o as GameObject).marks.has("regen_then"):
+					AbilityExecutor.EdgeEffects.shield_with(o, entry, fx.params.get("then"))
 		"TRANSFORM":
 			for o2 in ex._affected(engine, entry, source, fx):
 				transform(engine, o2)
@@ -88,12 +93,14 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			for o9 in ex._affected(engine, entry, source, fx):
 				flip(engine, o9)
 		"DETAIN":
-			for o3 in ex._affected(engine, entry, source, fx):
-				(o3 as GameObject).detained_by = entry.controller_id
+			## CR 701.35a: until your next turn it can't attack or block, and its activated abilities can't be activated.
+			var held := AbilityEffect.new()
+			held.kind = &"PUMP"
+			held.params = p.merged({"power": 0, "toughness": 0, "keywords": ["Can't attack", "Can't block", "Can't activate abilities"], "duration": "UNTIL_YOUR_NEXT_TURN"}, true)
+			ex._apply(engine, entry, source, held)
 		"MONSTROSITY":
 			_monstrosity(engine, entry, source, ex, p)
-		"VOTE":
-			_vote(ex, engine, entry, p)
+
 		"EXERT":
 			## CR 701.43: it won't untap during its controller's next untap step ("frozen"); "whenever you exert a creature" triggers.
 			if source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD:
@@ -108,8 +115,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			take_initiative(engine, entry.controller_id)
 		"RING_TEMPTS":
 			_ring_tempts(ex, engine, entry)
-		"VILLAINOUS_CHOICE":
-			_villainous(ex, engine, entry, source, p)
+
 		"TIME_TRAVEL":
 			_time_travel(ex, engine, entry)
 		"FORAGE":
@@ -128,7 +134,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		"AIRBEND":
 			_airbend(ex, engine, entry, source, fx)
 		"EARTHBEND":
-			_earthbend(engine, entry, p)
+			_earthbend(engine, entry, p, ex._value(engine, entry, source, p.get("n", 1)))
 		"BLIGHT":
 			_blight(ex, engine, entry, p)
 		"HEAL":
@@ -261,6 +267,8 @@ static func _mentor(engine: RulesEngine, source: GameObject) -> void:
 			best = a
 	if best != null:
 		engine.add_counters(best, "+1/+1", 1)
+		## ("Whenever equipped creature mentors a creature": what's said about "that creature" is about the student)
+		engine.triggers._fire(engine, "MENTORS", source, source, engine.triggers._ctx_for(engine, best))
 
 
 ## Mobilize N (CR 702.181a): N 1/1 red Warriors tapped and attacking, sacrificed at the next end step.
@@ -268,13 +276,18 @@ static func _mobilize(engine: RulesEngine, entry: StackEntry, source: GameObject
 	if not (engine.state.combat is CombatState):
 		return
 	var cs := engine.state.combat as CombatState
-	var defender := int(cs.defenders.get(source.object_id, cs.defending_player_id)) if source != null else cs.defending_player_id
+	var made: Array = []
 	for _i in n:
 		var t := _token(engine, entry.controller_id, {"subtypes": ["Warrior"], "colors": ["R"], "p": "1", "t": "1"}, true)
 		if t != null:
-			t.sacrifice_at_end = true
-			cs.attacker_ids.append(t.object_id)
-			cs.defenders[t.object_id] = defender
+			made.append(t)
+	if not made.is_empty():
+		for also in engine.executor.more_tokens(engine, entry.controller_id, _def(made[0]), made.size()):
+			(also as GameObject).tapped = true
+			made.append(also)
+	for o in made:
+		(o as GameObject).sacrifice_at_end = true
+		cs.join((o as GameObject).object_id, source.object_id if source != null else 0)
 
 
 ## Increment (CR 702.191a): the spell cost more mana than this creature's power or toughness.
@@ -301,9 +314,12 @@ static func _exploit(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	var victim: GameObject = engine.state.objects.get(int(ans.value))
 	if victim == null:
 		return
+	var eaten := [engine.power_of(victim), engine.toughness_of(victim)]
 	engine.state.zones.sacrifice(victim.object_id)
+	if source != null:
+		source.marks["exploited"] = int(ans.value)
 	if source != null and engine.triggers != null:
-		engine.triggers.fire_object_event(engine, "EXPLOITS", source, {object_id = victim.object_id, player_id = pid, vs = victim})
+		engine.triggers.fire_object_event(engine, "EXPLOITS", source, {object_id = victim.object_id, player_id = pid, vs = victim, eaten_power = eaten[0], eaten_toughness = eaten[1]})
 
 
 ## Backup N (CR 702.165a): counters on the target; another creature also gets this card's abilities printed below
@@ -394,31 +410,36 @@ static func _as_enters(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 						break
 			_add(engine, source, "+1/+1", n * shown)
 		"devour":
-			var eaten := 0
-			var guard := 0
-			while guard < 20:
-				guard += 1
+			## (all of them are chosen before any is sacrificed, CR 702.82a)
+			var prey: Array = []
+			while prey.size() < 60:
 				var options: Array = []
 				## ("Devour artifact 1", "Devour Food 3": it eats those instead, CR 702.82c)
 				var food := str(p.get("type", "creature"))
 				for oid in _bf(engine):
 					var c: GameObject = engine.state.objects.get(oid)
-					if c != null and c.controller_id == pid and c.object_id != source.object_id \
+					if c != null and c.controller_id == pid and c.object_id != source.object_id and not prey.has(c.object_id) \
 							and Query._matches(c, source, {"subtype": "Food"} if food == "food" else {"type": food}):
 						options.append(ex._card_option(engine, c.object_id))
 				if options.is_empty():
 					break
-				var link := "devour_%d" % eaten
-				var a := ex._ask(engine, entry, pid, link, "Devour %d: sacrifice %s %s? (%d eaten)" % [n, "an" if food == "artifact" else "a", food, eaten], options, true)
+				var link := "devour_%d" % prey.size()
+				var a := ex._ask(engine, entry, pid, link, "Devour %d: sacrifice %s %s? (%d eaten)" % [n, "an" if food == "artifact" else "a", food, prey.size()], options, true)
 				if a.s == "paused":
 					return
 				if a.s != "picked":
 					break
-				var v: GameObject = engine.state.objects.get(int(a.value))
-				if v != null:
-					engine.state.zones.sacrifice(v.object_id)
+				prey.append(int(a.value))
+			var eaten := 0
+			for victim in prey:
+				var v: GameObject = engine.state.objects.get(int(victim))
+				var line := engine.layers.line_now(engine.state, v) if v != null else ""
+				if v != null and engine.state.zones.gave_up(v.object_id):
+					(entry.ctx.get_or_add("devoured", []) as Array).append(line)
 					eaten += 1
-			_add(engine, source, "+1/+1", n * eaten)
+			source.marks["devoured"] = entry.ctx.get("devoured", [])
+			## ("Devour X, where X is the number of creatures devoured this way")
+			_add(engine, source, "+1/+1", (eaten if bool(p.get("each", false)) else n) * eaten)
 		"sunburst":
 			var colors := source.colors_spent.size()
 			_add(engine, source, "+1/+1" if engine.is_creature_now(source) else "charge", colors)
@@ -464,6 +485,7 @@ static func _champion(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntr
 		var ids: Array = engine.state.exile_links.get(source.object_id, [])
 		ids.append(gone.object_id)
 		engine.state.exile_links[source.object_id] = ids
+		engine.triggers.fire_object_event(engine, "CHAMPIONED", source, {"partner": gone.object_id})
 
 
 # --- Copy keywords ----------------------------------------------------------------------------------
@@ -561,6 +583,7 @@ static func _equip_token(engine: RulesEngine, entry: StackEntry, source: GameObj
 	var t := _token(engine, entry.controller_id, p.get("spec", {}))
 	if t != null:
 		source.attached_to = t.object_id
+		engine.executor.more_tokens(engine, entry.controller_id, _def(t))
 
 
 # --- Keyword actions (CR 701) -------------------------------------------------------------------------
@@ -614,8 +637,13 @@ static func _exchange_life(engine: RulesEngine, entry: StackEntry, p: Dictionary
 		return
 	var me := entry.controller_id
 	var l := engine.state.players[me].life
+	## (when either can't gain or lose what it takes, neither changes: CR 119.7, 119.8)
+	var up := me if engine.state.players[other].life > l else other
+	if engine.executor.life_gain_blocked(engine, up) or engine.player_held(other if up == me else me, "less life"):
+		return
 	engine.state.players[me].life = engine.state.players[other].life
 	engine.state.players[other].life = l
+	entry.ctx["swap_lost"] = maxi(0, l - engine.state.players[me].life)
 	engine.sba.check(engine)
 
 
@@ -652,6 +680,7 @@ static func transform(engine: RulesEngine, obj: GameObject) -> void:
 		obj.definition = d.back_face
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, obj.controller_id, {object_id = obj.object_id, transformed = true})
 	## "When this creature enters or transforms into ~" (CR 701.28): the face it became triggers.
+	engine.kw.does_at_once(obj, "TRANSFORMED")
 	if engine.triggers != null:
 		engine.triggers.fire_object_event(engine, "TRANSFORMED", obj, {object_id = obj.object_id, player_id = obj.controller_id})
 
@@ -665,27 +694,6 @@ static func _monstrosity(engine: RulesEngine, entry: StackEntry, source: GameObj
 	source.marks["monstrous"] = true
 	if engine.triggers != null:
 		engine.triggers.fire_object_event(engine, "BECOMES_MONSTROUS", source, {object_id = source.object_id, player_id = source.controller_id, x = n})
-
-
-## Vote (CR 701.38): each player, starting with you, votes for one of the options. The tally goes in ctx.votes.
-static func _vote(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, p: Dictionary) -> void:
-	var options: Array = []
-	for o in p.get("options", []):
-		options.append({"value": str(o), "label": str(o).capitalize()})
-	if options.is_empty():
-		return
-	var tally := {}
-	var n := engine.state.players.size()
-	for i in n:
-		var pid := (entry.controller_id + i) % n
-		if engine.state.players[pid].lost:
-			continue
-		var ans := ex._ask(engine, entry, pid, "vote_%d" % pid, "Vote:", options)
-		if ans.s == "paused":
-			return
-		var v := str(ans.value) if ans.s == "picked" else str(options[0 if pid == entry.controller_id else options.size() - 1].value)
-		tally[v] = int(tally.get(v, 0)) + 1
-	entry.ctx["votes"] = tally
 
 
 ## Venture into the dungeon (CR 701.49) and the initiative's Undercity (CR 725).
@@ -736,6 +744,10 @@ const FIRST_ROOM := {"Lost Mine of Phandelver": "Cave Entrance", "Dungeon of the
 static func venture(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, forced: String = "") -> void:
 	var pid := entry.controller_id
 	var ps: PlayerState = engine.state.players[pid]
+	## "Each opponent can't venture into the dungeon more than once each turn."
+	if int(ps.turn_facts.get("ventured", 0)) > 0 and AbilityExecutor.DiceEffects.RuleWords.standing(engine.state, "venture_once").any(func(pair: Array) -> bool:
+			return (pair[0] as GameObject).controller_id != pid):
+		return
 	if ps.dungeon == "":
 		var dname := forced
 		if dname == "":
@@ -767,7 +779,10 @@ static func venture(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 			if a2.s == "picked":
 				pick = str(a2.value)
 		ps.dungeon_room = pick
-	_room_ability(engine, pid, ps.dungeon, ps.dungeon_room)
+	engine.note_fact(pid, "ventured")
+	## "Room abilities of dungeons you own trigger an additional time."
+	for _i in 1 + AbilityExecutor.DiceEffects._mine(engine, pid, "rooms_more").size():
+		_room_ability(engine, pid, ps.dungeon, ps.dungeon_room)
 
 
 static func complete(engine: RulesEngine, ps: PlayerState) -> void:
@@ -846,38 +861,19 @@ static func _ring_tempts(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 		engine.state.players[pid].ring_level += 1
 		entry.choices["ring_done"] = true
 	if options.is_empty():
+		## (it tempts you all the same, CR 701.54d)
+		engine.triggers.fire_player_event(engine, "RING_TEMPTS", pid)
 		return
 	var ans := ex._ask(engine, entry, pid, "ring_bearer", "The Ring tempts you: choose your Ring-bearer.", options)
 	if ans.s == "paused":
 		return
 	engine.state.players[pid].ring_bearer = int(ans.value) if ans.s == "picked" else best
 	if engine.triggers != null:
-		engine.triggers.fire_player_event(engine, "RING_TEMPTS", pid)
+		RulesEngine.Events.did(engine, pid, "ring_bearer", {"objs": [engine.state.objects.get(engine.state.players[pid].ring_bearer)]})
+		engine.triggers.fire_player_event(engine, "RING_TEMPTS", pid, {"ring_chosen": engine.state.players[pid].ring_bearer})
 
 
 ## A villainous choice (CR 701.55): the chosen player picks one of two options, then it happens.
-static func _villainous(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:
-	var a: Array = p.get("a", [])
-	var b: Array = p.get("b", [])
-	var who := entry.controller_id
-	for pl in engine.state.players:
-		if pl.player_id != entry.controller_id and not pl.lost:
-			who = pl.player_id
-			break
-	var ans := ex._ask(engine, entry, who, "villain", "Face a villainous choice:",
-		[{"value": "a", "label": str(p.get("a_text", "Option A"))}, {"value": "b", "label": str(p.get("b_text", "Option B"))}])
-	if ans.s == "paused":
-		return
-	var pick := str(ans.value) if ans.s == "picked" else "a"
-	var saved_ctrl := entry.controller_id
-	for raw in (a if pick == "a" else b):
-		var f := AbilityEffect.new()
-		f.kind = StringName(str((raw as Dictionary).get("kind", "")))
-		f.params = ((raw as Dictionary).get("params", {}) as Dictionary).duplicate(true)
-		ex._apply(engine, entry, source, f)
-	entry.controller_id = saved_ctrl
-
-
 ## Time travel (CR 701.56): for each chosen permanent or suspended card with time counters, add or remove one.
 static func _time_travel(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry) -> void:
 	var pid := entry.controller_id
@@ -898,8 +894,10 @@ static func _time_travel(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 			[{"value": -1, "label": "Remove one"}, {"value": 1, "label": "Add one"}, {"value": 0, "label": "Leave it"}])
 		if ans.s == "paused":
 			return
-		var d := int(ans.value) if ans.s == "picked" else -1
-		obj.counters["time"] = maxi(0, int(obj.counters.get("time", 0)) + d)
+		entry.ctx["tt_do_%d" % obj.object_id] = int(ans.value) if ans.s == "picked" else -1
+	## (once all of them are chosen: a suspended card with none left is played, CR 702.62a)
+	for o3 in objs:
+		AbilityExecutor.SpareEffects.tick(ex, engine, o3, int(entry.ctx["tt_do_%d" % (o3 as GameObject).object_id]))
 
 
 ## Forage (CR 701.61): exile three cards from your graveyard or sacrifice a Food. ctx.foraged says if it happened.
@@ -933,25 +931,28 @@ static func _forage(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry)
 
 
 ## Manifest dread (CR 701.62): look at the top two, manifest one, the other goes to the graveyard.
-static func _manifest_dread(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry) -> void:
+## Gives the id of the new face-down creature, 0 when there's none and -1 while the choice is open.
+static func _manifest_dread(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, link: String = "dread") -> int:
 	var pid := entry.controller_id
 	var lib: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, pid)
 	if lib == null or lib.object_ids.is_empty():
-		return
+		return 0
 	var top: Array = lib.object_ids.slice(0, mini(2, lib.object_ids.size()))
 	var keep := int(top[0])
 	if top.size() > 1:
 		var options: Array = []
 		for t in top:
 			options.append(ex._card_option(engine, int(t)))
-		var ans := ex._ask(engine, entry, pid, "dread", "Manifest dread: which card becomes a face-down 2/2?", options)
+		var ans := ex._ask(engine, entry, pid, link, "Manifest dread: which card becomes a face-down 2/2?", options)
 		if ans.s == "paused":
-			return
+			return -1
 		if ans.s == "picked":
 			keep = int(ans.value)
+	var binned := 0
 	for t2 in top:
 		if int(t2) != keep:
-			engine.state.zones.move(int(t2), EngineEnums.ZoneId.GRAVEYARD, pid)
+			var gone: GameObject = engine.state.zones.move(int(t2), EngineEnums.ZoneId.GRAVEYARD, pid)
+			binned = gone.object_id if gone != null and gone.zone == EngineEnums.ZoneId.GRAVEYARD else 0
 	lib.object_ids.erase(keep)
 	lib.object_ids.push_front(keep)
 	engine.state.entering_face_down = true
@@ -962,7 +963,8 @@ static func _manifest_dread(ex: AbilityExecutor, engine: RulesEngine, entry: Sta
 		m.face_down = true
 		m.cast_mode = "manifest"
 	if engine.triggers != null:
-		engine.triggers.fire_player_event(engine, "MANIFEST_DREAD", pid)
+		engine.triggers.fire_player_event(engine, "MANIFEST_DREAD", pid, {"binned": binned})
+	return m.object_id if m != null else 0
 
 
 ## Endure N (CR 701.63): N +1/+1 counters on it, or an N/N white Spirit token.
@@ -970,6 +972,9 @@ static func _endure(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 	var n := ex._value(engine, entry, source, p.get("n", 1))
 	if n <= 0:
 		return
+	## ("Whenever another nontoken creature you control enters, it endures X")
+	if bool(p.get("trigger_object", false)):
+		source = engine.state.objects.get(int(entry.ctx.get("object_id", 0)))
 	var on_it := source != null and source.zone == EngineEnums.ZoneId.BATTLEFIELD
 	var pick := "counters" if on_it else "spirit"
 	if on_it:
@@ -982,23 +987,31 @@ static func _endure(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 	if pick == "counters":
 		_add(engine, source, "+1/+1", n)
 	else:
-		_token(engine, entry.controller_id, {"subtypes": ["Spirit"], "colors": ["W"], "p": str(n), "t": str(n)})
+		var spirit := _token(engine, entry.controller_id, {"subtypes": ["Spirit"], "colors": ["W"], "p": str(n), "t": str(n)})
+		if spirit != null:
+			ex.more_tokens(engine, entry.controller_id, _def(spirit))
 
 
 ## Airbend (CR 701.65): exile it; its owner may cast it for {2} for as long as it stays exiled.
 static func _airbend(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
-	for o in ex._affected(engine, entry, source, fx):
+	## ("target creature or spell": a spell leaves the stack for exile, CR 701.65)
+	var slot := int(fx.params.get("target", -1))
+	var spell: StackEntry = AbilityExecutor.StackEffects.on_stack(engine, int(entry.targets[slot])) if slot >= 0 and slot < entry.targets.size() else null
+	var hit: GameObject = engine.state.objects.get(spell.object_id) if spell != null else null
+	if spell != null:
+		(engine.state.stack as MagicStack).remove_by_stack_id(spell.stack_id)
+	for o in ([hit] if hit != null else ([] if spell != null else ex._affected(engine, entry, source, fx))):
 		var obj: GameObject = o
 		var gone: GameObject = engine.state.zones.move(obj.object_id, EngineEnums.ZoneId.EXILE, obj.owner_id)
-		if gone != null and not obj.is_token:
+		if gone != null and not obj.is_token and not obj.spell_copy:
 			gone.exile_cast = "airbend"
 	if engine.triggers != null:
-		engine.triggers.fire_player_event(engine, "AIRBENDS", entry.controller_id)
+		AbilityExecutor.HemEffects.NookEffects.bent(engine, entry.controller_id, "AIRBENDS")
 
 
 ## Earthbend N (CR 701.66): target land you control becomes a 0/0 haste land creature with N +1/+1 counters; when it
 ## dies or is exiled it comes back tapped.
-static func _earthbend(engine: RulesEngine, entry: StackEntry, p: Dictionary) -> void:
+static func _earthbend(engine: RulesEngine, entry: StackEntry, p: Dictionary, many: int) -> void:
 	var land := _target_obj(engine, entry, int(p.get("target", 0)))
 	if land == null:
 		return
@@ -1014,10 +1027,10 @@ static func _earthbend(engine: RulesEngine, entry: StackEntry, p: Dictionary) ->
 	eff.timestamp = engine.state.next_timestamp
 	engine.state.next_timestamp += 1
 	engine.state.effects.append(eff)
-	engine.add_counters(land, "+1/+1", int(p.get("n", 1)))
+	engine.add_counters(land, "+1/+1", maxi(0, many))
 	engine.state.earthbent.append(land.object_id)
 	if engine.triggers != null:
-		engine.triggers.fire_player_event(engine, "EARTHBENDS", entry.controller_id)
+		AbilityExecutor.HemEffects.NookEffects.bent(engine, entry.controller_id, "EARTHBENDS")
 
 
 ## Awaken N (CR 702.113a): a land you control gets N +1/+1 counters and becomes a 0/0 Elemental creature with
@@ -1037,7 +1050,7 @@ static func _awaken(engine: RulesEngine, entry: StackEntry, n: int) -> void:
 	var tmp := StackEntry.new()
 	tmp.controller_id = entry.controller_id
 	tmp.targets = [pick.object_id]
-	_earthbend(engine, tmp, {"target": 0, "n": n})
+	_earthbend(engine, tmp, {"target": 0}, n)
 
 
 ## Blight N (CR 701.68): N -1/-1 counters on a creature you control.
@@ -1057,8 +1070,8 @@ static func _blight(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 		return
 	var tgt: GameObject = engine.state.objects.get(int(ans.value)) if ans.s == "picked" else weakest
 	if tgt != null:
-		engine.add_counters(tgt, "-1/-1", int(p.get("n", 1)))
 		entry.ctx["blighted"] = tgt.object_id
+		engine.add_counters(tgt, "-1/-1", int(p.get("n", 1)))
 		engine.sba.check(engine)
 
 
@@ -1081,7 +1094,9 @@ static func _recruit(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	var d := _def(engine.state.objects.get(pick))
 	engine.discard_card(pid, pick)
 	if d != null and not d.is_land():
-		_token(engine, pid, {"subtypes": ["Human", "Soldier"], "colors": ["W"], "p": "1", "t": "1"})
+		var soldier := _token(engine, pid, {"subtypes": ["Human", "Soldier"], "colors": ["W"], "p": "1", "t": "1"})
+		if soldier != null:
+			ex.more_tokens(engine, pid, _def(soldier))
 
 
 # --- Cipher, haunt, meld, sectors, paradigm, copies -----------------------------------------------------
@@ -1163,6 +1178,10 @@ static func _meld(engine: RulesEngine, entry: StackEntry, source: GameObject, p:
 	var m: GameObject = engine.state.zones.create(entry.controller_id, EngineEnums.ZoneId.BATTLEFIELD, {definition = melded, controller_id = entry.controller_id})
 	if m != null:
 		engine.state.log.append(EngineEnums.EventType.ZONE_CHANGE, entry.controller_id, {from_id = 0, to_id = m.object_id, from_zone = -1, to_zone = EngineEnums.ZoneId.BATTLEFIELD, linked_from = 0})
+		## ("It enters tapped and attacking.", CR 508.4)
+		if bool(p.get("attacking", false)):
+			m.tapped = true
+			AbilityExecutor.PileEffects.join_attack(engine, source, m)
 
 
 ## Space sculptor (CR 702.158c): each creature without a sector gets one, chosen by its controller.
@@ -1183,7 +1202,7 @@ static func _sector_pick(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 			elif str(p.act) == "destroy":
 				engine.destroy_permanent(o)
 			elif str(p.act) == "same_sector_blocks":
-				o.marks["blocked only by its sector"] = true
+				o.marks["blocked only by its sector"] = engine.state.turn_number
 		return
 	for oid2 in _bf(engine):
 		var c: GameObject = engine.state.objects.get(oid2)
@@ -1243,6 +1262,19 @@ static func _recover(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 	if source == null or source.zone != EngineEnums.ZoneId.GRAVEYARD:
 		return
 	var pid := source.owner_id
+	## ("Recover—Pay half your life, rounded up.")
+	if str(p.get("cost", "")) == "half life":
+		var half := ceili(engine.state.players[pid].life / 2.0)
+		if half > 0 and engine.state.players[pid].can_pay(half) and not engine.cant_pay_with("life"):
+			var bid := ex._ask_yes_no(engine, entry, pid, "recover", "Recover: pay %d life to return %s to your hand? If you don't, it is exiled." % [half, ex._name_of(engine, source.object_id)])
+			if bid.s == "paused":
+				return
+			if bool(bid.get("value", false)) if bid.s != "auto" else engine.state.players[pid].life > 20:
+				engine.pay_life(pid, half)
+				engine.state.zones.move(source.object_id, EngineEnums.ZoneId.HAND, pid)
+				return
+		engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, pid)
+		return
 	var cost := ManaCost.parse(str(p.get("cost", "")))
 	if engine.can_afford(pid, cost):
 		var ans := ex._ask_yes_no(engine, entry, pid, "recover", "Recover: pay %s to return %s to your hand? If you don't, it is exiled." % [str(p.get("cost", "")), ex._name_of(engine, source.object_id)], [source.object_id])

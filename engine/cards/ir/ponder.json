@@ -5,14 +5,14 @@
       "ability_id": "ponder_draw",
       "kind": "SPELL",
       "costs": [{ "kind": "MANA", "mana": "{U}" }],
-      "effects": [{ "kind": "DRAW", "params": { "n": 1 } }],
-      "text": "Draw a card."
-    },
-    {
-      "ability_id": "ponder_look",
-      "kind": "SPELL",
-      "unparsed": true,
-      "text": "Look at the top three cards of your library, then put them back in any order. You may shuffle."
+      "targets": [],
+      "effects": [
+        { "kind": "REORDER_TOP", "params": { "n": 3 } },
+        { "kind": "MAY", "params": { "link": "may_1", "prompt": "Shuffle?", "people_only": true, "bot_declines": true } },
+        { "kind": "SHUFFLE", "params": { "if_link": "may_1" } },
+        { "kind": "DRAW", "params": { "n": 1 } }
+      ],
+      "text": "Look at the top three cards of your library, then put them back in any order. You may shuffle. Draw a card."
     }
   ]
 }

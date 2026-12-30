@@ -139,6 +139,8 @@ func definition_for(token_id: String) -> CardDefinition:
 				"restrictions": [],
 				"text": d.oracle_text,
 			}])
+			## (a double-faced token, so "transform target Incubator token" turns it over too, CR 111.10i)
+			d.back_face = definition_for(PHYREXIAN_0_0)
 			return d
 		PHYREXIAN_0_0:
 			d.name = "Phyrexian"
@@ -168,6 +170,15 @@ func definition_for(token_id: String) -> CardDefinition:
 				d.name = str(row[0])
 				d.type_line = str(row[1])
 				d.oracle_text = str(row[2])
+				if row.size() > 3:
+					var more: Dictionary = row[3]
+					d.mana_cost = str(more.get("cost", ""))
+					d.cmc = ManaCost.parse(d.mana_cost).cmc()
+					d.power = str(more.get("p", ""))
+					d.toughness = str(more.get("t", ""))
+					d.colors = PackedStringArray(more.get("colors", []))
+					d.color_identity = d.colors
+					d.keywords = PackedStringArray(more.get("keywords", []))
 				d.abilities = OracleIr.translate_permanent(d)
 				return d
 			return null
@@ -179,6 +190,21 @@ const TEXT_TOKENS := {
 	"mutagen": ["Mutagen", "Token Artifact — Mutagen", "{1}, {T}, Sacrifice this token: Put a +1/+1 counter on target creature. Activate only as a sorcery."],
 	"gold": ["Gold", "Token Artifact — Gold", "Sacrifice this artifact: Add one mana of any color."],
 	"shard": ["Shard", "Token Enchantment — Shard", "{2}, Sacrifice this enchantment: Scry 1, then draw a card."],
+	"vibranium": ["Vibranium", "Token Artifact — Vibranium", "Indestructible\n{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.", {"keywords": ["Indestructible"]}],
+	"heartwood": ["Heartwood", "Token Artifact — Heartwood", "{T}: Add {R} or {G}.", {"colors": ["R", "G"]}],
+	"walker": ["Walker", "Token Creature — Zombie", "", {"p": "2", "t": "2", "colors": ["B"]}],
+	## Tokens called after a card (CR 111.11): they have what that card has.
+	"tarmogoyf": ["Tarmogoyf", "Token Creature — Lhurgoyf", "Tarmogoyf's power is equal to the number of card types among cards in all graveyards and its toughness is equal to that number plus 1.",
+		{"cost": "{1}{G}", "p": "*", "t": "1+*", "colors": ["G"]}],
+	"akroma, angel of wrath": ["Akroma, Angel of Wrath", "Token Legendary Creature — Angel", "Flying, first strike, vigilance, trample, haste, protection from black and from red",
+		{"cost": "{5}{W}{W}{W}", "p": "6", "t": "6", "colors": ["W"], "keywords": ["Flying", "First strike", "Vigilance", "Trample", "Haste", "Protection"]}],
+	"mutavault": ["Mutavault", "Token Land", "{T}: Add {C}.\n{1}: This land becomes a 2/2 creature with all creature types until end of turn. It's still a land."],
+	"black lotus": ["Black Lotus", "Token Artifact", "{T}, Sacrifice this artifact: Add three mana of any one color.", {"cost": "{0}"}],
+	"giant badger": ["Giant Badger", "Token Creature — Badger", "Whenever this creature blocks, it gets +2/+2 until end of turn.", {"cost": "{1}{G}{G}", "p": "2", "t": "2", "colors": ["G"]}],
+	"lord of the pit": ["Lord of the Pit", "Token Creature — Demon", "Flying, trample\nAt the beginning of your upkeep, sacrifice a creature other than this creature. If you can't, this creature deals 7 damage to you.",
+		{"cost": "{4}{B}{B}{B}", "p": "7", "t": "7", "colors": ["B"], "keywords": ["Flying", "Trample"]}],
+	"gingerbrute": ["Gingerbrute", "Token Artifact Creature — Food Golem", "Haste\n{1}: This creature can't be blocked this turn except by creatures with haste.\n{2}, {T}, Sacrifice this creature: You gain 3 life.",
+		{"cost": "{1}", "p": "1", "t": "1", "keywords": ["Haste"]}],
 	## Role tokens (CR 111.10, 303.7): Auras; a player keeps only the newest one they control on a permanent (SbaManager._check_roles).
 	"cursed_role": ["Cursed Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature has base power and toughness 1/1."],
 	"monster_role": ["Monster Role", "Token Enchantment — Aura Role", "Enchant creature\nEnchanted creature gets +1/+1 and has trample."],
@@ -203,6 +229,9 @@ func from_spec(spec: Dictionary) -> CardDefinition:
 		d.type_line = str(spec["type_line"])
 		if d.name == "":
 			d.name = "Token"
+	if spec.has("cost"):
+		d.mana_cost = str(spec["cost"])
+		d.cmc = ManaCost.parse(d.mana_cost).cmc()
 	d.power = str(spec.get("p", "0"))
 	d.toughness = str(spec.get("t", "0"))
 	for c in spec.get("colors", []):

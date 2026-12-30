@@ -67,7 +67,7 @@ static func _show(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			entry.ctx["shown_owner"] = pid
 			var mine: Array = []
 			if from != LIBRARY:
-				var bag: Array = Array(lib.object_ids)
+				var bag: Array = Array(lib.object_ids).duplicate()
 				engine.state.rng.shuffle(bag)
 				mine = bag.slice(0, maxi(0, ex._value(engine, entry, source, fx.params.get("n", 1))))
 			elif fx.params.has("until"):
@@ -97,6 +97,7 @@ static func _show(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			entry.ctx["tally_" + str(fx.params["tally"])] = ids.map(func(o: Variant) -> GameObject: return engine.state.objects[int(o)])
 		if fx.params.has("found"):
 			entry.ctx["tally_" + str(fx.params["found"])] = found.map(func(o: Variant) -> GameObject: return engine.state.objects[int(o)])
+			entry.choices[str(fx.params["found"])] = not found.is_empty()
 	## (looked at, and nothing after this lets them see the cards: they see them now)
 	if bool(fx.params.get("reveal", false)) or not engine.interactive_seats.has(me) or _seen_later(entry):
 		return
@@ -189,6 +190,9 @@ static func _chooser(engine: RulesEngine, entry: StackEntry, by: String, there: 
 			for p in engine.state.players:
 				if p.player_id != entry.controller_id and not p.lost:
 					return p.player_id
+	if by.begins_with("TARGET_") and int(by.substr(7)) < entry.targets.size():
+		var seat := TargetingManager.decode_player(int(entry.targets[int(by.substr(7))]))
+		return seat if seat >= 0 else entry.controller_id
 	return entry.controller_id
 
 
@@ -284,6 +288,8 @@ static func _choose(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 	var p := fx.params
 	var picked: Array = []
 	var to := str(p.get("to", "HAND"))
+	## (a bot exiles the best one when that's the one it may cast or play after)
+	var good := "HAND" if to == "EXILE" and entry.effects.slice(entry.cursor + 1).any(func(x: Variant) -> bool: return x is AbilityEffect and str((x as AbilityEffect).kind) in ["CAST_EXILED", "PERMIT"]) else to
 	var k := 0
 	for raw in p["pick"]:
 		k += 1
@@ -309,7 +315,8 @@ static func _choose(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 			var used := 0
 			for o in mine:
 				used += _mv(o)
-			var open: Array = fits.filter(func(o: GameObject) -> bool: return not mine.has(o) and not picked.has(o) and used + _mv(o) <= worth)
+			var open: Array = fits.filter(func(o: GameObject) -> bool: return not mine.has(o) and not picked.has(o) and used + _mv(o) <= worth \
+				and (str(want.get("unlike", "")) != "power" or not mine.any(func(m: GameObject) -> bool: return engine.power_of(m) == engine.power_of(o))))
 			if open.is_empty():
 				break
 			if not optional and open.size() == 1 and mine.size() + 1 >= mini(most, fits.size()) and fits.size() == there.size():
@@ -327,7 +334,7 @@ static func _choose(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 					break
 				mine.append(one)
 			elif ans.s == "auto":
-				var best := _best(ex, engine, pid, open, to)
+				var best := _best(ex, engine, pid, open, good)
 				if best == null:
 					if optional:
 						break
@@ -466,6 +473,7 @@ static func _move(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		if p.has("pick") or str(p.get("cards", "LEFT")) != "LEFT":
 			entry.ctx["last_moved"] = now.object_id
 		if to == "BATTLEFIELD":
+			(entry.ctx.get_or_add("landed_ids", []) as Array).append(now.object_id)
 			if str(p.get("face_down", "")) != "":
 				now.face_down = true
 				now.cast_mode = str(p["face_down"])
@@ -490,5 +498,4 @@ static func join_attack(engine: RulesEngine, source: GameObject, obj: GameObject
 	if not (engine.state.combat is CombatState) or not engine.is_creature_now(obj):
 		return
 	var cs := engine.state.combat as CombatState
-	cs.attacker_ids.append(obj.object_id)
-	cs.defenders[obj.object_id] = int(cs.defenders[source.object_id]) if source != null and cs.defenders.has(source.object_id) else cs.defending_player_id
+	cs.join(obj.object_id, source.object_id if source != null else 0)

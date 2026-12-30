@@ -18,12 +18,20 @@ var amount_fn: Callable = Callable()
 var shuffle_fn: Callable = Callable()
 ## RulesEngine.can_be_sacrificed(obj): "~ can't be sacrificed."
 var sacrifice_fn: Callable = Callable()
+## Whether a token can't be exiled by what's resolving now (RulesEngine.kept_token).
+var keeps_fn: Callable = Callable()
+## RulesEngine.enters_as(obj): the permanent it enters as a copy of whether its controller likes it or not, or null.
+var enter_as_fn: Callable = Callable()
+## (whether a condition holds for a permanent: RulesEngine.condition_now)
+var cond_fn: Callable = Callable()
 ## RulesEngine.can_untap(obj): "~ can't become untapped."
 var untap_fn: Callable = Callable()
 
 const AttachEffects := preload("res://engine/abilities/attach_effects.gd")
 const RuleWords := preload("res://engine/cards/rule_words.gd")
 const InsteadRules := preload("res://engine/replacement/instead_rules.gd")
+const Rooms := preload("res://engine/keywords/rooms.gd")
+const Fair := preload("res://engine/keywords/fair.gd")
 
 
 static func is_shared(zone_id: int) -> bool:
@@ -67,8 +75,23 @@ func create(owner_id: int, zone_id: int, opts: Dictionary = {}) -> GameObject:
 		return null
 	if owner_id < 0 or owner_id >= gs.players.size():
 		return null
+	## "Each token that would be created under an opponent's control this turn is created under your control instead." (Crafty Cutpurse)
+	if bool(opts.get("is_token", false)) and zone_id == EngineEnums.ZoneId.BATTLEFIELD and gs.token_thief.size() == 2 \
+			and int(gs.token_thief[0]) == gs.turn_number and int(opts.get("controller_id", owner_id)) != int(gs.token_thief[1]):
+		owner_id = int(gs.token_thief[1])
+		opts["controller_id"] = owner_id
+	if bool(opts.get("is_token", false)) and zone_id == EngineEnums.ZoneId.BATTLEFIELD and not bool(opts.get("as_is", false)) and opts.get("definition") is CardDefinition \
+			and gs.engine != null and gs.engine.get_ref() is RulesEngine:
+		## "you may instead create that many tokens that are copies of equipped creature" (SwiftEffects.swap_tokens asked)
+		if gs.token_swap.get(int(opts.get("controller_id", owner_id))) is CardDefinition:
+			opts["definition"] = (gs.token_swap[int(opts.get("controller_id", owner_id))] as CardDefinition).copy_def()
+		opts["definition"] = (gs.engine.get_ref() as RulesEngine).tokens_become(int(opts.get("controller_id", owner_id)), opts["definition"])
 	var zone := get_zone(zone_id, owner_id)
 	if zone == null:
+		return null
+	## "Until end of turn, if a creature would enter and it wasn't cast, exile it instead.": a token ceases to exist in exile
+	if zone_id == EngineEnums.ZoneId.BATTLEFIELD and gs.uncast_exiled_turn == gs.turn_number and bool(opts.get("is_token", false)) \
+			and opts.get("definition") is CardDefinition and (opts["definition"] as CardDefinition).is_creature():
 		return null
 	var obj := GameObject.new()
 	obj.object_id = gs.next_object_id
@@ -105,6 +128,9 @@ func create(owner_id: int, zone_id: int, opts: Dictionary = {}) -> GameObject:
 	_add_commander_id(obj)
 	if zone_id == EngineEnums.ZoneId.BATTLEFIELD:
 		_on_enter(gs, obj)
+		## (a token that's a copy of an Aura: its controller says what it goes on, CR 303.4f)
+		if obj.is_token:
+			AttachEffects.entered(gs, obj)
 	return obj
 
 
@@ -115,17 +141,27 @@ func _on_enter(gs: GameState, obj: GameObject) -> void:
 	obj.entered_turn = gs.turn_number
 	if not (obj.definition is CardDefinition):
 		return
+	Rooms.settle(obj)
 	_enter_as_copy(gs, obj)
+	Rooms.settle(obj)
 	_enter_choose_player(gs, obj)
 	gs.entered_this_turn.append({"obj": obj, "controller": obj.controller_id})
 	var def := obj.definition as CardDefinition
+	## (something on the battlefield may have another name from now on: Query.called)
+	if def.abilities.any(func(a: Variant) -> bool: return a is Ability and (a as Ability).static_spec.has("host_name")):
+		gs.stickered = true
 	## (CR 122.6: entering with counters is putting counters on it, so Doubling Season and the like apply)
 	if def.type_line.contains("Planeswalker") and not obj.counters.has("loyalty") and not obj.face_down:
 		obj.counters["loyalty"] = _entering_counters(obj, "loyalty", int(def.loyalty) if def.loyalty.is_valid_int() else 0)
+	## (CR 310.4b: a battle enters with that many defense counters)
+	if def.type_line.contains("Battle") and def.defense.is_valid_int() and not obj.counters.has("defense") and not obj.face_down:
+		obj.counters["defense"] = _entering_counters(obj, "defense", int(def.defense))
 	if obj.cast_mode == "impending" and def.kw().has("impending"):
 		obj.counters["time"] = _entering_counters(obj, "time", int(def.kw().impending.n))
 	if not def.is_land() and obj.controller_id >= 0 and obj.controller_id < gs.players.size():
 		gs.players[obj.controller_id].nonland_entered_this_turn += 1
+	if not obj.is_token and obj.controller_id >= 0 and obj.controller_id < gs.players.size():
+		gs.players[obj.controller_id].put_permanent_turn = gs.turn_number
 	_enters_with_extra(gs, obj)
 	var how := RuleWords.enters_how(gs, obj)
 	if how >= 0:
@@ -139,6 +175,11 @@ func _on_enter(gs: GameState, obj: GameObject) -> void:
 				prepare(obj)
 	for c in enters_with_counters(def):
 		var add_n: int = obj.x_paid if bool(c.get("x", false)) else int(c.n)
+		if bool(c.get("minus", false)):
+			add_n = maxi(0, int(c.n) - obj.x_paid)
+			obj.tapped = obj.tapped or obj.x_paid <= int(c.tap_max)
+			if add_n == 0:
+				continue
 		obj.counters[str(c.name)] = int(obj.counters.get(str(c.name), 0)) + _entering_counters(obj, str(c.name), add_n)
 	## "~ escapes with two +1/+1 counters on it." (CR 702.138c: as it enters, if it escaped)
 	if obj.cast_mode == "escape":
@@ -191,12 +232,20 @@ static func enter_copy_spec(def: CardDefinition) -> Dictionary:
 ## The permanents `entering` could enter as a copy of, best first (highest mana value, then power): what the bot picks.
 func copy_candidates(gs: GameState, entering: GameObject, spec: Dictionary) -> Array:
 	var out: Array = []
-	var bf := get_zone(EngineEnums.ZoneId.BATTLEFIELD)
-	if bf == null:
+	## ("If you attacked this turn, you may have ~ enter as a copy of ...")
+	if spec.has("cond") and not (cond_fn.is_valid() and bool(cond_fn.call(entering, spec["cond"]))):
 		return out
-	for oid in bf.object_ids:
+	var ids: Array = []
+	if spec.has("zone"):
+		## ("... of any creature card in a graveyard", "a creature card in exile with a takeover counter on it")
+		for p in gs.players:
+			ids.append_array(get_zone(Query._zone_id(str(spec["zone"])), p.player_id).object_ids)
+	else:
+		ids = get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids
+	var most := int(amount_fn.call(entering, spec["max_mv"])) if spec.has("max_mv") and amount_fn.is_valid() else 1 << 30
+	for oid in ids:
 		var o: GameObject = gs.objects.get(oid)
-		if o == null or o.object_id == entering.object_id or o.face_down or not (o.definition is CardDefinition):
+		if o == null or o.object_id == entering.object_id or o.face_down or not (o.definition is CardDefinition) or (o.definition as CardDefinition).cmc > most:
 			continue
 		if not Query._matches(o, entering, spec.get("query", {}) as Dictionary):
 			continue
@@ -212,32 +261,120 @@ func copy_candidates(gs: GameState, entering: GameObject, spec: Dictionary) -> A
 
 ## Clone (CR 707.2, 614.1c): it enters as a copy of the chosen permanent, with the line's exceptions (CR 707.9). The choice
 ## made as its spell resolved is in marks.enter_copy_of (0 = chose not to copy); otherwise the best candidate is taken.
+## "As ~ enters, exile X creature cards from your graveyard. If you can't, put ~ into its owner's graveyard instead ..." with a counter for each
+## (marks "toll_picks" and "toll_with": what was chosen, AbilityExecutor._ask_yard_toll).
+func _pay_from_yard(gs: GameState, obj: GameObject, toll: Dictionary, pool: Array, pid: int) -> bool:
+	var n := obj.x_paid if str(toll["n"]) == "X" else int(toll["n"])
+	if pool.size() < n:
+		gs.log.append(EngineEnums.EventType.NOTE, pid, {text = "%s goes to the graveyard: there weren't %d cards to exile for it." % [(obj.definition as CardDefinition).name, n]})
+		return false
+	var picks: Array = obj.marks["toll_picks"] if obj.marks.get("toll_picks") is Array else []
+	pool.sort_custom(func(a: GameObject, b: GameObject) -> bool: return picks.has(a.object_id) and not picks.has(b.object_id))
+	var with: Array = obj.marks.get("toll_with", [])
+	var kinds: Array = toll.get("each_with", [])
+	for i in n:
+		move((pool[i] as GameObject).object_id, EngineEnums.ZoneId.EXILE, pid)
+		if not kinds.is_empty():
+			(obj.marks.get_or_add("enter_with", []) as Array).append({"name": str(with[i]) if i < with.size() else str(kinds[1 % kinds.size()]), "n": 1})
+	return true
+
+
 func _enter_as_copy(gs: GameState, obj: GameObject) -> void:
 	if obj.face_down or obj.printed_def != null:
 		return
 	var own := obj.definition as CardDefinition
+	## "Creatures you control enter as a copy of ~." (Essence of the Wild)
+	var forced: GameObject = enter_as_fn.call(obj) if enter_as_fn.is_valid() else null
+	if forced != null:
+		obj.printed_def = own
+		obj.definition = Rooms.copiable(forced.definition as CardDefinition).copy_def()
+		obj.marks.erase("enter_copy_of")
+		gs.log.append(EngineEnums.EventType.NOTE, obj.controller_id, {"text": "%s enters as a copy of %s." % [own.name, (forced.definition as CardDefinition).name]})
+		return
 	var spec := enter_copy_spec(own)
 	if spec.is_empty():
 		return
 	var chosen: GameObject = null
+	## ("you may exile two creature cards from graveyards": with only one there it's no copy)
+	if bool(spec.get("pair", false)) and copy_candidates(gs, obj, spec).size() < 2:
+		return
 	if obj.marks.has("enter_copy_of"):
 		var pick := int(obj.marks["enter_copy_of"])
 		obj.marks.erase("enter_copy_of")
 		if pick <= 0:
 			return
 		chosen = gs.objects.get(pick)
-		if chosen != null and (chosen.zone != EngineEnums.ZoneId.BATTLEFIELD or not Query._matches(chosen, obj, spec.get("query", {}) as Dictionary)):
+		if chosen != null and not copy_candidates(gs, obj, spec).has(chosen):
 			chosen = null
 	if chosen == null:
 		var cands := copy_candidates(gs, obj, spec)
 		if cands.is_empty():
 			return
 		chosen = cands[0]
+	## ("except if ~ was embalmed, ...": that token has no mana cost, CR 702.128a)
+	if bool(spec.get("embalmed_only", false)) and not (obj.is_token and own.mana_cost == ""):
+		spec = {"query": spec["query"], "add_types": [], "add_subtypes": [], "add_keywords": []}
 	## (a copy of a copy copies the copied values, CR 707.3)
-	var copy := (chosen.definition as CardDefinition).copy_def()
+	var copy := Rooms.copiable(chosen.definition as CardDefinition).copy_def()
+	if str(spec.get("name", "")) == "~" or bool(spec.get("keep_colors", false)):
+		spec = spec.duplicate(true)
+		if str(spec.get("name", "")) == "~":
+			spec["name"] = own.name
+		if bool(spec.get("keep_colors", false)):
+			spec["set_colors"] = own.colors.duplicate()
 	apply_copy_exceptions(copy, spec)
+	## "except it has ~'s other abilities" (Sakashima of a Thousand Faces)
+	if bool(spec.get("own_abilities", false)):
+		for ab in own.abilities:
+			if ab is Ability and not (ab as Ability).static_spec.has("enter_as_copy"):
+				copy.abilities.append(ab)
 	obj.printed_def = own
 	obj.definition = copy
+	if spec.has("then"):
+		obj.marks["copy_then"] = [str(spec["then"]), chosen.object_id]
+	## "its power and toughness are equal to ~'s power and toughness" (Hulking Metamorph: the prototype's when it was cast as one)
+	if bool(spec.get("own_size", false)):
+		copy.power = own.power
+		copy.toughness = own.toughness
+	## "you may exile two creature cards from graveyards. If you do, it enters as a copy of one of those cards with a number of additional
+	## +1/+1 counters on it equal to the power of the other card." (MireEffects.copied exiles them)
+	if bool(spec.get("pair", false)):
+		var others := copy_candidates(gs, obj, spec).filter(func(o: GameObject) -> bool: return o != chosen)
+		var size := func(o: GameObject) -> int: return int((gs.layers.snapshot(gs, o) as Dictionary).get("power", 0)) if gs.layers != null else 0
+		others.sort_custom(func(a: GameObject, b: GameObject) -> bool: return int(size.call(a)) > int(size.call(b)))
+		var other: GameObject = gs.objects.get(int(obj.marks.get("enter_copy_with", 0)))
+		if other == null or not others.has(other):
+			other = others[0]
+		obj.marks.erase("enter_copy_with")
+		var extra := maxi(0, int(size.call(other)))
+		if extra > 0:
+			obj.counters["+1/+1"] = int(obj.counters.get("+1/+1", 0)) + _entering_counters(obj, "+1/+1", extra)
+		obj.marks["copy_then"] = ["PAIR", chosen.object_id, other.object_id]
+	if bool(spec.get("tapped", false)):
+		obj.tapped = true
+	## "It enters with additional counters on it equal to the same number and kinds of counters the copied permanent has on it." (Dominion Saboteur)
+	for kind in (chosen.counters if bool(spec.get("its_counters", false)) else {}):
+		var has := int(chosen.counters[kind])
+		if has > 0:
+			var own_too := int(copy.loyalty) if str(kind) == "loyalty" and copy.loyalty.is_valid_int() else 0
+			obj.counters[kind] = int(obj.counters.get(kind, 0)) + _entering_counters(obj, str(kind), has + own_too)
+	## ("become a copy of any creature on the battlefield until end of turn")
+	if bool(spec.get("this_turn", false)):
+		obj.marks["copy_revert"] = own
+	## (until it's turned face down: SpareEffects.turn_down)
+	if bool(spec.get("until_down", false)):
+		obj.marks["until_down"] = true
+	for w in spec.get("enters_with", []):
+		var more: Dictionary = w
+		if (more.has("type") and not copy.type_line.to_lower().contains(str(more["type"]))) or (bool(more.get("yours", false)) and chosen.controller_id != obj.controller_id):
+			continue
+		var n1 := int(more["n"])
+		## (an additional one: with the loyalty a planeswalker enters with, _on_enter)
+		if str(more["name"]) == "loyalty" and copy.loyalty.is_valid_int():
+			n1 += int(copy.loyalty)
+		obj.counters[str(more["name"])] = int(obj.counters.get(str(more["name"]), 0)) + _entering_counters(obj, str(more["name"]), n1)
+	if spec.has("if_creature") and copy.type_line.contains("Creature") and (spec["if_creature"] as Dictionary).has("plus_counters"):
+		spec = spec.merged({"plus_counters": spec["if_creature"]["plus_counters"]})
 	if spec.has("plus_counters"):
 		var pc: Variant = spec["plus_counters"]
 		var n := obj.x_paid if str(pc) == "X" else int(pc)
@@ -257,8 +394,17 @@ static func apply_copy_exceptions(copy: CardDefinition, spec: Dictionary) -> voi
 		copy.name = str(spec["name"])
 	if bool(spec.get("not_legendary", false)):
 		main_part = main_part.replace("Legendary ", "")
+	if spec.has("loyalty"):
+		copy.loyalty = str(int(spec["loyalty"]))
 	if bool(spec.get("legendary", false)) and not main_part.contains("Legendary"):
 		main_part = "Legendary " + main_part
+	if bool(spec.get("snow", false)) and not main_part.contains("Snow"):
+		main_part = "Legendary Snow " + main_part.trim_prefix("Legendary ") if main_part.begins_with("Legendary ") else "Snow " + main_part
+	for off in spec.get("drop_keywords", []):
+		for had in Array(copy.keywords):
+			if str(had).to_lower() == str(off).to_lower():
+				copy.keywords.erase(had)
+		copy.oracle_text = "\n".join(PackedStringArray(Array(copy.oracle_text.split("\n")).filter(func(l: String) -> bool: return not l.to_lower().begins_with(str(off).to_lower()))))
 	if spec.has("only_types"):
 		## "It's an artifact": those are its card types now; supertypes stay, and so do the subtypes that go with a type it keeps (CR 205.1a).
 		var keep: Array = []
@@ -284,6 +430,8 @@ static func apply_copy_exceptions(copy: CardDefinition, spec: Dictionary) -> voi
 			if not SubtypeDb.is_creature_type(str(st1)):
 				others.append(str(st1))
 		sub_part = " ".join(PackedStringArray(others + (spec["creature_types"] as Array)))
+	if spec.has("only_subtypes"):
+		sub_part = " ".join(PackedStringArray(spec["only_subtypes"]))
 	for st in spec.get("add_subtypes", []):
 		if not (" " + sub_part + " ").contains(" %s " % str(st)):
 			sub_part = (sub_part + " " + str(st)).strip_edges()
@@ -298,13 +446,18 @@ static func apply_copy_exceptions(copy: CardDefinition, spec: Dictionary) -> voi
 	if bool(spec.get("no_mana_cost", false)):
 		copy.mana_cost = ""
 		copy.cmc = 0
+	var has_it: bool = spec.has("unless_has") and Array(copy.keywords).any(func(h: Variant) -> bool: return str(h).to_lower().begins_with(str(spec["unless_has"])))
 	for k in spec.get("add_keywords", []):
+		if has_it and str(k).to_lower() == str(spec["unless_has"]):
+			continue
 		if not copy.keywords.has(str(k)):
 			copy.keywords.append(str(k))
 	if spec.has("base_pt"):
 		copy.power = str((spec["base_pt"] as Array)[0])
 		copy.toughness = str((spec["base_pt"] as Array)[1])
 	var rules: Array = spec.get("rules", [])
+	if has_it:
+		rules = rules.filter(func(l: Variant) -> bool: return not str(l).to_lower().begins_with(str(spec["unless_has"])))
 	if not rules.is_empty():
 		## The quoted abilities are read like any line of the card.
 		var extra := CardDefinition.new()
@@ -313,6 +466,9 @@ static func apply_copy_exceptions(copy: CardDefinition, spec: Dictionary) -> voi
 		extra.oracle_text = "\n".join(PackedStringArray(rules)).replace("~", "this permanent")
 		copy.oracle_text = (copy.oracle_text + "\n" + extra.oracle_text).strip_edges()
 		copy.abilities.append_array(OracleIr.translate_permanent(extra))
+	## ("if it's a creature, ... has changeling")
+	if spec.has("if_creature") and copy.type_line.contains("Creature"):
+		apply_copy_exceptions(copy, spec["if_creature"])
 
 
 func _entering_counters(obj: GameObject, counter_name: String, n: int) -> int:
@@ -335,12 +491,146 @@ func sacrifice(object_id: int) -> GameObject:
 	return move(object_id, EngineEnums.ZoneId.GRAVEYARD, obj.owner_id)
 
 
+## Whether it was sacrificed: a token leaves nothing behind for `sacrifice` to hand back.
+func gave_up(object_id: int) -> bool:
+	var gs := _gs()
+	if gs == null or not gs.objects.has(object_id):
+		return false
+	sacrifice(object_id)
+	return not gs.objects.has(object_id)
+
+
+## "If ~ would enter, sacrifice two untapped lands instead. If you do, put ~ onto the battlefield. If you don't, put it into its owner's
+## graveyard." (Lotus Vale, Mox Diamond): static `enter_toll` {act SACRIFICE or DISCARD, n, query, may}.
+static func toll_of(obj: GameObject) -> Dictionary:
+	if obj == null or not (obj.definition is CardDefinition) or obj.is_token:
+		return {}
+	for a in (obj.definition as CardDefinition).abilities:
+		if a is Ability and (a as Ability).static_spec.has("enter_toll"):
+			return (a as Ability).static_spec["enter_toll"]
+	return {}
+
+
+## What `pid` could give for it.
+func toll_pool(obj: GameObject, toll: Dictionary, pid: int) -> Array:
+	var gs := _gs()
+	var out: Array = []
+	var from := get_zone(EngineEnums.ZoneId.BATTLEFIELD) if str(toll["act"]) == "SACRIFICE" else get_zone(EngineEnums.ZoneId.GRAVEYARD if str(toll["act"]) == "EXILE_GY" else EngineEnums.ZoneId.HAND, pid)
+	for id in (from.object_ids if from != null else []):
+		var o: GameObject = gs.objects.get(id)
+		if o == null or o == obj or o.phased_out or (from.zone_id == EngineEnums.ZoneId.BATTLEFIELD and o.controller_id != pid):
+			continue
+		if not Query._matches(o, obj, toll["query"]) or (str(toll["act"]) == "SACRIFICE" and sacrifice_fn.is_valid() and not bool(sacrifice_fn.call(o))):
+			continue
+		out.append(o)
+	return out
+
+
+## Gives it (marks "toll_picks": the ones the player chose, or false for none; else what costs least). False: the card doesn't enter.
+func _pay_toll(gs: GameState, obj: GameObject, toll: Dictionary, pid: int) -> bool:
+	var picks: Variant = obj.marks.get("toll_picks", [])
+	var pool := toll_pool(obj, toll, pid)
+	var name := (obj.definition as CardDefinition).name
+	if str(toll["act"]) == "EXILE_GY":
+		return _pay_from_yard(gs, obj, toll, pool, pid)
+	if picks is bool or pool.size() < int(toll["n"]):
+		gs.log.append(EngineEnums.EventType.NOTE, pid, {text = "%s goes to the graveyard: nothing was %s for it." % [name, "sacrificed" if str(toll["act"]) == "SACRIFICE" else "discarded"]})
+		return false
+	pool.sort_custom(func(a: GameObject, b: GameObject) -> bool:
+		var first := (picks as Array).has(a.object_id)
+		if first != (picks as Array).has(b.object_id):
+			return first
+		return RulesEngine.mana_value(a) < RulesEngine.mana_value(b))
+	var eng: RulesEngine = gs.engine.get_ref() if gs.engine != null else null
+	for o in pool.slice(0, int(toll["n"])):
+		if str(toll["act"]) == "SACRIFICE":
+			sacrifice((o as GameObject).object_id)
+		elif eng != null:
+			eng.discard_card(pid, (o as GameObject).object_id)
+	return true
+
+
+## A card on its way to the battlefield that is exiled instead: "If a nontoken creature would enter and it wasn't cast, exile it instead."
+## (Containment Priest; until end of turn, Hallowed Moonlight), "If ~ would enter and it wasn't cast or no mana was spent to cast it, ..."
+func _not_let_in(gs: GameState, old: GameObject) -> bool:
+	if old.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		return false
+	var def := old.definition as CardDefinition if old.definition is CardDefinition else null
+	if old.zone == EngineEnums.ZoneId.STACK:
+		return def != null and old.mana_spent <= 0 and def.abilities.any(func(a: Variant) -> bool: return a is Ability and (a as Ability).static_spec.has("unpaid_exiled"))
+	if def != null and def.abilities.any(func(a: Variant) -> bool: return a is Ability and (a as Ability).static_spec.has("unpaid_exiled")):
+		return true
+	if gs.turn_number in [gs.uncast_exiled_turn, gs.uncast_cards_turn] and def != null and def.is_creature() and (not old.is_token or gs.uncast_exiled_turn == gs.turn_number):
+		return true
+	return not old.is_token and OracleIr.RuleWords.standing(gs, "uncast_exiled").any(func(p: Array) -> bool: return Query._matches(old, p[0], p[1]["uncast_exiled"]))
+
+
+## "If ~ would be put into a graveyard, you may put it on top of its owner's library instead." (static `or_on_top`, Pulmonic Sliver): whether a
+## person has that choice about `old`. A bot never takes it, and a token would be gone either way.
+func _may_go_on_top(gs: GameState, old: GameObject, dest_zone: int) -> bool:
+	if dest_zone != EngineEnums.ZoneId.GRAVEYARD or old.zone != EngineEnums.ZoneId.BATTLEFIELD or old.is_token or not old.merged.is_empty():
+		return false
+	var eng: RulesEngine = gs.engine.get_ref() as RulesEngine if gs.engine != null else null
+	if eng == null or not eng.interactive_seats.has(old.controller_id):
+		return false
+	return OracleIr.RuleWords.standing(gs, "or_on_top").any(func(p: Array) -> bool: return Query._matches(old, p[0], (p[1] as Dictionary)["or_on_top"])) \
+		and not gs.layers.loses_abilities(gs, old)
+
+
+## Puts a card on top of its owner's library that went to the graveyard a moment ago, as if it had never been there (a row of GameState.diverted).
+func on_top_instead(row: Dictionary) -> void:
+	var gs := _gs()
+	var o: GameObject = gs.objects.get(int(row["id"]))
+	if o == null or o.zone != EngineEnums.ZoneId.GRAVEYARD:
+		return
+	get_zone(EngineEnums.ZoneId.GRAVEYARD, o.owner_id).object_ids.erase(o.object_id)
+	o.zone = EngineEnums.ZoneId.LIBRARY
+	_insert(get_zone(EngineEnums.ZoneId.LIBRARY, o.owner_id), o.object_id)
+	if row.get("ev") is GameEvent:
+		(row["ev"] as GameEvent).payload["to_zone"] = EngineEnums.ZoneId.LIBRARY
+	var seat := gs.players[o.owner_id]
+	seat.graveyard_cards_turn = maxi(0, seat.graveyard_cards_turn - 1)
+	## (a permanent didn't die then)
+	if row.get("old") is GameObject:
+		gs.died_this_turn = maxi(0, gs.died_this_turn - 1)
+		gs.deaths_this_turn = gs.deaths_this_turn.filter(func(d: Dictionary) -> bool: return d["obj"] != row["old"])
+		if bool(row.get("creature", false)):
+			gs.creatures_died_this_turn = maxi(0, gs.creatures_died_this_turn - 1)
+	gs.log.append(EngineEnums.EventType.NOTE, o.owner_id, {"text": "%s goes on top of the library instead." % (o.definition as CardDefinition).name})
+
+
 ## (`dest_owner` is who controls it on the battlefield or the stack; -1 leaves that as it was. Player 0 is a player, not "nobody".)
 func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement: bool = false) -> GameObject:
 	var gs := _gs()
 	if gs == null or not gs.objects.has(object_id):
 		return null
 	var old: GameObject = gs.objects[object_id]
+	if dest_zone == EngineEnums.ZoneId.EXILE and old.zone == EngineEnums.ZoneId.BATTLEFIELD and old.is_token and keeps_fn.is_valid() and bool(keeps_fn.call(old)):
+		return null
+	## "Creature cards in graveyards and libraries can't enter the battlefield.", "Lands can't enter the battlefield.": it stays where it is
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.zone != EngineEnums.ZoneId.BATTLEFIELD and _kept_out(gs, old):
+		return null
+	## "Until end of turn, if one or more creatures would enter from exile or after being cast from exile, their owners shuffle them into their
+	## libraries instead." (Don't Blink)
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and gs.no_blink_turn == gs.turn_number and old.definition is CardDefinition and (old.definition as CardDefinition).is_creature() \
+			and (old.zone == EngineEnums.ZoneId.EXILE or (old.zone == EngineEnums.ZoneId.STACK and old.cast_from == EngineEnums.ZoneId.EXILE)):
+		var tucked := move(object_id, EngineEnums.ZoneId.LIBRARY, old.owner_id)
+		if shuffle_fn.is_valid():
+			shuffle_fn.call(old.owner_id)
+		return tucked
+	## "If a nontoken creature would enter and it wasn't cast, exile it instead." (Containment Priest)
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and _not_let_in(gs, old):
+		if old.zone == EngineEnums.ZoneId.EXILE:
+			return null
+		dest_zone = EngineEnums.ZoneId.EXILE
+		dest_owner = old.owner_id
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.zone != EngineEnums.ZoneId.BATTLEFIELD and not gs.entering_face_down:
+		var toll := toll_of(old)
+		if not toll.is_empty() and not _pay_toll(gs, old, toll, dest_owner if dest_owner >= 0 else old.controller_id):
+			if old.zone == EngineEnums.ZoneId.GRAVEYARD:
+				return null
+			dest_zone = EngineEnums.ZoneId.GRAVEYARD
+			dest_owner = old.owner_id
 	## Finality counter (CR 122.1g): a permanent with one that would go to a graveyard from the battlefield is exiled instead.
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.zone == EngineEnums.ZoneId.BATTLEFIELD and int(old.counters.get("finality", 0)) > 0:
 		dest_zone = EngineEnums.ZoneId.EXILE
@@ -370,13 +660,19 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		if not instead.is_empty():
 			dest_zone = InsteadRules.ZONES[str(instead["rule"]["to"])]
 	## Unearth (CR 702.84a) and disturb / warp-style "exile it instead": leaving for anywhere but exile, it's exiled.
-	if old.zone == EngineEnums.ZoneId.BATTLEFIELD and dest_zone != EngineEnums.ZoneId.EXILE and (old.unearthed or bool(old.marks.get("exile if it would leave", false))):
+	if old.zone == EngineEnums.ZoneId.BATTLEFIELD and dest_zone != EngineEnums.ZoneId.EXILE and (old.unearthed or bool(old.marks.get("exile if it would leave", false)) or int(old.marks.get("exile_if_leaves_turn", -1)) == gs.turn_number):
 		dest_zone = EngineEnums.ZoneId.EXILE
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and bool(old.marks.get("exile instead of graveyard", false)):
 		dest_zone = EngineEnums.ZoneId.EXILE
 	## "If that spell would be put into a graveyard, exile it instead.": only the spell, not the permanent it becomes
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.zone == EngineEnums.ZoneId.STACK and bool(old.marks.get("spell goes to exile", false)):
 		dest_zone = EngineEnums.ZoneId.EXILE
+	## ("... put it on the bottom of its owner's library instead.")
+	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.zone == EngineEnums.ZoneId.STACK and bool(old.marks.get("spell goes to bottom", false)):
+		old.marks.erase("spell goes to bottom")
+		var eng_b: RulesEngine = gs.engine.get_ref() as RulesEngine if gs.engine != null else null
+		if eng_b != null:
+			return eng_b.put_library_bottom(object_id, old.owner_id)
 	## "If ~ would be put into a graveyard from anywhere, exile it instead." (the back of a disturb card; CR 614.6)
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.definition is CardDefinition and not old.face_down \
 			and (old.definition as CardDefinition).oracle_text.contains("would be put into a graveyard from anywhere, exile it instead") \
@@ -394,6 +690,11 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		if rewritten < 0:
 			return null
 		dest_zone = rewritten
+	## An Attraction that would go anywhere but exile goes to its owner's junkyard, which is no zone of the game (CR 717.6).
+	var junked: bool = old.zone == EngineEnums.ZoneId.BATTLEFIELD and not old.is_token and not dest_zone in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.BATTLEFIELD] \
+		and Fair.is_attraction(old.printed_def if old.printed_def != null else old.definition)
+	if junked:
+		dest_zone = EngineEnums.ZoneId.COMMAND
 	var src := get_zone(old.zone, old.owner_id)
 	## A card goes to its owner's hand, library, graveyard and exile, whoever moves it (CR 400.3).
 	var dest_player := dest_owner if is_shared(dest_zone) else old.owner_id
@@ -403,7 +704,7 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	if old.zone == dest_zone and src == dst:
 		return old
 	## An Aura with nothing it could be put on doesn't enter (CR 303.4g).
-	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.zone != EngineEnums.ZoneId.STACK and not gs.entering_face_down \
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.zone != EngineEnums.ZoneId.STACK and not gs.entering_face_down and gs.entering_down.is_empty() \
 			and not AttachEffects.has_home(gs, old, dest_owner):
 		return null
 	## (as it last was on the battlefield, still counting itself and what's attached to it, CR 603.10a)
@@ -429,8 +730,14 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		if bool(last_known.get("creature", old.definition is CardDefinition and (old.definition as CardDefinition).is_creature())):
 			gs.creatures_died_this_turn += 1
 	## A token, or a copy of a spell anywhere but the stack, ceases to exist (CR 704.5d, 704.5e).
-	if (old.is_token and dest_zone != EngineEnums.ZoneId.BATTLEFIELD) or (old.spell_copy and dest_zone != EngineEnums.ZoneId.BATTLEFIELD and dest_zone != EngineEnums.ZoneId.STACK):
+	if (old.is_token and dest_zone != EngineEnums.ZoneId.BATTLEFIELD) or (old.spell_copy and dest_zone != EngineEnums.ZoneId.BATTLEFIELD and dest_zone != EngineEnums.ZoneId.STACK) or junked:
+		if junked:
+			gs.players[old.owner_id].junkyard.append(old.printed_def if old.printed_def != null else old.definition)
+		if gs.stickered:
+			Fair.moved(gs, old, null)
 		gs.objects.erase(object_id)
+		## (it was a new object there for a moment, CR 400.7 and 111.7: "sacrifice a creature. If you do, ..." counts those)
+		gs.next_object_id += 1
 		var ceased := gs.log.append(EngineEnums.EventType.ZONE_CHANGE, old.owner_id, {
 			from_id = old.object_id,
 			to_id = EngineIds.NONE,
@@ -439,9 +746,13 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 			linked_from = old.object_id,
 			definition = old.definition,
 			from_controller = old.controller_id,
-			was_token = true,
+			was_token = not junked,
 			sacrificed = bool(old.marks.get("sacrificed", false)),
+			by = (gs.acting.back() as StackEntry).controller_id if not gs.acting.is_empty() and gs.acting.back() != null else -1,
+			destroyed = gs.destroying,
 			lki = last_known,
+			old = old,
+			group = gs.move_group,
 		})
 		ceased.object_ids.append(old.object_id)
 		if not instead.is_empty() and instead_fn.is_valid():
@@ -460,25 +771,55 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD:
 		new_obj.marks["gy_turn"] = gs.turn_number
 		new_obj.marks["gy_from"] = old.zone
+		if gs.phase == EngineEnums.Phase.COMBAT and gs.combat is CombatState:
+			new_obj.marks["gy_combat"] = (gs.combat as CombatState).get_instance_id()
 	## A transformed double-faced card is its front face again anywhere but the battlefield (CR 712.8).
 	new_obj.definition = old.front_def if old.front_def != null else old.definition
+	## "~ enters under the control of an opponent of your choice." (CR 614.12)
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and new_obj.definition is CardDefinition \
+			and (new_obj.definition as CardDefinition).abilities.any(func(a: Variant) -> bool: return a is Ability and (a as Ability).static_spec.has("enters_under")):
+		for step in range(1, gs.players.size()):
+			var foe := (new_obj.controller_id + step) % gs.players.size()
+			if not gs.players[foe].lost:
+				new_obj.controller_id = foe
+				break
+	## "If a creature would enter the battlefield under an opponent's control this turn, it enters under your control instead." (Gather Specimens)
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and not gs.takers.is_empty():
+		new_obj.controller_id = AbilityExecutor.DipperEffects.MerlinEffects.taker_of(gs, new_obj.controller_id,
+			gs.entering_face_down or (new_obj.definition is CardDefinition and (new_obj.definition as CardDefinition).is_creature()))
 	## A modal double-faced card being cast or played as its back face keeps that face up (CR 712.11b, 712.12).
 	if old.marks.has("back up") and (dest_zone == EngineEnums.ZoneId.STACK or dest_zone == EngineEnums.ZoneId.BATTLEFIELD):
 		new_obj.definition = old.definition
 		new_obj.front_def = old.front_def
 	## A copy (Clone) is the card it really is everywhere else (CR 707.2 copy effects last only while it's a permanent).
 	if old.printed_def != null:
-		new_obj.definition = old.printed_def
+		new_obj.definition = Rooms.copiable(old.printed_def)
+	## A prototyped permanent is the whole card again anywhere else (CR 718.4)
+	if new_obj.definition is CardDefinition and (new_obj.definition as CardDefinition).prototype_of != null and not (old.zone == EngineEnums.ZoneId.STACK and dest_zone == EngineEnums.ZoneId.BATTLEFIELD):
+		new_obj.definition = (new_obj.definition as CardDefinition).prototype_of
 	new_obj.timestamp = gs.next_timestamp
 	gs.next_timestamp += 1
 	new_obj.linked_from = old.object_id
+	## ("Whenever a player plays a card exiled with ~")
+	if old.zone == EngineEnums.ZoneId.EXILE and dest_zone in [EngineEnums.ZoneId.STACK, EngineEnums.ZoneId.BATTLEFIELD] and old.marks.has("exiled_with"):
+		new_obj.marks["was_exiled_with"] = old.marks["exiled_with"]
+	## "Counters remain on ~ as it moves to any zone other than a player's hand or library." (Skullbriar)
+	if not old.counters.is_empty() and not dest_zone in [EngineEnums.ZoneId.HAND, EngineEnums.ZoneId.LIBRARY] and old.definition is CardDefinition \
+			and (old.definition as CardDefinition).abilities.any(func(a: Variant) -> bool: return a is Ability and bool((a as Ability).static_spec.get("keeps_counters", false))) \
+			and not (old.zone == EngineEnums.ZoneId.BATTLEFIELD and gs.layers != null and gs.layers.loses_abilities(gs, old)):
+		new_obj.counters = old.counters.duplicate()
 	if gs.entering_face_down and dest_zone == EngineEnums.ZoneId.BATTLEFIELD:
 		new_obj.face_down = true
 		gs.entering_face_down = false
+	elif not gs.entering_down.is_empty() and dest_zone == EngineEnums.ZoneId.BATTLEFIELD:
+		new_obj.face_down = true
+		new_obj.marks["down_as"] = gs.entering_down
 	## ("return it to the battlefield. It's an Aura enchantment with enchant creature you control")
 	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.marks.has("enters_as"):
 		new_obj.printed_def = new_obj.definition
 		new_obj.definition = old.marks["enters_as"]
+		if bool(old.marks.get("enters_as_eot", false)):
+			new_obj.marks["copy_revert"] = new_obj.printed_def
 	## What an effect did to a permanent spell ("Target spell becomes blue") goes on applying to the permanent it becomes (CR 400.7a).
 	if old.zone == EngineEnums.ZoneId.STACK and dest_zone == EngineEnums.ZoneId.BATTLEFIELD:
 		for held in gs.effects:
@@ -486,6 +827,9 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 				(held as ContinuousEffect).object_ids.append(new_obj.object_id)
 	new_obj.instance_uuid = old.instance_uuid
 	new_obj.face_id = old.face_id
+	## ("return that card to the battlefield with a +1/+1 counter on it": said about the card it was, from any zone)
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.marks.has("enter_with"):
+		new_obj.marks["enter_with"] = old.marks["enter_with"]
 	## (a copy of a permanent spell becomes a token as it resolves, CR 707.10f)
 	new_obj.is_token = old.is_token or (old.spell_copy and dest_zone == EngineEnums.ZoneId.BATTLEFIELD)
 	new_obj.spell_copy = old.spell_copy and dest_zone == EngineEnums.ZoneId.STACK
@@ -496,11 +840,26 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		if prep != null:
 			prep.marks.erase("prepared")
 			prep.marks.erase("prepared_copy")
+	if old.marks.has("chosen_object") and old.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		new_obj.marks["was_chosen_object"] = old.marks["chosen_object"]
+	## ("As ~ enters, choose a creature ... it enters attached to that creature": chosen as the spell resolved)
+	if old.zone == EngineEnums.ZoneId.STACK and dest_zone == EngineEnums.ZoneId.BATTLEFIELD and bool(old.marks.get("enters_on", false)):
+		new_obj.attached_to = old.attached_to
 	new_obj.is_commander = old.is_commander
 	new_obj.printing = old.printing  ## the same physical card (CR 400.7 makes a new object, not a new card)
 	new_obj.tapped = dest_zone == EngineEnums.ZoneId.BATTLEFIELD and _etb_tapped(old.definition, new_obj.controller_id)
 	new_obj.summoned_this_turn = dest_zone == EngineEnums.ZoneId.BATTLEFIELD
 	new_obj.damage_marked = 0
+	## ("if it wasn't put onto the battlefield with this ability")
+	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and not gs.acting.is_empty() and gs.acting.back() is StackEntry and (gs.acting.back() as StackEntry).kind != StackEntry.Kind.SPELL:
+		new_obj.marks["put_by"] = (gs.acting.back() as StackEntry).source_id
+	## ("from among cards exiled with ~ this turn")
+	if dest_zone == EngineEnums.ZoneId.EXILE:
+		new_obj.marks["ex_turn"] = gs.turn_number
+		if not gs.exiled_mvs.is_empty() and int((gs.exiled_mvs[0] as Dictionary)["turn"]) != gs.turn_number:
+			gs.exiled_mvs.clear()
+		if not new_obj.is_token and new_obj.definition is CardDefinition:
+			gs.exiled_mvs.append({"turn": gs.turn_number, "id": new_obj.object_id, "mv": 0 if new_obj.face_down else (new_obj.definition as CardDefinition).cmc})
 	## ("if it entered from your graveyard or you cast it from your graveyard")
 	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD:
 		new_obj.marks["entered_from"] = old.cast_from if old.zone == EngineEnums.ZoneId.STACK else old.zone
@@ -521,10 +880,10 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		new_obj.chosen_type = old.chosen_type
 		new_obj.chosen_color = old.chosen_color
 		new_obj.chosen_name = old.chosen_name
-		for mk in ["as_chosen", "exile instead of graveyard", "evoked", "blitzed", "warped", "bargained", "evidence collected",
+		for mk in ["two_seats", "names", "said", "picked_words", "way", "as_chosen", "chosen_word", "chosen_number", "chosen_object", "exile instead of graveyard", "evoked", "blitzed", "warped", "bargained", "evidence collected",
 				"offspring paid", "squad", "teamwork", "prototyped", "converted", "disturbed", "cleaved", "mutating", "sneaked",
-				"bestowing", "sneak_defender", "evidence", "phyrexian_life", "enter_copy_of", "sac_cleanup", "spent_amounts", "chosen_player_pick",
-				"paid_types", "cost", "cost_had", "enter_with", "kick_paid", "paid_mode", "main_phase_cast"]:
+				"bestowing", "sneak_defender", "evidence", "phyrexian_life", "enter_copy_of", "sac_cleanup", "spent_amounts", "spent_snow", "spent_from", "chosen_player_pick",
+				"hues", "life_in", "eaten_in", "land_first", "land_second", "paid_types", "discarded_mv", "cost", "cost_had", "enter_with", "kick_paid", "paid_mode", "main_phase_cast", "zone_riders", "shape", "sac_sizes"]:
 			if old.marks.has(mk):
 				new_obj.marks[mk] = old.marks[mk]
 		## Cards exiled as an additional cost are "the exiled card" / "exiled with it" of the permanent (CR 607.2q: Champion of the
@@ -537,15 +896,24 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		if old.front_def != null:
 			new_obj.front_def = old.front_def
 			new_obj.definition = old.definition
+		## (which door of a Room was cast: Rooms.settle)
+		if Rooms.is_room(old.front_def):
+			new_obj.marks["door_cast"] = 1 if old.definition == (old.front_def as CardDefinition).other_half else 0
 	gs.objects.erase(object_id)
 	new_obj.game = weakref(gs)
 	gs.objects[new_obj.object_id] = new_obj
 	_insert(dst, new_obj.object_id)
 	_add_commander_id(new_obj)
+	if gs.stickered:
+		Fair.moved(gs, old, new_obj)
 	## (what it was on, for "When ~ leaves the battlefield, that creature's controller sacrifices it")
 	if old.zone == EngineEnums.ZoneId.BATTLEFIELD and old.attached_to != 0:
 		new_obj.marks["was_on"] = old.attached_to
 	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD:
+		## ("a permanent entered the battlefield face down under your control this turn")
+		if new_obj.face_down and new_obj.controller_id >= 0:
+			var came: Dictionary = gs.players[new_obj.controller_id].turn_facts
+			came["came_down"] = int(came.get("came_down", 0)) + 1
 		_on_enter(gs, new_obj)
 	## A merged (mutated) permanent's other cards go to the same zone (CR 721.3 / 702.140).
 	if old.zone == EngineEnums.ZoneId.BATTLEFIELD and not old.merged.is_empty() and dest_zone != EngineEnums.ZoneId.BATTLEFIELD:
@@ -573,10 +941,18 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		from_controller = old.controller_id,
 		was_token = old.is_token,
 		sacrificed = bool(old.marks.get("sacrificed", false)),
+		## whose spell or ability did it (-1: a state-based action, a cost, a turn-based action), and whether by destroying it
+		by = (gs.acting.back() as StackEntry).controller_id if not gs.acting.is_empty() and gs.acting.back() != null else -1,
+		destroyed = gs.destroying,
 		lki = last_known,
+		## (as it was, for what it sees leave with it; and what moved together)
+		old = old,
+		group = gs.move_group,
 	})
 	ev.object_ids.append(old.object_id)
 	ev.object_ids.append(new_obj.object_id)
+	if new_obj.zone == EngineEnums.ZoneId.GRAVEYARD and _may_go_on_top(gs, old, dest_zone):
+		gs.diverted.append({"id": new_obj.object_id, "pid": old.controller_id, "ev": ev, "old": old, "creature": bool(last_known.get("creature", (old.definition as CardDefinition).is_creature()))})
 	if old.zone == EngineEnums.ZoneId.BATTLEFIELD and old.attached_to != 0:
 		gs.log.append(EngineEnums.EventType.UNATTACHED, old.controller_id, {object_id = old.object_id, host = old.attached_to, now_id = new_obj.object_id})
 	if dest_zone == EngineEnums.ZoneId.BATTLEFIELD and old.zone != EngineEnums.ZoneId.STACK:
@@ -687,6 +1063,12 @@ func _death_replacer(gs: GameState, dying: GameObject) -> GameObject:
 
 
 ## A permanent with "If a <creature matching its query> would die, exile it instead" covers this creature.
+func _kept_out(gs: GameState, card: GameObject) -> bool:
+	return OracleIr.RuleWords.standing(gs, "cant_enter").any(func(p: Array) -> bool:
+		var rule: Dictionary = p[1]["cant_enter"]
+		return (not rule.has("zones") or (rule["zones"] as Array).any(func(z: Variant) -> bool: return Query._zone_id(str(z)) == card.zone)) and Query._matches(card, p[0], rule["query"]))
+
+
 func _dies_exiled(gs: GameState, dying: GameObject) -> bool:
 	if not (dying.definition is CardDefinition) or not (dying.definition as CardDefinition).is_creature():
 		return false
@@ -711,6 +1093,10 @@ func _last_known(old: GameObject) -> Dictionary:
 	if not (out is Dictionary):
 		return {}
 	(out as Dictionary)["situation"] = Query.situation(old)
+	## (what was attached to it: "attach an Equipment that was attached to ~ to that creature")
+	var here := _gs()
+	(out as Dictionary)["wore"] = Array(get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids).filter(func(id: int) -> bool:
+		return here.objects.get(id) != null and (here.objects[id] as GameObject).attached_to == old.object_id)
 	return out
 
 
@@ -746,6 +1132,8 @@ func _etb_tapped(definition, controller: int) -> bool:
 				mine.append(o)
 	var life := int(gs.players[controller].life) if controller >= 0 and controller < gs.players.size() else 0
 	var kind := str(rule.get("kind"))
+	if kind == "PAY_LIFE" and controller >= 0 and controller < gs.players.size() and not gs.players[controller].can_pay(int(rule.get("n", 0))):
+		return true
 	## The player's own answer ("reveal a card?", "pay life?") when the table asked; otherwise automatic.
 	if etb_choice >= 0 and (kind == "REVEAL" or kind == "PAY_LIFE"):
 		if etb_choice == 0:
@@ -770,7 +1158,8 @@ func _etb_tapped(definition, controller: int) -> bool:
 			var o2: GameObject = gs.objects.get(oid2)
 			if o2 != null and o2.controller_id != controller and o2.definition is CardDefinition and (o2.definition as CardDefinition).is_land():
 				opp_lands += 1
-	var tapped := EtbRules.tapped_on_entry(rule, hand, mine, life, live_opponents, {"lowest_life": lowest_life, "opponent_lands": opp_lands})
+	var tapped := EtbRules.tapped_on_entry(rule, hand, mine, life, live_opponents, {"lowest_life": lowest_life, "my_turn": gs.active_player_id == controller, "opponent_lands": opp_lands,
+		"turns_taken": gs.players[controller].turns_taken})
 	if str(rule.get("kind")) == "PAY_LIFE" and not tapped:
 		gs.players[controller].life -= int(rule.get("n", 0))
 		gs.log.append(EngineEnums.EventType.LIFE_CHANGE, controller, {to_player = controller, amount = int(rule.get("n", 0))})
@@ -842,12 +1231,20 @@ func _note_left_battlefield(gs: GameState, old: GameObject, dest_zone: int) -> v
 
 ## "~ enters with two +1/+1 counters on it" / "...with a shield counter on it": what it enters with, read from the
 ## Oracle text (unconditional lines only: "if ..." forms are left to the card).
-static func enters_with_counters(def: CardDefinition) -> Array:
+## `only_line`: whether that whole line is one of these.
+static func enters_with_counters(def: CardDefinition, only_line: String = "") -> Array:
 	var out: Array = []
+	## "~ enters with a number of stun counters on it equal to three minus X. If X is 2 or less, it enters tapped." (Slumbering Trudge)
+	var less := RegEx.create_from_string("(?i)^~ enters with a number of ([a-z]+) counters on it equal to ([a-z]+) minus x(?:\\. if x is (\\d+) or less, it enters tapped)?\\.?$")
 	var re := RegEx.create_from_string("(?i)^(?:~|this [a-z]+) enters(?: tapped)? with (a|an|one|two|three|four|five|six|seven|eight|nine|ten|x|\\d+) (-1/-1|\\+1/\\+1|[a-z]+) counters? on (?:it|him|her|them)\\.?$")
-	for raw in OracleIr.normalize(def).split("\n"):
+	for raw in ([only_line] if only_line != "" else Array(OracleIr.normalize(def).split("\n"))):
+		var fewer := less.search(str(raw).strip_edges())
+		if fewer != null:
+			out.append({"name": fewer.get_string(1).to_lower(), "n": OracleIr._num(fewer.get_string(2)), "x": true, "minus": true,
+				"tap_max": int(fewer.get_string(3)) if fewer.get_string(3) != "" else -1})
+			continue
 		var m := re.search(str(raw).strip_edges())
-		if m == null:
+		if m == null or (only_line != "" and not str(raw).strip_edges().substr(m.get_end()).trim_prefix(".").strip_edges().is_empty()):
 			continue
 		## A fixed number of "+1/+1" counters is already read as an ability by OracleIr; only "X +1/+1 counters" is done here.
 		if m.get_string(2) == "+1/+1" and m.get_string(1).to_lower() != "x":
@@ -890,6 +1287,17 @@ func _enters_with_extra(gs: GameState, entering: GameObject) -> void:
 			var spec: Dictionary = ab.static_spec["enters_extra"]
 			var q: Dictionary = spec.get("query", {})
 			if not Query._matches(entering, src, q):
+				continue
+			## ("The next time one or more enchantment creatures you control enter this turn": those that enter together, then never again)
+			if bool(src.marks.get("watch_once", false)):
+				if int(src.marks.get("used_group", gs.move_group)) != gs.move_group:
+					continue
+				src.marks["used_group"] = gs.move_group
+			## "For each kind of counter on ~, each other Dinosaur you control enters with a counter of that kind on it."
+			if bool(spec.get("kinds_on_me", false)):
+				for kind in src.counters.keys():
+					if int(src.counters[kind]) > 0:
+						entering.counters[str(kind)] = int(entering.counters.get(str(kind), 0)) + _entering_counters(entering, str(kind), 1)
 				continue
 			gs.entering_id = entering.object_id
 			var raw: Variant = spec.get("n", 1)

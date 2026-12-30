@@ -20,7 +20,9 @@ func _initialize() -> void:
 			verbose = true
 	var suites: Array = []
 	var errors: PackedStringArray = PackedStringArray()
-	_discover("res://tests", suites, errors)
+	_discover("res://tests", suites, errors, suite_filter)
+	if suite_filter != "" and suites.is_empty():  ## (not found: load them all, to list their names)
+		_discover("res://tests", suites, errors)
 	suites.sort_custom(func(a, b) -> bool:
 		return a.suite_name() < b.suite_name()
 	)
@@ -71,7 +73,8 @@ func _initialize() -> void:
 	quit(1 if failed > 0 else 0)
 
 
-func _discover(dir_path: String, suites: Array, errors: PackedStringArray) -> void:
+## With `only`, scripts that don't have that suite name in them aren't loaded: one suite starts in seconds.
+func _discover(dir_path: String, suites: Array, errors: PackedStringArray, only: String = "") -> void:
 	var dir := DirAccess.open(dir_path)
 	if dir == null:
 		errors.append("cannot open %s" % dir_path)
@@ -84,8 +87,11 @@ func _discover(dir_path: String, suites: Array, errors: PackedStringArray) -> vo
 			continue
 		var path := dir_path.path_join(file_name)
 		if dir.current_is_dir():
-			_discover(path, suites, errors)
+			_discover(path, suites, errors, only)
 		elif file_name.begins_with("test_") and file_name.ends_with(".gd"):
+			if only != "" and not FileAccess.get_file_as_string(path).contains("\"%s\"" % only):
+				file_name = dir.get_next()
+				continue
 			var script = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
 			if script == null:
 				errors.append("%s failed to load" % path)

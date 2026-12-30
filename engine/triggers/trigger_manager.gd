@@ -55,6 +55,7 @@ func on_spell_cast(engine: RulesEngine, spell_obj: GameObject, caster_id: int) -
 	_spell_entry = cast_top
 	if cast_top != null:
 		ctx["spell_stack_id"] = cast_top.stack_id
+		engine.DiceEffects.faced(engine, cast_top)
 		cast_top.ctx["copy_choices"] = {"kicked": spell_obj.kicked, "x_paid": spell_obj.x_paid, "marks": spell_obj.marks.duplicate()}
 		engine.state.cast_entries[cast_top.stack_id] = cast_top
 	## Spells cast this turn, by type ("your first noncreature spell each turn").
@@ -62,12 +63,29 @@ func on_spell_cast(engine: RulesEngine, spell_obj: GameObject, caster_id: int) -
 		spell_types.append("from_" + str({EngineEnums.ZoneId.HAND: "hand", EngineEnums.ZoneId.EXILE: "exile", EngineEnums.ZoneId.GRAVEYARD: "graveyard"}.get(spell_obj.cast_from, "elsewhere")))
 		engine.state.players[caster_id].spells_this_turn.append(Array(spell_types))
 		engine.state.players[caster_id].spells_cast.append(spell_obj)
+		engine.state.players[caster_id].cast_this_game += 1
+		engine.state.casts_ever += 1
+		spell_obj.marks["cast_no"] = engine.state.casts_ever
+		var cast_name := Query.called(spell_obj).to_lower()
+		engine.state.players[caster_id].cast_names[cast_name] = int(engine.state.players[caster_id].cast_names.get(cast_name, 0)) + 1
+		if Query._matches(spell_obj, spell_obj, {"type": "creature"}):
+			engine.state.creature_casts += 1
+		engine.state.last_cast = spell_obj
+		engine.state.last_cast_turn = engine.state.turn_number
+		RulesEngine.CostChanges.on_cast(engine, caster_id, spell_obj)
+		if spell_obj.cast_from == EngineEnums.ZoneId.GRAVEYARD:
+			engine.note_fact(caster_id, "yard_cast")
+		if spell_obj.marks.has("cast then"):
+			engine.PlayEffects.and_then(engine, spell_obj.marks["cast then"], spell_obj, caster_id)
+			spell_obj.marks.erase("cast then")
 		spell_obj.marks["counted as cast"] = true
 	## How many spells were cast before this one this turn, by anyone (storm, CR 702.40a: spells cast in response don't add to it)
 	var cast_before := -1
 	for caster in engine.state.players:
 		cast_before += caster.spells_this_turn.size()
 	ctx["cast_before"] = maxi(cast_before, 0)
+	## ("gain control of those permanents", "put that many counters on ~": what it's aimed at)
+	ctx["aimed_ids"] = cast_top.targets.map(func(tid: Variant) -> int: return int(tid)) if cast_top != null else []
 	## "When you next cast an instant or sorcery spell this turn, copy that spell." (a delayed trigger, CR 603.7): the first
 	## matching spell sets it off, once.
 	for wi in range(engine.state.next_spell_copies.size() - 1, -1, -1):
@@ -147,6 +165,12 @@ func _matches_spell_cast(ab: Ability, source: GameObject, caster_id: int, spell_
 	if not (filt is Dictionary):
 		return true
 	var f: Dictionary = filt
+	## "an Equipment spell or a spell that targets a creature you control": like either of them
+	if f.has("either"):
+		return (f["either"] as Array).any(func(one: Variant) -> bool:
+			var like := Ability.new()
+			like.trigger = {"on": "SPELL_CAST", "filter": (one as Dictionary).merged({"controller": f.get("controller", "ANY")}, true)}
+			return _matches_spell_cast(like, source, caster_id, spell_types, spell_obj))
 	var ctrl := str(f.get("controller", "ANY"))
 	if ctrl == "SOURCE_CONTROLLER" and source.controller_id != caster_id:
 		return false
@@ -190,6 +214,17 @@ func _matches_spell_cast(ab: Ability, source: GameObject, caster_id: int, spell_
 			return false
 	if ctrl == "OPPONENT" and source.controller_id == caster_id:
 		return false
+	## "a spell with mana value equal to the number of charge counters on ~"
+	if f.has("mv_now") and (_eng_ref == null or _eng_ref.amount_now(source, f["mv_now"]) != RulesEngine.mana_value(spell_obj)):
+		return false
+	if f.has("mv_over") and (_eng_ref == null or _eng_ref.amount_now(source, f["mv_over"]) >= RulesEngine.mana_value(spell_obj)):
+		return false
+	## "their first spell of the game" (this one is counted already)
+	if bool(f.get("first_game", false)) and (_eng_ref == null or _eng_ref.state.players[caster_id].cast_this_game != 1):
+		return false
+	## "a spell with a single target"
+	if bool(f.get("one_target", false)) and (_spell_entry == null or _spell_entry.targets.filter(func(t: Variant) -> bool: return int(t) != TargetingManager.NO_TARGET).size() != 1):
+		return false
 	## "an instant or sorcery spell that targets only a single creature you control", "a spell that targets you or a creature you control"
 	if f.has("aim") and (_eng_ref == null or _spell_entry == null or not StackEffects.aimed(_eng_ref, _spell_entry, source, f["aim"])):
 		return false
@@ -199,6 +234,15 @@ func _matches_spell_cast(ab: Ability, source: GameObject, caster_id: int, spell_
 		for pl in _eng_ref.state.players:
 			cast_now += (pl as PlayerState).spells_this_turn.size()
 		if cast_now != int(f["nth_of_turn"]):
+			return false
+	## "the first noncreature spell of a turn": whoever cast it
+	if f.has("nth_all"):
+		var so_far := 0
+		for who_cast in _eng_ref.state.players:
+			for cast_kinds in engine_ref_spells(source, (who_cast as PlayerState).player_id):
+				if (f["types"] as Array).any(func(t: Variant) -> bool: return (cast_kinds as Array).has(str(t))):
+					so_far += 1
+		if so_far != int(f["nth_all"]):
 			return false
 	if f.has("nth") and (not (f.get("types", []) is Array) or (f.get("types", []) as Array).is_empty()):
 		if caster_id < 0 or caster_id >= _eng_ref.state.players.size() or _eng_ref.state.players[caster_id].spells_this_turn.size() != int(f["nth"]):
@@ -229,7 +273,7 @@ func _matches_spell_cast(ab: Ability, source: GameObject, caster_id: int, spell_
 			return false
 	## "your first instant or sorcery spell from your graveyard each turn", "your second creature spell each turn": which of the spells that
 	## answer to all of that this one is
-	if f.has("nth_match") and _eng_ref != null and caster_id >= 0 and caster_id < _eng_ref.state.players.size():
+	if (f.has("nth_match") or f.has("nth_from")) and _eng_ref != null and caster_id >= 0 and caster_id < _eng_ref.state.players.size():
 		var place := 0
 		for cast in _eng_ref.state.players[caster_id].spells_cast:
 			var was := cast as GameObject
@@ -240,7 +284,7 @@ func _matches_spell_cast(ab: Ability, source: GameObject, caster_id: int, spell_
 			if q is Dictionary and not (q as Dictionary).is_empty() and not Query._matches(was, source, q):
 				continue
 			place += 1
-		if place != int(f["nth_match"]):
+		if place != int(f.get("nth_match", place)) or place < int(f.get("nth_from", 0)):
 			return false
 	return true
 
@@ -252,12 +296,19 @@ func on_enter_battlefield(engine: RulesEngine, obj: GameObject) -> void:
 	_fire(engine, "ENTERS_BATTLEFIELD", obj, obj, _ctx_for(engine, obj))
 
 
+static var _crown: Ability = null
+
+
 func on_combat_damage_to_player(engine: RulesEngine, source: GameObject, defender_id: int, amount: int) -> void:
 	if source == null or amount <= 0:
 		return
 	## CR 724.2: combat damage to the monarch makes the attacker's controller the monarch.
+	## (a triggered ability of its own: until it resolves the player hit is still the monarch, Tamiyo, Upriser Crowned)
 	if defender_id == engine.state.monarch_id and source.controller_id != defender_id:
-		engine.set_monarch(source.controller_id)
+		if _crown == null:
+			_crown = IrLoader.new().from_dict({"abilities": [{"kind": "TRIGGERED", "trigger": {"on": "RULE"}, "costs": [], "targets": [], "restrictions": [],
+				"effects": [{"kind": "BECOME_MONARCH", "params": {}}], "text": "Its controller becomes the monarch."}]})[0]
+		_put_trigger(engine, source, _crown, _ctx_for(engine, source))
 	var ctx := _ctx_for(engine, source)
 	ctx["amount"] = amount
 	ctx["defender"] = defender_id
@@ -276,6 +327,7 @@ func on_combat_damage_to_player(engine: RulesEngine, source: GameObject, defende
 		cast_copy.params = {"object_id": int(enc), "label": "Cipher"}
 		engine.put_synthetic(source, source.controller_id, [cast_copy], ctx)
 	## "Whenever one or more Dragons you control deal combat damage to an opponent" (Parapet Thrasher): once per damage step.
+	## (on_combat_damage_to_thing: "... to a player or planeswalker / battle", the other half of those)
 	for gw in _battlefield(engine):
 		for gab in _triggered(engine, gw, "GROUP_COMBAT_DAMAGE_TO_OPPONENT"):
 			if gw.controller_id == defender_id or source.controller_id != gw.controller_id:
@@ -309,6 +361,8 @@ func on_becomes_target(engine: RulesEngine, target: GameObject, by_player: int) 
 func on_cycled(engine: RulesEngine, card: GameObject, owner_id: int) -> void:
 	if card == null:
 		return
+	var facts: Dictionary = engine.state.players[owner_id].turn_facts
+	facts["cycled"] = int(facts.get("cycled", 0)) + 1
 	var x := int(card.marks.get("paid_x", 0))
 	for ab in _triggered(engine, card, "CYCLED_SELF"):
 		_put_trigger(engine, card, ab, {object_id = card.object_id, player_id = owner_id, x = x})
@@ -361,12 +415,14 @@ func on_discarded(engine: RulesEngine, card: GameObject, owner_id: int) -> void:
 					var waiting: Variant = _batch_seen[dkey]
 					if waiting is StackEntry:
 						(waiting as StackEntry).ctx["amount"] = int((waiting as StackEntry).ctx.get("amount", 1)) + 1
+						((waiting as StackEntry).ctx.get_or_add("object_ids", []) as Array).append(card.object_id)
 					continue
 				## ("for the first time each turn": this is the first card of the batch)
 				if bool(ab.trigger.get("first_each_turn", false)) and int(engine.state.players[owner_id].turn_facts.get("discarded", 0)) != 1:
 					continue
 				var bctx := ctx.duplicate()
 				bctx["amount"] = 1
+				bctx["object_ids"] = [card.object_id]
 				_put_trigger(engine, src, ab, bctx)
 				var btop: StackEntry = (engine.state.stack as MagicStack).top()
 				_batch_seen[dkey] = btop if btop != null and btop.source_id == src.object_id else true
@@ -375,8 +431,8 @@ func on_discarded(engine: RulesEngine, card: GameObject, owner_id: int) -> void:
 
 
 ## "Whenever a player / an opponent / you taps a land for mana": ctx.object_id is the land ("that land"), ctx.player_id who tapped it.
-func on_tap_for_mana(engine: RulesEngine, land: GameObject, tapper: int) -> void:
-	var ctx := {object_id = land.object_id, player_id = tapper}
+func on_tap_for_mana(engine: RulesEngine, land: GameObject, tapper: int, made: Array = []) -> void:
+	var ctx := {object_id = land.object_id, player_id = tapper, mana_made = made}
 	for src in _battlefield(engine):
 		for ab in _triggered(engine, src, "TAPPED_FOR_MANA"):
 			var who := str(ab.trigger.get("who", "ANY"))
@@ -385,6 +441,9 @@ func on_tap_for_mana(engine: RulesEngine, land: GameObject, tapper: int) -> void
 			if who == "YOU" and src.controller_id != tapper:
 				continue
 			if str(ab.trigger.get("scope", "")) == "SELF" and src.object_id != land.object_id:
+				continue
+			## "Whenever fortified land is tapped for mana"
+			if str(ab.trigger.get("scope", "")) == "HOST" and src.attached_to != land.object_id:
 				continue
 			## "a nonbasic land", "an Island", "an artifact"
 			var tq: Variant = ab.trigger.get("filter", {"type": "land"})
@@ -397,6 +456,7 @@ func on_tap_for_mana(engine: RulesEngine, land: GameObject, tapper: int) -> void
 func on_combat_damage_to_creature(engine: RulesEngine, source: GameObject, damaged: GameObject, amount: int) -> void:
 	if source == null or damaged == null or amount <= 0:
 		return
+	source.marks["struck_creature_turn"] = engine.state.turn_number
 	var ctx := _ctx_for(engine, source)
 	ctx["amount"] = amount
 	ctx["object_id"] = damaged.object_id
@@ -444,11 +504,11 @@ func on_event(engine: RulesEngine, e: GameEvent) -> void:
 						over["amount"] = int(p["excess"])
 						_fire(engine, "EXCESS_DAMAGE", hurt, hurt, over)
 		EngineEnums.EventType.DRAW:
-			_on_draw(engine, e.player_id, int(p.get("nth", 0)), bool(p.get("step_draw", false)))
+			_on_draw(engine, e.player_id, int(p.get("nth", 0)), bool(p.get("step_draw", false)), int(p.get("to_id", 0)))
 		EngineEnums.EventType.LIFE_CHANGE:
 			_tally_life(engine, int(p.get("to_player", e.player_id)), int(p.get("amount", 0)), bool(p.get("gain", false)))
 			if bool(p.get("gain", false)):
-				_on_life_gained(engine, int(p.get("to_player", e.player_id)), int(p.get("amount", 0)))
+				_on_life_gained(engine, int(p.get("to_player", e.player_id)), int(p.get("amount", 0)), p.get("by_spell"))
 
 
 func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
@@ -462,6 +522,12 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 				if gab.trigger.has("came_from") and from_z != Query._zone_id(str(gab.trigger["came_from"])):
 					continue
 				_put_trigger(engine, landed, gab, {object_id = landed.object_id, player_id = landed.owner_id})
+	## "When ~ is put into your hand from your graveyard" (Golgari Brownscale)
+	if to_z == EngineEnums.ZoneId.HAND and from_z == EngineEnums.ZoneId.GRAVEYARD:
+		var home: GameObject = engine.state.objects.get(int(p.get("to_id", 0)))
+		if home != null and home.zone == EngineEnums.ZoneId.HAND:
+			for hab in _triggered(engine, home, "GRAVEYARD_TO_HAND"):
+				_put_trigger(engine, home, hab, {object_id = home.object_id, player_id = home.owner_id})
 	## Syr Konrad: a card reaches a graveyard from anywhere but the battlefield, or leaves its owner's graveyard.
 	if to_z == EngineEnums.ZoneId.GRAVEYARD and from_z != EngineEnums.ZoneId.BATTLEFIELD and from_z != -1:
 		_graveyard_watch(engine, "CARD_TO_GRAVEYARD", int(p.get("to_id", 0)))
@@ -469,18 +535,25 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 	## only (a token isn't a card).
 	if to_z == EngineEnums.ZoneId.GRAVEYARD and from_z != -1 and not bool(p.get("was_token", false)):
 		_graveyard_watch(engine, "CARD_TO_GY_ANY", int(p.get("to_id", 0)), from_z)
-	if to_z in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.LIBRARY] and from_z != to_z and not bool(p.get("was_token", false)):
+	if to_z in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.LIBRARY, EngineEnums.ZoneId.COMMAND] and from_z != to_z and not bool(p.get("was_token", false)):
 		var went: GameObject = engine.state.objects.get(int(p.get("to_id", 0)))
 		if went != null:
-			Events.tell(engine, "EV_MOVED", {"player": went.owner_id, "objs": [went], "from": from_z, "to": to_z})
+			Events.tell(engine, "EV_MOVED", {"player": went.owner_id, "objs": [went], "from": from_z, "to": to_z, "by": int(p.get("by", -1)),
+				"yours": int(p.get("from_controller", went.owner_id)) if from_z == EngineEnums.ZoneId.BATTLEFIELD else went.owner_id})
 	if from_z == EngineEnums.ZoneId.GRAVEYARD and to_z != EngineEnums.ZoneId.GRAVEYARD:
 		_graveyard_watch(engine, "LEAVES_GRAVEYARD", int(p.get("to_id", 0)))
 		var left_card: GameObject = engine.state.objects.get(int(p.get("to_id", 0)))
 		if left_card != null and left_card.owner_id >= 0:
 			engine.state.players[left_card.owner_id].graveyard_left_turn = engine.state.turn_number
+			if left_card.definition is CardDefinition and (left_card.definition as CardDefinition).is_creature():
+				engine.note_fact(left_card.owner_id, "creature_left_yard")
 	if to_z == EngineEnums.ZoneId.BATTLEFIELD:
 		var obj: GameObject = engine.state.objects.get(int(p.get("to_id", 0)))
 		if obj != null and obj.zone == EngineEnums.ZoneId.BATTLEFIELD:
+			if obj.marks.has("copy_then"):
+				AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.copied(engine, obj)
+			AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.LarkEffects.entered(engine, obj)
+			AbilityExecutor.DipperEffects.entered(engine, obj)
 			var ectx := _ctx_for(engine, obj)
 			ectx["from_zone"] = from_z
 			_fire(engine, "ENTERS_BATTLEFIELD", obj, obj, ectx)
@@ -500,6 +573,8 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 			toughness = int(lki.get("toughness", 0)),
 			counters = lki.get("counters", {}),
 			damaged_by = lki.get("damaged_by", []),
+			alone = bool(lki.get("alone", false)),
+			base_power = lki.get("base_power"),
 			## the card where it went (CR 400.7: a new object), for "return that card to its owner's hand"
 			new_id = int(p.get("to_id", 0)),
 			was_token = bool(p.get("was_token", false)),
@@ -507,8 +582,12 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 			was = ghost,
 			had = lki.get("abilities"),
 			to_zone = to_z,
+			by = int(p.get("by", -1)),
+			destroyed = bool(p.get("destroyed", false)),
 			was_creature = bool(lki.get("creature", ghost.definition is CardDefinition and (ghost.definition as CardDefinition).is_creature())),
 		}
+		if not engine.state.ties.is_empty():
+			AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.LarkEffects.WrenEffects.left(engine, ghost.object_id, to_z)
 		if to_z == EngineEnums.ZoneId.GRAVEYARD or to_z == EngineEnums.ZoneId.EXILE:
 			_fire(engine, "DIES_OR_EXILED", ghost, self_obj, ctx)
 		if to_z == EngineEnums.ZoneId.GRAVEYARD:
@@ -518,7 +597,7 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 		## "Whenever you sacrifice a Food" / "Whenever a player sacrifices a permanent": the sacrificed permanent is in ctx.object_id.
 		if bool(p.get("sacrificed", false)):
 			if ghost.controller_id >= 0 and ghost.definition is CardDefinition:
-				engine.state.players[ghost.controller_id].sacrificed_this_turn.append((ghost.definition as CardDefinition).type_line)
+				engine.state.players[ghost.controller_id].sacrificed_this_turn.append(("Token " if bool(p.get("was_token", false)) else "") + (ghost.definition as CardDefinition).type_line)
 			for src in _battlefield(engine):
 				for sab in _triggered(engine, src, "SACRIFICED"):
 					var who := str(sab.trigger.get("who", "ANY"))
@@ -532,7 +611,8 @@ func _on_zone_change(engine: RulesEngine, p: Dictionary) -> void:
 					if bool(sab.trigger.get("batch", false)):
 						var sctx := ctx.duplicate()
 						sctx["amount"] = 1
-						_put_together(engine, src, sab, sctx, "sac%d_%s_%d" % [src.object_id, str(sab.ability_id), engine._zone_seq])
+						for _i in trigger_count(engine, "SACRIFICED", ghost, src, ctx):
+							_put_together(engine, src, sab, sctx.duplicate(), "sac%d_%s_%d_%d" % [src.object_id, str(sab.ability_id), engine._zone_seq, _i])
 						continue
 					_put_trigger(engine, src, sab, ctx)
 			## "When you sacrifice ~" (Daemogoth Woe-Eater): the card's own trigger, from where it went (it left the battlefield).
@@ -569,8 +649,9 @@ func _graveyard_watch(engine: RulesEngine, on: String, card_id: int, from_z: int
 				continue
 			## "Whenever one or more cards leave your graveyard": once per batch of events read together (CR 603.2c).
 			if bool(ab.trigger.get("batch", false)):
-				_put_together(engine, src, ab, {object_id = card.object_id, player_id = card.owner_id, amount = 1},
-					"%d_%s_%d" % [src.object_id, str(ab.ability_id), engine._zone_seq])
+				for _i in trigger_count(engine, on, card, src):
+					_put_together(engine, src, ab, {object_id = card.object_id, player_id = card.owner_id, amount = 1},
+						"%d_%s_%d_%d" % [src.object_id, str(ab.ability_id), engine._zone_seq, _i])
 				continue
 			_put_trigger(engine, src, ab, {object_id = card.object_id, player_id = card.owner_id})
 
@@ -581,7 +662,7 @@ func _on_attack(engine: RulesEngine, e: GameEvent) -> void:
 		var atk: GameObject = engine.state.objects.get(int(aid))
 		if atk != null and atk.zone == EngineEnums.ZoneId.BATTLEFIELD:
 			var actx := _ctx_for(engine, atk)
-			actx["defender"] = engine.defender_of(atk.object_id)
+			RulesEngine.AttackTargets.tell(engine, actx, atk.object_id)
 			## (all the attackers, for "Whenever ~ and at least two other creatures attack": battalion)
 			actx["attacker_ids"] = attackers.duplicate()
 			_fire(engine, "ATTACKS", atk, atk, actx)
@@ -598,7 +679,7 @@ func _on_attack(engine: RulesEngine, e: GameEvent) -> void:
 			continue
 		var hit := false
 		for caid in attackers:
-			if engine.defender_of(int(caid)) == cursed:
+			if RulesEngine.AttackTargets.player_of(engine, int(caid)) == cursed:
 				hit = true
 				break
 		if not hit:
@@ -614,15 +695,17 @@ func _on_attack(engine: RulesEngine, e: GameEvent) -> void:
 			var oq: Variant = opp_ab.trigger.get("attacker_filter")
 			var counted_opp := attackers.filter(func(a) -> bool:
 				var ao2: GameObject = engine.state.objects.get(int(a))
-				return ao2 != null and (not bool(opp_ab.trigger.get("to_you", false)) or engine.defender_of(int(a)) == opp_src.controller_id) \
+				return ao2 != null and (not bool(opp_ab.trigger.get("to_you", false)) \
+						or RulesEngine.AttackTargets.attacks(engine, int(a), opp_src.controller_id, bool(opp_ab.trigger.get("walkers", false)))) \
 					and (not (oq is Dictionary) or Query._matches(ao2, opp_src, oq)))
 			if not counted_opp.is_empty() and counted_opp.size() >= int(opp_ab.trigger.get("attackers_min", 1)):
 				_put_trigger(engine, opp_src, opp_ab, {player_id = e.player_id, amount = counted_opp.size(), object_ids = counted_opp})
 	var first_attacker: GameObject = engine.state.objects.get(int(attackers[0]))
 	for src in _battlefield(engine):
-		if src.controller_id != e.player_id:
-			continue
 		for ab in _triggered(engine, src, "ATTACKS"):
+			## (yours, or watched for you on something of theirs: "Whenever you attack this turn, ... to that creature")
+			if int(ab.watch.get("controller", src.controller_id)) != e.player_id:
+				continue
 			## "one or more Elves you control attack": only the attackers of that kind count.
 			var counted := attackers.size()
 			var those := attackers.duplicate()
@@ -636,7 +719,9 @@ func _on_attack(engine: RulesEngine, e: GameEvent) -> void:
 			if str(ab.trigger.get("scope", "SELF")) == "YOU" and counted >= int(ab.trigger.get("attackers_min", 1)):
 				## (creatures attacking cause it, so "triggers an additional time" statics about attacking apply: Isshin)
 				for _i in trigger_count(engine, "YOU_ATTACK", first_attacker, src):
-					_put_trigger(engine, src, ab, {player_id = e.player_id, amount = counted, object_ids = those})
+					_put_trigger(engine, src, ab, {player_id = e.player_id, amount = counted, object_ids = those}, true)
+		if src.controller_id != e.player_id:
+			continue
 		## Exalted granted by an effect (Merchant of Truth: "Clues you control have exalted"): the same +1/+1.
 		if attackers.size() == 1 and _triggered(engine, src, "ATTACKS_ALONE").is_empty() and engine.has_keyword(src, "Exalted"):
 			var ex_fx := AbilityEffect.new()
@@ -652,7 +737,7 @@ func _on_attack(engine: RulesEngine, e: GameEvent) -> void:
 				if aaf is Dictionary and not (aaf as Dictionary).is_empty() and (lone == null or not Query._matches(lone, src, aaf)):
 					continue
 				for _i in trigger_count(engine, "ATTACKS_ALONE", lone, src):
-					_put_trigger(engine, src, ab2, {player_id = e.player_id, object_id = int(attackers[0])})
+					_put_trigger(engine, src, ab2, {player_id = e.player_id, object_id = int(attackers[0])}, true)
 
 
 ## Blocks: "whenever this creature blocks" (BLOCKS) and "whenever this creature becomes blocked" (BECOMES_BLOCKED,
@@ -668,6 +753,12 @@ func _on_block(engine: RulesEngine, p: Dictionary) -> void:
 	if blocker != null and blocker.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		var ctx := _ctx_for(engine, blocker)
 		ctx["attacker_id"] = aid
+		ctx["blocker_id"] = bid
+		## (a creature that blocks several attackers blocks once: CR 509.3a, 509.3c)
+		var now_id := (engine.state.combat as CombatState).get_instance_id() if engine.state.combat is CombatState else 0
+		var its_blocks: Array = engine.state.blocks_this_turn.filter(func(b: Dictionary) -> bool: return int(b["combat"]) == now_id and (b["blocker"] as GameObject).object_id == bid)
+		ctx["blocking"] = maxi(1, its_blocks.size())
+		ctx["blocks_again"] = its_blocks.size() > 1 and (its_blocks[0]["attacker"] as GameObject).object_id != aid
 		blocker.marks["fought_turn"] = engine.state.turn_number
 		blocker.marks["fought_in"] = (engine.state.combat as CombatState).get_instance_id() if engine.state.combat is CombatState else 0
 		_fire(engine, "BLOCKS", blocker, blocker, ctx)
@@ -677,8 +768,14 @@ func _on_block(engine: RulesEngine, p: Dictionary) -> void:
 	var bctx := _ctx_for(engine, attacker)
 	bctx["blocker_ids"] = [bid]
 	bctx["blocker_count"] = 1
-	bctx["defender"] = engine.defender_of(aid)
+	RulesEngine.AttackTargets.tell(engine, bctx, aid)
 	_fire(engine, "BLOCKED_BY", attacker, attacker, bctx)
+	became_blocked(engine, attacker)
+
+
+## Once in a combat, however many creatures block it, or when an effect says so (CR 509.3c).
+func became_blocked(engine: RulesEngine, attacker: GameObject) -> void:
+	var aid := attacker.object_id
 	var key := "%d_%d_%d" % [engine.state.turn_number, engine.state.combats_this_turn, aid]
 	if _blocked_seen.has(key):
 		return
@@ -686,10 +783,11 @@ func _on_block(engine: RulesEngine, p: Dictionary) -> void:
 	var ids: Array = []
 	if engine.state.combat is CombatState:
 		ids = ((engine.state.combat as CombatState).blockers.get(aid, []) as Array).duplicate()
+		ids.erase(0)  ## (blocked by nothing)
 	var ctx2 := _ctx_for(engine, attacker)
 	ctx2["blocker_ids"] = ids
 	ctx2["blocker_count"] = ids.size()
-	ctx2["defender"] = engine.defender_of(aid)
+	RulesEngine.AttackTargets.tell(engine, ctx2, aid)
 	_fire(engine, "BECOMES_BLOCKED", attacker, attacker, ctx2)
 
 
@@ -724,7 +822,8 @@ func _on_step_begin(engine: RulesEngine, step: int, active: int) -> void:
 		engine.draw_card(active)
 	for src in _battlefield(engine):
 		for ab in _triggered(engine, src, "BEGIN_STEP"):
-			if str(ab.trigger.get("step", "")) != step_name:
+			var at_step := str(ab.trigger.get("step", ""))
+			if at_step != step_name and not (at_step == "MAIN" and step_name in ["MAIN1", "MAIN2"]):
 				continue
 			var whose := str(ab.trigger.get("whose", "YOURS"))
 			if whose == "YOURS" and src.controller_id != active:
@@ -775,7 +874,7 @@ func _tally_life(engine: RulesEngine, pid: int, amount: int, gain: bool) -> void
 	if gain:
 		engine.state.players[pid].life_gained_this_turn += amount
 		Events.tell(engine, "EV_LIFE_GAINED", {"player": pid, "n": amount})
-	else:
+	elif not engine.player_held(pid, "less life"):
 		Events.tell(engine, "EV_LIFE_LOST", {"player": pid, "n": amount})
 		var first := engine.state.players[pid].life_lost_this_turn == 0 and engine.state.active_player_id == pid
 		engine.state.players[pid].life_lost_this_turn += amount
@@ -799,7 +898,18 @@ func _tally_life(engine: RulesEngine, pid: int, amount: int, gain: bool) -> void
 
 
 ## "Whenever you / an opponent / a player draws a card": the drawer is the trigger's player.
-func _on_draw(engine: RulesEngine, drawer: int, nth: int = 0, step_draw: bool = false) -> void:
+func _on_draw(engine: RulesEngine, drawer: int, nth: int = 0, step_draw: bool = false, card_id: int = 0) -> void:
+	var drawn: GameObject = engine.state.objects.get(card_id)
+	## "Reveal the first card you draw each turn." (Primitive Etchings, Rowen)
+	if nth == 1 and drawn != null and drawn.definition is CardDefinition:
+		for rule in RulesEngine.RuleWords.standing(engine.state, "show_first_draw"):
+			## ("You may reveal the first card you draw each turn": only one that does something for being shown)
+			var only: Variant = (rule[1] as Dictionary).get("shows")
+			if only is Dictionary and not Query._matches(drawn, rule[0], only):
+				continue
+			if (rule[0] as GameObject).controller_id == drawer and (str((rule[1] as Dictionary)["show_first_draw"]) != "OWN" or engine.state.active_player_id == drawer):
+				engine.state.log.append(EngineEnums.EventType.NOTE, drawer, {text = "%s reveals %s." % [str(engine.state.players[drawer].name), (drawn.definition as CardDefinition).name]})
+				break
 	for src in _battlefield(engine):
 		for ab in _triggered(engine, src, "DRAWS"):
 			if step_draw and bool(ab.trigger.get("not_draw_step", false)):
@@ -812,10 +922,12 @@ func _on_draw(engine: RulesEngine, drawer: int, nth: int = 0, step_draw: bool = 
 				continue
 			if bool(ab.trigger.get("in_draw_step", false)) and not step_draw:
 				continue
-			_put_trigger(engine, src, ab, {player_id = drawer})
+			if ab.trigger.has("card") and (drawn == null or not Query._matches(drawn, src, ab.trigger["card"])):
+				continue
+			_put_trigger(engine, src, ab, {player_id = drawer, drawn_id = card_id})
 
 
-func _on_life_gained(engine: RulesEngine, player_id: int, amount: int) -> void:
+func _on_life_gained(engine: RulesEngine, player_id: int, amount: int, by_spell: Variant = null) -> void:
 	if amount <= 0:
 		return
 	for src in _battlefield(engine):
@@ -825,7 +937,7 @@ func _on_life_gained(engine: RulesEngine, player_id: int, amount: int) -> void:
 			## "Whenever you gain life for the first time each turn" (Vanguard Seraph).
 			if bool(ab.trigger.get("first_each_turn", false)) and engine.state.players[player_id].life_gained_this_turn != amount:
 				continue
-			_put_trigger(engine, src, ab, {player_id = player_id, amount = amount})
+			_put_trigger(engine, src, ab, {player_id = player_id, amount = amount}.merged({by_spell = by_spell} if by_spell != null else {}))
 
 
 ## `subject` is the object the event is about; `self_obj` is the object that carries the "this
@@ -850,7 +962,17 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 				if (gab as Ability).kind == &"TRIGGERED" and not (gab as Ability).unparsed and str((gab as Ability).trigger.get("zone", "")) != "GRAVEYARD" \
 						and (str((gab as Ability).trigger.get("on", "")) == on or ((gab as Ability).trigger.get("also_on", []) as Array).has(on)) and not tlist.has(gab):
 					tlist.append(gab)
+		## Devour, tribute and unleash are part of entering too (CR 702.82, 702.104, 702.98), but may wait for an answer: they go on top of
+		## its "when ~ enters" abilities, so those see what was sacrificed or paid.
+		var entering: Array = tlist.filter(_as_it_enters) if on == "ENTERS_BATTLEFIELD" else []
+		if not entering.is_empty():
+			tlist = tlist.filter(func(t: Ability) -> bool: return not entering.has(t))
+			if same:
+				tlist.append_array(entering)
 		for ab in tlist:
+			if entering.has(ab):
+				_put_trigger(engine, w, ab, ctx, true)
+				continue
 			## "~ enters with two +1/+1 counters on it" isn't a trigger: it's how the permanent enters (CR 614.1c), so it
 			## happens at once (before a 0/0 would die), once, and trigger stoppers or Panharmonicon don't touch it.
 			if on == "ENTERS_BATTLEFIELD" and bool(ab.trigger.get("enters_with", false)):
@@ -858,12 +980,18 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 					_apply_enters_with(engine, w, ab, ctx)
 				continue
 			if _scope_ok(engine, ab, w, subject, same):
+				## "When you unlock this door": the half the ability is printed on
+				if ab.trigger.has("door") and int(ab.trigger["door"]) != int(ctx.get("door", -1)):
+					continue
 				if _trigger_stopped(engine, on, subject, w):
 					continue
 				## "Whenever a creature dealt damage by ~ this turn dies" (Sengir Vampire): ~ damaged it this turn (last known).
 				if bool(ab.trigger.get("damaged_by_self", false)) and not (ctx.get("damaged_by", []) as Array).has(w.object_id):
 					continue
 				if bool(ab.trigger.get("damaged_by_host", false)) and (w.attached_to == 0 or not (ctx.get("damaged_by", []) as Array).has(w.attached_to)):
+					continue
+				## ("Whenever you put one or more +1/+1 counters on ~")
+				if on == "COUNTERS_PUT" and bool(ab.trigger.get("by_you", false)) and int(ctx.get("by", w.controller_id)) != w.controller_id:
 					continue
 				## "Whenever ~ and at least two other creatures attack" (battalion): enough other attackers of that kind.
 				if ab.trigger.has("others_min") and on == "ATTACKS":
@@ -880,20 +1008,42 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 					continue
 				if on in ["DAMAGED", "EXCESS_DAMAGE"] and (bool(ab.trigger.get("noncombat_only", false)) and bool(ctx.get("combat", false)) or int(ctx.get("amount", 0)) < int(ab.trigger.get("min", 0))):
 					continue
+				if on == "DAMAGED" and ab.trigger.get("by") is Dictionary:
+					var dealt_it: GameObject = engine.state.objects.get(int(ctx.get("damage_source", 0)))
+					if dealt_it == null or not Query._matches(dealt_it, w, ab.trigger["by"]):
+						continue
 				## ("that source's controller" is who "that player" is)
 				if on == "DAMAGED" and str(ab.trigger.get("about", "")) == "DEALER":
 					ctx = ctx.duplicate()
 					ctx["player_id"] = int(ctx.get("source_controller", -1))
+				elif on == "COMBAT_DAMAGE_TO_PLAYER" and str(ab.trigger.get("about", "")) == "DEALER" and subject != null:
+					ctx = ctx.duplicate()
+					ctx["player_id"] = subject.controller_id
 				## (several creatures dealing it combat damage at once: it's dealt damage once, that much in all)
 				if on == "DAMAGED" and bool(ctx.get("combat", false)) and not bool(ab.trigger.get("each_source", false)) and not ab.trigger.has("min"):
-					for _j in trigger_count(engine, on, subject, w):
+					for _j in trigger_count(engine, on, subject, w, ctx):
 						_put_together(engine, w, ab, ctx, "hurt%d_%d_%s_%d_%d" % [w.object_id, subject.object_id, str(ab.ability_id), engine._zone_seq, _j])
 					continue
 				## "Whenever a creature deals combat damage to you" (Hixus, Prison Warden): you are the damaged player.
 				if bool(ab.trigger.get("to_you", false)) and int(ctx.get("defender", -1)) != w.controller_id:
 					continue
+				## "attacks you" or "... you or a planeswalker you control", "attacks a battle"; "combat damage to a player or battle"
+				if (bool(ab.trigger.get("to_you", false)) or bool(ab.trigger.get("to_opponent", false)) or ab.trigger.has("at_type")) \
+						and not RulesEngine.AttackTargets.fits(ab.trigger, str(ctx.get("attacked_kind", ""))):
+					continue
+				if ctx.has("hit_kind") and str(ab.trigger.get("or_to", "")) != str(ctx["hit_kind"]):
+					continue
 				## "Whenever ~ blocks a creature with flying" (High-Rise Sawjack): the creature it blocks must match.
 				var vs: Variant = ab.trigger.get("vs_filter")
+				## ("when a Faerie is championed with ~": the card in exile)
+				if on == "CHAMPIONED" and vs is Dictionary:
+					var champ: GameObject = engine.state.objects.get(int(ctx.get("partner", 0)))
+					if champ == null or not Query._matches(champ, w, vs):
+						continue
+				if on == "BLOCKS" and int(ctx.get("blocking", 1)) < int(ab.trigger.get("min_blocking", 1)):
+					continue
+				if on == "BLOCKS" and bool(ctx.get("blocks_again", false)) and not (vs is Dictionary or bool(ab.trigger.get("one_by_one", false)) or str(ab.trigger.get("about", "")) == "PARTNER"):
+					continue
 				if vs is Dictionary and on == "BLOCKS":
 					var other: GameObject = engine.state.objects.get(int(ctx.get("attacker_id", 0)))
 					if other == null or not Query._matches(other, w, vs):
@@ -947,31 +1097,43 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 				if bool(ab.trigger.get("batch", false)):
 					var together := tctx.duplicate()
 					together["amount"] = 1
-					for _k in trigger_count(engine, on, subject, w):
+					for _k in trigger_count(engine, on, subject, w, ctx):
 						_put_together(engine, w, ab, together, "%s%d_%s_%d_%d" % [on, w.object_id, str(ab.ability_id), engine._zone_seq, _k])
 					continue
-				for _i in trigger_count(engine, on, subject, w):
-					_put_trigger(engine, w, ab, tctx)
+				for _i in trigger_count(engine, on, subject, w, ctx):
+					_put_trigger(engine, w, ab, tctx, true)
+
+
+static var _rule_texts := {}
 
 
 ## The permanents whose printed text can change how often things trigger (cheap pre-filter: most boards have none).
 func _trigger_rule_sources(engine: RulesEngine, spec_key: String) -> Array:
 	var out: Array = []
 	for o in _battlefield(engine):
-		var low := (o.definition as CardDefinition).oracle_text.to_lower()
-		if not (low.contains("additional time") or low.contains("cause abilities") or low.contains("cause triggered abilities")):
+		var text := (o.definition as CardDefinition).oracle_text
+		if not _rule_texts.has(text):
+			var low := text.to_lower()
+			_rule_texts[text] = low.contains("additional time") or low.contains("cause abilities") or low.contains("cause triggered abilities")
+		if not bool(_rule_texts[text]):
 			continue
 		for a in _abilities_of(engine, o):
 			var ab := a as Ability
 			if ab != null and ab.kind == &"STATIC" and ab.speaks(o, spec_key):
 				out.append([o, ab.static_spec[spec_key]])
+	## (one that something else gave it: 'Equipped creature has "If a creature dying causes ..."')
+	for pair in engine.state.layers.handed_statics(engine.state):
+		var given := pair[1] as Ability
+		if given.static_spec.has(spec_key) and given.speaks(pair[0], spec_key) and not bool(_rule_texts.get(((pair[0] as GameObject).definition as CardDefinition).oracle_text, false)):
+			out.append([pair[0], given.static_spec[spec_key]])
 	return out
 
 
 ## CR 603.2d: how many times a triggered ability of `watcher` triggers for event `on` about `subject`: once, plus one for each
 ## "... causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time" static
-## (Panharmonicon, Yarok, Teysa Karlov, Drivnod, Isshin, Wayta, Elesh Norn) controlled by the watcher's controller.
-func trigger_count(engine: RulesEngine, on: String, subject: GameObject, watcher: GameObject) -> int:
+## (Panharmonicon, Yarok, Teysa Karlov, Drivnod, Isshin, Wayta, Elesh Norn) controlled by the watcher's controller, plus one for each
+## "If a triggered ability of a Ninja creature you control triggers, that ability triggers an additional time" (static `twice`: whose abilities).
+func trigger_count(engine: RulesEngine, on: String, subject: GameObject, watcher: GameObject, ctx: Dictionary = {}) -> int:
 	var n := 1
 	if watcher == null:
 		return n
@@ -980,15 +1142,47 @@ func trigger_count(engine: RulesEngine, on: String, subject: GameObject, watcher
 		var spec: Dictionary = pair[1]
 		if src.controller_id != watcher.controller_id or not (spec.get("on", []) as Array).has(on):
 			continue
+		## ("a triggered ability of ~ or an emblem you own")
+		if str(spec.get("maker", "")) == "SELF_OR_EMBLEM" and watcher != src and not (watcher.zone == EngineEnums.ZoneId.COMMAND and not watcher.is_commander \
+				and not (engine.state.watches as Array).any(func(w: Dictionary) -> bool: return int(w["object_id"]) == watcher.object_id)):
+			continue
 		var sq: Variant = spec.get("subject", {})
 		if subject != null and sq is Dictionary and not (sq as Dictionary).is_empty() and not Query._matches(subject, src, sq):
 			continue
+		## ("If you gaining life causes ...", "If you casting or copying an instant or sorcery spell causes ...")
+		if bool(spec.get("by_you", false)) and int(ctx.get("player_id", -1)) != src.controller_id:
+			continue
+		## ("If a creature you control dealing combat damage to a player causes ...")
+		if bool(spec.get("combat_hit", false)) and on != "COMBAT_DAMAGE_TO_PLAYER" and not (bool(ctx.get("combat", false)) and ctx.has("defender")):
+			continue
 		n += 1
+	## Whose ability it is: the permanent, as it was when it has just left (CR 603.10a), or the spell on the stack.
+	var maker := watcher
+	if watcher.zone != EngineEnums.ZoneId.BATTLEFIELD and ctx.get("was") is GameObject and int(ctx.get("new_id", 0)) in [watcher.object_id, 0]:
+		maker = ctx["was"]
+	if maker.zone in [EngineEnums.ZoneId.BATTLEFIELD, EngineEnums.ZoneId.STACK]:
+		for pair2 in _trigger_rule_sources(engine, "twice"):
+			if _is_maker(engine, pair2[0], pair2[1], maker):
+				n += 1
+		if maker.zone == EngineEnums.ZoneId.BATTLEFIELD and engine.state.objects.has(maker.object_id) and engine.has_keyword(maker, "Triggers twice"):
+			n += 1
 	return n
+
+
+func _is_maker(_engine: RulesEngine, src: GameObject, spec: Dictionary, maker: GameObject) -> bool:
+	if bool(spec.get("host", false)):
+		return src.attached_to != 0 and src.attached_to == maker.object_id
+	if maker.zone == EngineEnums.ZoneId.STACK:
+		return spec.has("spell") and Query._matches(maker, src, spec["spell"])
+	return spec.has("query") and Query._matches(maker, src, spec["query"])
 
 
 ## "Creatures entering the battlefield don't cause abilities to trigger." (Torpor Orb, Hushbringer; Elesh Norn: only abilities
 ## of permanents its controller's opponents control). True when the event can't trigger `watcher`'s abilities.
+## The names of the events that are about something entering (OracleIr knows them).
+static var _enter_names: Array = []
+
+
 func _trigger_stopped(engine: RulesEngine, on: String, subject: GameObject, watcher: GameObject) -> bool:
 	if subject == null or watcher == null:
 		return false
@@ -1032,6 +1226,17 @@ func _scope_ok(engine: RulesEngine, ab: Ability, watcher: GameObject, subject: G
 	return true
 
 
+## Combat damage to a planeswalker or battle, for "Whenever ~ deals combat damage to a player or planeswalker" (`or_to`).
+func on_combat_damage_to_thing(engine: RulesEngine, source: GameObject, target: GameObject, amount: int) -> void:
+	var ctx := _ctx_for(engine, source)
+	ctx["amount"] = amount
+	ctx["defender"] = RulesEngine.AttackTargets.defended_by(engine, target)
+	ctx["player_id"] = ctx["defender"]
+	ctx["hit_kind"] = RulesEngine.AttackTargets.kind_of(engine, target)
+	ctx["attacked_object"] = target.object_id
+	_fire(engine, "COMBAT_DAMAGE_TO_PLAYER", source, source, ctx)
+
+
 func _ctx_for(engine: RulesEngine, obj: GameObject) -> Dictionary:
 	return {
 		object_id = obj.object_id,
@@ -1056,13 +1261,25 @@ static func ghost_of(p: Dictionary, now: GameObject) -> GameObject:
 	if bool(p.get("sacrificed", false)):
 		ghost.marks["sacrificed"] = true
 	var lki: Dictionary = p.get("lki", {})
+	if str(lki.get("gone_for", "")) != "":
+		ghost.marks["gone_for"] = lki["gone_for"]
 	## (its counters as it left: "a creature you control with a +1/+1 counter on it dies")
 	ghost.counters = (lki.get("counters", {}) as Dictionary).duplicate()
 	ghost.marks["lki_power"] = int(lki.get("power", 0))
 	ghost.marks["lki_toughness"] = int(lki.get("toughness", 0))
+	if p.get("old") is GameObject and (p["old"] as GameObject).face_down:
+		ghost.marks["lki_down"] = true
+	## (which permanent made it or put it there: "when the token leaves the battlefield", "the creature put onto the battlefield with ~")
+	if p.get("old") is GameObject:
+		for tie in ["made_by", "put_by"]:
+			if (p["old"] as GameObject).marks.has(tie):
+				ghost.marks[tie] = (p["old"] as GameObject).marks[tie]
 	## ("whenever a modified creature you control dies": what it was doing and wearing as it left, CR 603.10a)
 	if lki.has("situation"):
 		ghost.marks["lki_situation"] = lki["situation"]
+		ghost.tapped = bool((lki["situation"] as Dictionary).get("tapped", false))
+		ghost.suspected = bool((lki["situation"] as Dictionary).get("suspected", false))
+	ghost.is_commander = now != null and now.is_commander
 	if lki.has("now"):
 		ghost.marks["lki_now"] = lki["now"]
 		ghost.color_override = lki["colors"]
@@ -1074,16 +1291,68 @@ func _battlefield(engine: RulesEngine) -> Array:
 	var bf: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD)
 	if bf == null:
 		return out
+	var later := _came_later(engine)
 	for oid in bf.sources():
 		var o: GameObject = engine.state.objects.get(oid)
-		if o != null and o.definition is CardDefinition:
+		if o != null and o.definition is CardDefinition and not later.has(oid):
 			out.append(o)
+	out.append_array(gone_by_now(engine))
 	out.append_array(_graveyard_listeners(engine))
 	return out
 
 
-## Cards in graveyards with a triggered ability that works there (CR 113.6k: "Landfall - Whenever a land you control enters, you may
-## return ~ from your graveyard to the battlefield"). Looked up again only after something has moved.
+## The permanents that were there for the event being told but have left since: those that left later, and for something leaving the
+## battlefield what left at the same time (Blood Artist sees every creature that is destroyed with it, CR 603.10a). Each as it was.
+static func gone_by_now(engine: RulesEngine) -> Array:
+	var now := engine.telling
+	var out: Array = []
+	if now == null or engine.happened.size() < 2:
+		return out
+	var left: bool = now.type == EngineEnums.EventType.ZONE_CHANGE and int(now.payload.get("from_zone", -1)) == EngineEnums.ZoneId.BATTLEFIELD
+	var passed := false
+	var came := {}
+	for raw in engine.happened:
+		var ev := raw as GameEvent
+		if ev == now:
+			passed = true
+			continue
+		if ev == null or ev.type != EngineEnums.EventType.ZONE_CHANGE:
+			continue
+		if passed and int(ev.payload.get("to_zone", -1)) == EngineEnums.ZoneId.BATTLEFIELD:
+			came[int(ev.payload.get("to_id", 0))] = true
+		if int(ev.payload.get("from_zone", -1)) != EngineEnums.ZoneId.BATTLEFIELD or not (ev.payload.get("old") is GameObject):
+			continue
+		var was: GameObject = ev.payload["old"]
+		if (passed and not came.has(was.object_id)) or (not passed and left and ev.payload.has("group") and ev.payload["group"] == now.payload.get("group")):
+			if was.definition is CardDefinition and not was.face_down:
+				was.marks["as_left"] = ev.payload.get("lki", {})
+				was.marks["had_abilities"] = (was.marks["as_left"] as Dictionary).get("abilities", [])
+				out.append(was)
+	return out
+
+
+## What entered only after the event being told ("Destroy target creature. Return Blood Artist ..."): it didn't see it. What enters at the
+## same time sees the others enter.
+func _came_later(engine: RulesEngine) -> Dictionary:
+	var now := engine.telling
+	var out := {}
+	if now == null or engine.happened.size() < 2:
+		return out
+	var entering: bool = now.type == EngineEnums.EventType.ZONE_CHANGE and int(now.payload.get("to_zone", -1)) == EngineEnums.ZoneId.BATTLEFIELD
+	var passed := false
+	for raw in engine.happened:
+		var ev := raw as GameEvent
+		if ev == now:
+			passed = true
+		elif passed and ev != null and ev.type == EngineEnums.EventType.ZONE_CHANGE and int(ev.payload.get("to_zone", -1)) == EngineEnums.ZoneId.BATTLEFIELD \
+				and not (entering and (not ev.payload.has("group") or not now.payload.has("group") or ev.payload["group"] == now.payload["group"])):
+			out[int(ev.payload.get("to_id", 0))] = true
+	return out
+
+
+## Cards in graveyards, exile and the command zone with a triggered ability that works there (CR 113.6k: "Landfall - Whenever a land you control
+## enters, you may return ~ from your graveyard to the battlefield"; eminence: "if ~ is in the command zone or on the battlefield"). Looked up
+## again only after something has moved.
 var _gy_listeners: Array = []
 var _gy_seen: int = -1
 
@@ -1095,35 +1364,58 @@ func _graveyard_listeners(engine: RulesEngine) -> Array:
 		_gy_seen = engine.state.next_object_id
 		_gy_listeners = []
 		for p in engine.state.players:
-			var gy: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, p.player_id)
-			for oid in (gy.object_ids if gy != null else []):
-				var o: GameObject = engine.state.objects.get(oid)
-				if o != null and o.definition is CardDefinition and engine.layers.graveyard_trigger(o.definition as CardDefinition):
-					_gy_listeners.append(o)
-	return _gy_listeners.filter(func(g: GameObject) -> bool: return g.zone == EngineEnums.ZoneId.GRAVEYARD)
+			for place in [EngineEnums.ZoneId.GRAVEYARD, EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.COMMAND]:
+				var pile: Zone = engine.state.zones.get_zone(place, p.player_id)
+				for oid in (pile.object_ids if pile != null else []):
+					var o: GameObject = engine.state.objects.get(oid)
+					if o != null and not o.face_down and o.definition is CardDefinition and not _gy_listeners.has(o) and engine.layers.graveyard_trigger(o.definition as CardDefinition):
+						_gy_listeners.append(o)
+	return _gy_listeners.filter(func(g: GameObject) -> bool: return g.zone in [EngineEnums.ZoneId.GRAVEYARD, EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.COMMAND])
+
+
+## Whether an ability works where its card is now: `trigger.zone` is GRAVEYARD, EXILE, COMMAND or COMMAND_TOO (there and on the battlefield);
+## without it, only on the battlefield (or as the card left it, `leaving`).
+func _works_here(src: GameObject, ab: Ability, leaving: bool) -> bool:
+	match str(ab.trigger.get("zone", "")):
+		"GRAVEYARD":
+			return src.zone == EngineEnums.ZoneId.GRAVEYARD
+		"EXILE":
+			return src.zone == EngineEnums.ZoneId.EXILE
+		"COMMAND":
+			return src.zone == EngineEnums.ZoneId.COMMAND
+		"COMMAND_TOO":
+			return src.zone in [EngineEnums.ZoneId.COMMAND, EngineEnums.ZoneId.BATTLEFIELD]
+		"GRAVEYARD_TOO":
+			return src.zone in [EngineEnums.ZoneId.GRAVEYARD, EngineEnums.ZoneId.BATTLEFIELD]
+	return leaving or (src.zone != EngineEnums.ZoneId.GRAVEYARD and not (src.zone in [EngineEnums.ZoneId.EXILE, EngineEnums.ZoneId.COMMAND] and _gy_listeners.has(src)))
 
 
 ## `as_self`: the event is about `src` itself, which has already left the battlefield ("when ~ dies", CR 603.10a).
 func _triggered(engine: RulesEngine, src: GameObject, on: String, as_self: bool = false) -> Array:
 	var out: Array = []
-	## Quick reject: with no continuous effects around (which could grant abilities), a card without a printed ability for this event
-	## has nothing to find. Building its full ability list for every event and every permanent is what made late turns slow.
-	if engine.layers != null and engine.state.effects.is_empty() and src != null and src.definition is CardDefinition \
-			and not engine.layers.trigger_ons(src.definition as CardDefinition).has(on) and not engine.layers.any_ability_grants(engine.state):
+	## Quick reject: a card without a printed ability for this event, and that nothing gives one, has nothing to find.
+	## Building its full ability list for every event and every permanent is what made late turns slow.
+	if engine.layers != null and src != null and src.definition is CardDefinition and not src.marks.has("had_abilities") \
+			and not engine.layers.trigger_ons(src.definition as CardDefinition).has(on) and not engine.layers.statics_give(engine.state, on) \
+			and not engine.layers.effects_give(engine.state, src, on):
 		return out
 	for a in _abilities_of(engine, src):
 		var ab := a as Ability
 		## "Whenever ~ attacks or blocks": one ability listening to several events (`also_on`).
 		if ab != null and ab.kind == &"TRIGGERED" and not ab.unparsed and (str(ab.trigger.get("on", "")) == on or (ab.trigger.get("also_on", []) as Array).has(on)):
-			var gy_only := str(ab.trigger.get("zone", "")) == "GRAVEYARD"
-			var in_gy := src.zone == EngineEnums.ZoneId.GRAVEYARD
-			if gy_only != in_gy and (gy_only or not (as_self or on in ["CYCLED_SELF", "PUT_INTO_GRAVEYARD", "DISCARDED_SELF"])):
+			if not _works_here(src, ab, as_self or on in ["CYCLED_SELF", "PUT_INTO_GRAVEYARD", "DISCARDED_SELF"]):
+				continue
+			## ("As ~ transforms, ...": done as it happened, KeywordRules.does_at_once)
+			if bool(ab.trigger.get("at_once", false)):
 				continue
 			out.append(ab)
 	return out
 
 
 func _abilities_of(engine: RulesEngine, src: GameObject) -> Array:
+	## (one that has just left, gone_by_now: as it was)
+	if src != null and src.marks.get("had_abilities") is Array:
+		return src.marks["had_abilities"]
 	if engine.layers != null:
 		return engine.layers.abilities_for(engine.state, src)
 	if src == null or not (src.definition is CardDefinition):
@@ -1133,6 +1425,13 @@ func _abilities_of(engine: RulesEngine, src: GameObject) -> Array:
 		if a is Ability and not (a as Ability).granted:
 			out.append(a)
 	return out
+
+
+static func _as_it_enters(ab: Ability) -> bool:
+	if ab.effects.is_empty() or not (ab.effects[0] is AbilityEffect):
+		return false
+	var fx := ab.effects[0] as AbilityEffect
+	return str(fx.kind) == "AS_ENTERS" and str(fx.params.get("what", "")) in ["devour", "tribute", "unleash"]
 
 
 ## An "enters with N counters" line (read as an ENTERS_BATTLEFIELD ability marked enters_with): its effects run now, off the
@@ -1166,7 +1465,32 @@ func _with_mv(engine: RulesEngine, ctx: Dictionary) -> Dictionary:
 ## Puts the trigger on the stack. There is no target picker for triggers yet: each slot is filled by
 ## TargetingManager.auto_pick (harmful at the opponent, helpful at you). A trigger whose required
 ## target has no legal choice is not put on the stack (CR 603.3d).
-func _put_trigger(engine: RulesEngine, source: GameObject, ab: Ability, ctx: Dictionary = {}) -> void:
+## `counted`: how often it triggers has been worked out already (trigger_count).
+## Whether it's an ability of an attacking creature that triggered because it attacked.
+static func on_attack(engine: RulesEngine, source: GameObject, ab: Ability, ctx: Dictionary) -> bool:
+	if not str(ab.trigger.get("on", "")) in ["ATTACKS", "EV_ATTACK"] or not engine.state.combat is CombatState or not engine.is_creature_now(source) \
+			or not (engine.state.combat as CombatState).attacker_ids.has(source.object_id):
+		return false
+	var about: Array = ctx.get("object_ids", [ctx.get("object_id", source.object_id)])
+	return about.is_empty() or about.has(source.object_id)
+
+
+func _put_trigger(engine: RulesEngine, source: GameObject, ab: Ability, ctx: Dictionary = {}, counted: bool = false) -> void:
+	if ab.trigger.has("only_when") and not ctx.has("let"):
+		if not AbilityExecutor.HemEffects.NookEffects.BrimEffects.CrestEffects.DuneEffects.MireEffects.LarkEffects.lets(engine, source, ab, ctx):
+			return
+		ctx = ctx.merged({"let": true})
+		## ("... destroys a noncreature permanent you control, you may destroy target permanent that opponent controls")
+		if (ab.trigger["only_when"] as Dictionary).has("foe_did"):
+			ctx["player_id"] = int(ctx.get("by", -1))
+	if not counted:
+		var about: GameObject = engine.state.objects.get(int(ctx.get("object_id", 0)))
+		if about == null and ctx.get("was") is GameObject:
+			about = ctx["was"]
+		for _i in trigger_count(engine, str(ab.trigger.get("on", "")), about, source, ctx):
+			_put_trigger(engine, source, ab, ctx, true)
+		return
+
 	## "Unless it has a ... counter" gates: renown (once ever), undying / persist (checked on what it had).
 	var unless := str(ab.trigger.get("unless_counter", ""))
 	if unless != "":
@@ -1196,38 +1520,77 @@ func _put_trigger(engine: RulesEngine, source: GameObject, ab: Ability, ctx: Dic
 	entry.ability_id = ab.ability_id
 	entry.effects = ab.effects.duplicate()
 	entry.ctx = _with_mv(engine, ctx.duplicate())
+	## ("When you do, ..." knows what the ability before it knew, but its own targets are still to be chosen and checked, CR 603.12a, 608.2b)
+	for spent in ["pick_slots", "pick_base", "picked_targets", "target_mvs", "targets_checked", "fizzled", "pick_failed", "new_targets", "still_if", "still_ok"]:
+		entry.ctx.erase(spent)
 	if bool(ab.trigger.get("intervening", false)) and ab.trigger.get("condition") is Dictionary:
 		entry.ctx["still_if"] = ab.trigger["condition"]
+	## "Whenever one or more creatures you control deal combat damage to a player": once for everything dealt at the same time.
+	var waits: StackEntry = null
+	if bool(ab.trigger.get("once_per_damage", false)):
+		var hit := "%d to %d" % [engine.state.combat_damage_batch, int(ctx.get("defender", -1))]
+		var sum_key := "dealt by %s" % str(ab.ability_id)
+		var sum: Dictionary = source.marks.get(sum_key, {})
+		if str(sum.get("hit", "")) != hit:
+			sum = {"hit": hit, "amount": 0, "ids": []}
+			source.marks[sum_key] = sum
+		## ("you may return one of them to its owner's hand": all that did it)
+		(sum["ids"] as Array).append(int(ctx.get("object_id", 0)))
+		## ("mana value less than or equal to that damage": all of it)
+		sum["amount"] = int(sum["amount"]) + int(ctx.get("amount", 0))
+		entry.ctx.merge({"dealt": hit, "object_ids": (sum["ids"] as Array).duplicate(), "amount": int(sum["amount"])}, true)
+		for se in (engine.state.stack as MagicStack).entries:
+			var was := se as StackEntry
+			if was.ability_id == str(ab.ability_id) and was.source_id == source.object_id and str(was.ctx.get("dealt", "")) == hit:
+				was.ctx.merge({"object_ids": entry.ctx["object_ids"], "amount": entry.ctx["amount"]}, true)
+				waits = was
+		if waits != null and ab.targets.is_empty():
+			return
 	var outer_entry := engine.amount_entry
 	engine.amount_entry = entry
 	var settled := _choose_trigger_targets(engine, source, ab, entry)
 	engine.amount_entry = outer_entry
+	if waits != null:
+		## ("target card with mana value equal to the damage dealt": chosen again for the whole of it)
+		if settled:
+			waits.targets = entry.targets
+			waits.target_slots = entry.target_slots
+			waits.ctx.erase("pick_slots")
+			if entry.ctx.has("pick_slots"):
+				waits.ctx["pick_slots"] = entry.ctx["pick_slots"]
+		else:
+			(engine.state.stack as MagicStack).remove_by_stack_id(waits.stack_id)
+		return
 	if not settled:
 		return
-	## "Whenever one or more creatures you control deal combat damage to a player": once for everything dealt at the same time.
-	if bool(ab.trigger.get("once_per_damage", false)):
-		var hit := "%d to %d" % [engine.state.combat_damage_batch, int(ctx.get("defender", -1))]
-		if str(source.marks.get("dealt by %s" % str(ab.ability_id), "")) == hit:
-			## ("you may return one of them to its owner's hand": all that did it)
-			for se in (engine.state.stack as MagicStack).entries:
-				var was := se as StackEntry
-				if was.ability_id == str(ab.ability_id) and was.source_id == source.object_id and str(was.ctx.get("dealt", "")) == hit:
-					(was.ctx["object_ids"] as Array).append(int(ctx.get("object_id", 0)))
+	## "This ability triggers only once.": ever, for as long as it's this object
+	var limit := str(ab.trigger.get("share", ab.ability_id))
+	if bool(ab.trigger.get("only_once", false)) and source.trigger_turns.has(limit):
+		return
+	if bool(ab.trigger.get("once_per_turn", false)) or bool(ab.trigger.get("only_once", false)):
+		if int(source.trigger_turns.get(limit, -1)) == engine.state.turn_number:
 			return
-		source.marks["dealt by %s" % str(ab.ability_id)] = hit
-		entry.ctx["dealt"] = hit
-		entry.ctx["object_ids"] = [int(ctx.get("object_id", 0))]
-	if bool(ab.trigger.get("once_per_turn", false)):
-		if int(source.trigger_turns.get(str(ab.ability_id), -1)) == engine.state.turn_number:
-			return
-		source.trigger_turns[str(ab.ability_id)] = engine.state.turn_number
+		## ("You may ... Do this only once each turn.": it counts once they do it, AbilityExecutor.resolve)
+		if bool(ab.trigger.get("if_done", false)):
+			entry.ctx["if_done"] = limit
+		else:
+			source.trigger_turns[limit] = engine.state.turn_number
 	engine.state.next_stack_id += 1
 	(engine.state.stack as MagicStack).push(entry)
+	engine.DiceEffects.faced(engine, entry)
 	engine.state.log.append(EngineEnums.EventType.ABILITY_ACTIVATED, source.controller_id, {
 		object_id = source.object_id,
 		stack_id = entry.stack_id,
 		trigger = true,
 	})
+	## "Whenever a permanent entering causes a triggered ability to trigger" (Strict Proctor)
+	if _enter_names.is_empty():
+		_enter_names = OracleIr.new()._trigger_event_names("entering")
+	if _enter_names.has(str(ab.trigger.get("on", ""))):
+		Events.tell(engine, "EV_ENTER_TRIGGER", {"player": entry.controller_id, "objs": [source], "ctx": {"spell_stack_id": entry.stack_id, "object_id": source.object_id}})
+	## "Whenever a creature you control attacking causes a triggered ability of that creature to trigger" (Firebender Ascension)
+	if on_attack(engine, source, ab, ctx):
+		Events.did(engine, source.controller_id, "attack_trigger", {"objs": [source], "ctx": {"spell_stack_id": entry.stack_id, "object_id": source.object_id}})
 	## CR 700.13: a trigger put on the stack with a target an opponent has is a crime too. (A trigger whose controller chooses
 	## the targets as it resolves isn't counted here: see CLAUDE.md, CR 603.3d.)
 	## (a crime trigger targeting an opponent doesn't set itself off again here: the once-each-turn printed on most of them is the
@@ -1238,13 +1601,30 @@ func _put_trigger(engine: RulesEngine, source: GameObject, ab: Ability, ctx: Dic
 
 ## Fills the target slots of a trigger going on the stack; false when a required one has nothing legal (CR 603.3d).
 func _choose_trigger_targets(engine: RulesEngine, source: GameObject, ab: Ability, entry: StackEntry) -> bool:
-	var hostile := TargetingManager.effects_hostile(ab.effects)
+	engine.picks_for_trigger = true
+	var done := _choose_targets_of(engine, source, ab, entry, TargetingManager.effects_hostile(ab.effects))
+	engine.picks_for_trigger = false
+	return done
+
+
+func _choose_targets_of(engine: RulesEngine, source: GameObject, ab: Ability, entry: StackEntry, hostile: bool) -> bool:
 	for slot in TargetingManager.TargetGroups.open(ab.targets, func(n: Variant) -> int: return engine.executor._value(engine, entry, source, n), source.kicked):
+		slot = TargetingManager.TargetGroups.where_any(engine, slot, source.object_id)
 		if not (slot is Dictionary) or engine.targeting == null:
+			continue
+		## "... target opponent chosen at random"
+		if bool((slot as Dictionary).get("random", false)):
+			var luck := engine.random_target(slot, source.object_id, entry.targets)
+			if luck == TargetingManager.NO_TARGET and not bool((slot as Dictionary).get("optional", false)):
+				return false
+			entry.targets.append(luck)
+			entry.target_slots.append(slot)
 			continue
 		## A person chooses their own trigger targets when there is a real choice (more than one legal target, or the
 		## "you may" kind): that is asked when the trigger resolves (AbilityExecutor.pick_trigger_targets).
-		if engine.interactive_seats.has(entry.controller_id):
+		## ("... target creature of defending player's choice")
+		var foe: int = engine.picker_of(slot, entry.controller_id, entry.ctx)
+		if engine.interactive_seats.has(entry.controller_id if foe < 0 else foe):
 			var legal: Array = engine.targeting.legal_ids(engine, slot, source.object_id)
 			if legal.size() > 1 or (legal.size() == 1 and bool((slot as Dictionary).get("optional", false))):
 				var pend: Array = entry.ctx.get("pick_slots", [])
@@ -1254,7 +1634,7 @@ func _choose_trigger_targets(engine: RulesEngine, source: GameObject, ab: Abilit
 				entry.targets.append(TargetingManager.NO_TARGET)
 				entry.target_slots.append(slot)
 				continue
-		var tid := engine.targeting.auto_pick(engine, slot, source.object_id, entry.controller_id,
+		var tid := engine.targeting.auto_pick(engine, slot, source.object_id, entry.controller_id if foe < 0 else foe,
 			TargetingManager.slot_hostile(slot, hostile), entry.targets)
 		if tid < 0 and not bool((slot as Dictionary).get("optional", false)):
 			return false
@@ -1413,12 +1793,29 @@ func add_lore(engine: RulesEngine, saga: GameObject, n: int, set_exact: bool = f
 	var before := int(saga.counters.get("lore", 0))
 	var after := n if set_exact else before + n
 	saga.counters["lore"] = after
+	RulesEngine.Events.counters_put(engine, saga, "lore", after - before, saga.controller_id)
 	var from_ch := after if set_exact else before + 1
 	for ab in _triggered(engine, saga, "CHAPTER"):
 		var chs: Array = ab.trigger.get("chapters", [])
 		for c in range(from_ch, after + 1):
 			if chs.has(c):
-				_put_trigger(engine, saga, ab, {player_id = saga.controller_id, chapter = c})
+				var last: bool = saga.definition is CardDefinition and c == (saga.definition as CardDefinition).saga_final_chapter()
+				_put_trigger(engine, saga, ab, {player_id = saga.controller_id, chapter = c}.merged({"final_mv": RulesEngine.mana_value(saga)} if last else {}))
+				## "Whenever the final chapter ability of a Saga you control triggers, ..."
+				if last:
+					for w in _battlefield(engine):
+						for fab in _triggered(engine, w, "FINAL_CHAPTER"):
+							if (w as GameObject).controller_id == saga.controller_id:
+								_put_trigger(engine, w, fab, {player_id = saga.controller_id, object_id = saga.object_id})
+
+
+## "Whenever the final chapter ability of a Saga you control resolves, ..." (Narci, Fable Singer)
+func final_chapter_done(engine: RulesEngine, chapter: StackEntry) -> void:
+	for w in _battlefield(engine):
+		if (w as GameObject).controller_id != chapter.controller_id:
+			continue
+		for ab in _triggered(engine, w, "FINAL_RESOLVED"):
+			_put_trigger(engine, w, ab, {player_id = chapter.controller_id, object_id = chapter.source_id, mv = int(chapter.ctx["final_mv"])})
 
 
 ## Triggers about a player rather than an object: "whenever you win a clash".
@@ -1448,6 +1845,9 @@ func check_crime(engine: RulesEngine, pid: int, targets: Array, quiet: bool = fa
 			engine.state.players[pid].crime_turn = engine.state.turn_number
 			if not quiet:
 				fire_player_event(engine, "CRIME", pid, {})
+				for seat in engine.state.players:
+					if seat.player_id != pid and not seat.lost:
+						fire_player_event(engine, "CRIME_OPP", seat.player_id, {"trigger_player": pid})
 			return
 
 
@@ -1458,6 +1858,7 @@ func fire_player_event(engine: RulesEngine, on: String, pid: int, ctx: Dictionar
 		for ab in _triggered(engine, src, on):
 			if bool(ab.trigger.get("creature", false)) and not bool(ctx.get("creature_tokens", true)):
 				continue
+
 			var c := ctx.duplicate()
 			c["player_id"] = pid
 			## "Whenever a creature deals damage to you, destroy it." (Dread): the damage's source must match; "it" is that source.
@@ -1491,6 +1892,7 @@ func fire_any_player_event(engine: RulesEngine, on: String, pid: int, ctx: Dicti
 
 ## "When enchanted creature dies" for an Aura already put into the graveyard by state-based actions.
 func _enchanted_died(engine: RulesEngine, dead_id: int, ctx: Dictionary) -> void:
+	var gone := gone_by_now(engine)
 	for pid in engine.state.players.size():
 		var gy: Zone = engine.state.zones.get_zone(EngineEnums.ZoneId.GRAVEYARD, pid)
 		if gy == null:
@@ -1498,6 +1900,9 @@ func _enchanted_died(engine: RulesEngine, dead_id: int, ctx: Dictionary) -> void
 		for gid in gy.object_ids.duplicate():
 			var aura: GameObject = engine.state.objects.get(gid)
 			if aura == null or aura.aura_host_left != dead_id or not (aura.definition is CardDefinition):
+				continue
+			## (it left together with it, and has seen it already)
+			if gone.any(func(o: GameObject) -> bool: return o.object_id == aura.linked_from):
 				continue
 			for a in (aura.definition as CardDefinition).abilities:
 				var ab := a as Ability
@@ -1541,9 +1946,12 @@ func _put_trigger_as(engine: RulesEngine, ghost: GameObject, ab: Ability, contro
 	entry.ctx = {player_id = controller, copy = true}
 	var hostile := TargetingManager.effects_hostile(ab.effects)
 	for slot in TargetingManager.TargetGroups.open(ab.targets, func(n: Variant) -> int: return engine.executor._value(engine, entry, ghost, n)):
+		slot = TargetingManager.TargetGroups.where_any(engine, slot, 0)
 		if not (slot is Dictionary) or engine.targeting == null:
 			continue
+		engine.picks_for_trigger = true
 		var tid := engine.targeting.auto_pick(engine, slot, 0, controller, TargetingManager.slot_hostile(slot, hostile), entry.targets)
+		engine.picks_for_trigger = false
 		if tid < 0 and not bool((slot as Dictionary).get("optional", false)):
 			return
 		entry.targets.append(tid)
@@ -1563,13 +1971,31 @@ func _fire_unblocked(engine: RulesEngine) -> void:
 	if cs.unblocked_told:
 		return
 	cs.unblocked_told = true
+	## "Whenever one or more creatures an opponent controls attack you and aren't blocked, that player ..." (Coveted Jewel)
+	for w in _battlefield(engine):
+		for ab in _triggered(engine, w, "SOME_NOT_BLOCKED"):
+			var free: Array = cs.attacker_ids.filter(func(aid0: Variant) -> bool:
+				var hit: Variant = cs.blockers.get(aid0, [])
+				return (not (hit is Array) or (hit as Array).is_empty()) and RulesEngine.AttackTargets.attacks(engine, int(aid0), w.controller_id))
+			if not free.is_empty() and engine.state.active_player_id != w.controller_id:
+				_put_trigger(engine, w, ab, {"player_id": engine.state.active_player_id, "object_id": int(free[0]), "object_ids": free})
 	for aid in cs.attacker_ids:
 		var b: Variant = cs.blockers.get(aid, [])
 		var a: GameObject = engine.state.objects.get(int(aid))
 		if a != null and a.zone == EngineEnums.ZoneId.BATTLEFIELD and (not (b is Array) or (b as Array).is_empty()):
 			var c := _ctx_for(engine, a)
-			c["defender"] = engine.defender_of(a.object_id)
+			RulesEngine.AttackTargets.tell(engine, c, a.object_id)
 			_fire(engine, "NOT_BLOCKED", a, a, c)
+			## ("When a legendary creature you control attacks and isn't blocked, if ~ is exiled, ...")
+			for out_there in engine.state.zones.get_zone(EngineEnums.ZoneId.EXILE, a.controller_id).object_ids.duplicate():
+				var card: GameObject = engine.state.objects.get(int(out_there))
+				if card == null or card.face_down or not (card.definition is CardDefinition):
+					continue
+				for ab2 in (card.definition as CardDefinition).abilities:
+					var waits := ab2 as Ability
+					if waits != null and waits.kind == &"TRIGGERED" and str(waits.trigger.get("on", "")) == "NOT_BLOCKED" and str(waits.trigger.get("zone", "")) == "EXILE" \
+							and Query._matches(a, card, waits.trigger.get("filter", {})):
+						_put_trigger(engine, card, waits, c.duplicate())
 
 
 ## "Whenever ~ deals damage [to a player / an opponent / a creature]" (Spirit Link, Sabertooth Cobra, Spiritmonger): the source
@@ -1597,17 +2023,25 @@ func _on_damage_dealt(engine: RulesEngine, p: Dictionary) -> void:
 			if not _scope_ok(engine, ab, w, src, w == src):
 				continue
 			var to := str(ab.trigger.get("to", "ANY"))
-			if to == "PLAYER" and to_player < 0:
+			var also: bool = hit != null and ab.trigger.has("or_to") and str(ab.trigger["or_to"]) == RulesEngine.AttackTargets.kind_of(engine, hit)
+			if to == "PLAYER" and to_player < 0 and not also:
 				continue
-			if to == "OPPONENT" and (to_player < 0 or to_player == w.controller_id):
+			if to == "OPPONENT" and (to_player < 0 or to_player == w.controller_id) and not also:
 				continue
 			if to == "CREATURE" and (hit == null or not engine.is_creature_now(hit)):
+				continue
+			if to in ["PLANESWALKER", "BATTLE"] and (hit == null or not Query._matches(hit, w, {"type": to.to_lower()})):
 				continue
 			if bool(ab.trigger.get("combat_only", false)) and not bool(ctx.combat):
 				continue
 			if bool(ab.trigger.get("noncombat_only", false)) and bool(ctx.combat):
 				continue
-			_put_trigger(engine, w, ab, ctx.duplicate())
+			## "Whenever a Sliver deals damage, its controller gains that much life.": nobody is named as taking it, so "it" is the one dealing it
+			var told := ctx.duplicate()
+			if to == "ANY":
+				told["object_id"] = src.object_id
+				told["player_id"] = src.controller_id
+			_put_trigger(engine, w, ab, told)
 
 
 const DamageMods := preload("res://engine/replacement/damage_mods.gd")
@@ -1639,14 +2073,22 @@ func _on_source_damage(engine: RulesEngine, p: Dictionary) -> void:
 			var t: Dictionary = (ab as Ability).trigger
 			if (t.has("combat") and bool(t["combat"]) != combat) or amount < int(t.get("min", 0)) or (t.has("exactly") and amount != int(t["exactly"])):
 				continue
-			if not DamageMods._to_ok(engine, w, t["to"], hit, to_player) or not DamageMods._from_ok(engine, w, t["from"], src):
+			var also: bool = hit != null and t.has("or_to") and str(t["or_to"]) == RulesEngine.AttackTargets.kind_of(engine, hit)
+			if (not also and not DamageMods._to_ok(engine, w, t["to"], hit, to_player)) or not DamageMods._from_ok(engine, w, t["from"], src):
 				continue
 			var ctx := {amount = amount, source_id = src.object_id, damage_source = src.object_id, source_controller = src.controller_id, combat = combat}
 			ctx["object_id"] = hit.object_id if hit != null else src.object_id
 			ctx["player_id"] = hit.controller_id if hit != null else to_player
+			ctx["aims"] = p.get("aims", [])
 			if to_player >= 0:
 				ctx["defender"] = to_player
+			if bool(t.get("to_its_owner", false)) and to_player != src.owner_id:
+				continue
 			if str(t.get("about", "")) == "DEALER":
+				ctx["player_id"] = src.controller_id
+			## ("that creature" is the one that dealt it)
+			if str(t.get("object", "")) == "DEALER":
+				ctx["object_id"] = src.object_id
 				ctx["player_id"] = src.controller_id
 			var with := str(t.get("together", ""))
 			if with == "":
@@ -1658,8 +2100,12 @@ func _on_source_damage(engine: RulesEngine, p: Dictionary) -> void:
 				part = "s%d" % src.object_id
 			elif with == "PLAYER":
 				part = "p%d" % to_player
+			## (once for the player and once for each permanent)
+			elif with == "HIT":
+				part = "p%d" % to_player if to_player >= 0 else "o%d" % hit.object_id
 			var key := "dmg%d_%s_%s_%d" % [w.object_id, str(ab.ability_id), part, 0 if with == "SOURCE" and src.zone == EngineEnums.ZoneId.STACK else engine._zone_seq]
-			_put_together(engine, w, ab, ctx, key)
+			for _i in trigger_count(engine, str(t.get("on", "")), src, w, ctx):
+				_put_together(engine, w, ab, ctx.duplicate(), "%s_%d" % [key, _i])
 
 
 ## One trigger for everything that happens under the same key: the one already waiting counts the rest in ctx.amount.
@@ -1668,13 +2114,14 @@ func _put_together(engine: RulesEngine, w: GameObject, ab: Ability, ctx: Diction
 		if _batch_seen[key] is StackEntry:
 			var waiting: StackEntry = _batch_seen[key]
 			waiting.ctx["amount"] = int(waiting.ctx.get("amount", 0)) + int(ctx.get("amount", 0))
+			(waiting.ctx.get_or_add("player_ids", [waiting.ctx.get("player_id", -1)]) as Array).append(ctx.get("player_id", -1))
 			if waiting.ctx.has("object_ids"):
 				(waiting.ctx["object_ids"] as Array).append_array(ctx.get("object_ids", [ctx.get("object_id", 0)]))
 		return
 	if not ctx.has("object_ids"):
 		ctx["object_ids"] = [ctx.get("object_id", 0)]
 	var before: int = engine.state.next_stack_id
-	_put_trigger(engine, w, ab, ctx)
+	_put_trigger(engine, w, ab, ctx, true)
 	var top: StackEntry = (engine.state.stack as MagicStack).top()
 	_batch_seen[key] = top if engine.state.next_stack_id != before and top != null else true
 
@@ -1701,6 +2148,8 @@ func fire_tap_change(engine: RulesEngine, obj: GameObject, tapped: bool) -> void
 	ctx["doer"] = by if by >= 0 else obj.controller_id
 	if tapped:
 		ctx["attack_tap"] = obj.marks.has("attack_tap")
+		var taps: Array = obj.marks.get("taps", [-1, 0])
+		obj.marks["taps"] = [engine.state.turn_number, int(taps[1]) + 1 if int(taps[0]) == engine.state.turn_number else 1]
 	obj.marks.erase("attack_tap")
 	_fire(engine, "TAPPED" if tapped else "UNTAPPED", obj, obj, ctx)
 
@@ -1746,6 +2195,9 @@ func _on_attached(engine: RulesEngine, on: String, p: Dictionary) -> void:
 	var host_id := int(p.get("host", 0))
 	var host: GameObject = engine.state.objects.get(host_id)
 	var player := TargetingManager.decode_player(host_id)
+	## "As ~ becomes attached to a creature, choose a color." (not a trigger: Sanctuary Blade)
+	if on == "ATTACHED" and att.zone == EngineEnums.ZoneId.BATTLEFIELD and att.attached_to == host_id:
+		engine.kw.does_at_once(att, "AS_WORN", {"object_id": host_id})
 	var ctx := {object_id = host_id if player < 0 else 0, player_id = player if player >= 0 else (host.controller_id if host != null else -1),
 		attached_id = att.object_id, attached_mv = (att.definition as CardDefinition).cmc if att.definition is CardDefinition else 0}
 	var watchers := _battlefield(engine)
@@ -1765,8 +2217,8 @@ func _on_attached(engine: RulesEngine, on: String, p: Dictionary) -> void:
 				continue
 			if t.get("vs_filter") is Dictionary and (host == null or not Query._matches(host, w, t["vs_filter"])):
 				continue
-			for _i in trigger_count(engine, on, att, w):
-				_put_trigger(engine, w, ab, ctx)
+			for _i in trigger_count(engine, on, att, w, ctx):
+				_put_trigger(engine, w, ab, ctx, true)
 
 
 ## Something a player did ("Whenever you foretell a card"): the triggers of that player's permanents.
@@ -1786,6 +2238,11 @@ func on_control_changed(engine: RulesEngine, obj: GameObject, was: int, to: int)
 	obj.controller_id = to
 	for ab in _triggered(engine, obj, "CONTROL_GAINED"):
 		_put_trigger(engine, obj, ab, {player_id = to, object_id = obj.object_id})
+	## "Whenever an opponent gains control of a permanent from you, ..."
+	for src in _battlefield(engine):
+		if to != was and src.controller_id == was:
+			for ab2 in _triggered(engine, src, "TAKEN_FROM_YOU"):
+				_put_trigger(engine, src, ab2, {player_id = to, object_id = obj.object_id})
 
 
 ## "Whenever one or more nonland cards are milled": once for all the cards milled at the same time.
@@ -1804,6 +2261,21 @@ func on_milled(engine: RulesEngine, cards: Array) -> void:
 				_put_trigger(engine, src, ab, {player_id = src.controller_id, amount = hits.size(), milled_cards = hits, milled = hits.map(func(h) -> int: return h.object_id)})
 
 
+## "At the beginning of the declare attackers step on your next turn": once the attackers are known, or it's clear there are none.
+func attack_step_begins(engine: RulesEngine) -> bool:
+	var st := engine.state
+	if not st.delayed.any(func(d: Variant) -> bool: return str((d as Dictionary).get("step", "")) == "DECLARE_ATTACKERS"):
+		return false
+	if not (st.combat is CombatState):
+		st.combat = CombatState.new()
+	var cs := st.combat as CombatState
+	if cs.attacker_ids.is_empty():
+		cs.defending_player_id = engine.next_opponent(st.active_player_id)
+	var before := st.delayed.size()
+	_fire_delayed(engine, "DECLARE_ATTACKERS", st.active_player_id)
+	return st.delayed.size() < before
+
+
 ## Delayed effects whose step has come: "at the beginning of the next end step, sacrifice it". One that was made earlier in
 ## this same step waits for the next one; "your" steps wait for the controller's turn.
 func _fire_delayed(engine: RulesEngine, step_name: String, active: int) -> void:
@@ -1815,11 +2287,17 @@ func _fire_delayed(engine: RulesEngine, step_name: String, active: int) -> void:
 		if bool(d.get("this_turn", false)) and int(d.get("turn", 0)) != st.turn_number:
 			continue
 		var due := (str(d.get("step", "")) == step_name or (str(d.get("step", "")) == "MAIN" and step_name in ["MAIN1", "MAIN2"])) \
-			and (int(d.get("turn", 0)) < st.turn_number or int(d.get("step_index", 0)) < int(st.step)) \
+			and (int(d.get("turn", 0)) < st.turn_number or (int(d.get("step_index", 0)) < int(st.step) and not bool(d.get("later_turn", false)))) \
 			and (str(d.get("whose", "ANY")) != "YOURS" or active == int(d.get("controller", -1))) \
 			and (str(d.get("whose", "ANY")) != "PLAYER" or active == int(d.get("whose_id", -1)))
 		if not due:
+			## (a rival pays what it owes on its own turn, while it can)
+			if d.has("debt") and step_name == "END":
+				AbilityExecutor.DipperEffects.MerlinEffects.settle_own(engine, int(d["debt"]))
 			keep.append(d)
+			continue
+		## "... unless they pay {2} before that step": paid already, or it's too late now
+		if d.has("debt") and not AbilityExecutor.DipperEffects.MerlinEffects.drop_debt(engine, int(d["debt"])):
 			continue
 		## A whole ability of its own (LATER): it remembers what the spell or ability that made it did.
 		if d.get("effects") is Array:
@@ -1840,10 +2318,12 @@ func _fire_delayed(engine: RulesEngine, step_name: String, active: int) -> void:
 func on_ability_activated(engine: RulesEngine, source: GameObject, activator: int, entry: StackEntry = null, used: Ability = null, word: String = "") -> void:
 	if source == null or not (source.definition is CardDefinition):
 		return
+	if source.zone == EngineEnums.ZoneId.GRAVEYARD:
+		engine.note_fact(activator, "yard_act")
 	for by in _battlefield(engine):
 		for act in _triggered(engine, by, "ABILITY_ACTIVATED"):
 			if StackEffects.activation_fits(engine, by, act.trigger, source, activator, entry, used, word):
-				var actx := {player_id = activator, object_id = source.object_id}
+				var actx := {player_id = activator, object_id = source.object_id, removed = engine.loyalty_spent if used != null and used.restrictions.has("LOYALTY") else 0}
 				if entry != null:
 					actx["spell_stack_id"] = entry.stack_id
 					engine.state.cast_entries[entry.stack_id] = entry
@@ -1864,6 +2344,20 @@ func on_ability_activated(engine: RulesEngine, source: GameObject, activator: in
 				_put_trigger(engine, src, ab, {player_id = activator, object_id = source.object_id})
 
 
+## A mana ability was activated (CR 605.3b: it doesn't use the stack, but it's an activated ability): "Whenever you activate an ability of an Elemental".
+func on_mana_ability(engine: RulesEngine, source: GameObject, activator: int, used: Ability, made: int = 0) -> void:
+	if source == null or not (source.definition is CardDefinition):
+		return
+	## "Whenever a mana ability of ~ resolves, put a number of +1/+1 counters on it equal to the amount of mana ~ produced."
+	if source.zone == EngineEnums.ZoneId.BATTLEFIELD:
+		for own in _triggered(engine, source, "MANA_RESOLVED"):
+			_put_trigger(engine, source, own, {player_id = activator, object_id = source.object_id, amount = made})
+	for by in _battlefield(engine):
+		for act in _triggered(engine, by, "ABILITY_ACTIVATED"):
+			if bool(act.trigger.get("mana_too", false)) and StackEffects.activation_fits(engine, by, act.trigger, source, activator, null, used, ""):
+				_put_trigger(engine, by, act, {player_id = activator, object_id = source.object_id})
+
+
 ## State triggers ("When there are four or more page counters on ~, exile it" - Mazemind Tome): they trigger once each time the
 ## state becomes true, and again only after it has stopped being true.
 func check_state(engine: RulesEngine) -> void:
@@ -1871,6 +2365,9 @@ func check_state(engine: RulesEngine) -> void:
 	## "When you control no artifacts, ...", "When there are no creatures on the battlefield, ...": any state the conditions know
 	for src0 in _battlefield(engine):
 		for ab0 in _triggered(engine, src0, "STATE_COND"):
+			## (what is chosen or done as it enters comes first: Phylactery Lich puts its counter on)
+			if not src0.marks.has("as_chosen") and not AbilityExecutor.as_enters(src0).is_empty():
+				continue
 			var key0 := "state_%s" % str(ab0.ability_id)
 			var met0: bool = engine.layers.condition_met(engine.state, src0, ab0.trigger.get("state", {}))
 			if met0 and not bool(src0.marks.get(key0, false)):
