@@ -42,8 +42,34 @@ var room_of: WeakRef = null
 ## A preparation card's prepare spell (CR 722): never cast from the card itself; while the creature is prepared its controller
 ## may cast the copy of this in exile. null if none.
 var prepare_spell: CardDefinition = null
+## What it is on the battlefield, for a card that is something more anywhere else (`in_zone`), and the other way round.
+var here_def: CardDefinition = null
+var _away: WeakRef = null
 var _kw: Dictionary = {}
 var _kw_ready: bool = false
+
+
+## "As long as ~ isn't on the battlefield, it's a 1/1 Insect creature in addition to its other types." (static {"away": {p, t, subtype}}): how the
+## card is on the battlefield (`here`) or anywhere else.
+func in_zone(here: bool) -> CardDefinition:
+	if here or here_def != null:
+		return here_def if here and here_def != null else self
+	var spec: Dictionary = {}
+	for a in abilities:
+		if a is Ability and (a as Ability).static_spec.has("away"):
+			spec = (a as Ability).static_spec["away"]
+	if spec.is_empty():
+		return self
+	var off := _away.get_ref() as CardDefinition if _away != null else null
+	if off == null:
+		off = copy_def()
+		var line := type_line.split(" — ")
+		off.type_line = "%s Creature — %s" % [line[0], " ".join(PackedStringArray([line[1], str(spec["subtype"])]) if line.size() > 1 else PackedStringArray([str(spec["subtype"])]))]
+		off.power = str(spec["p"])
+		off.toughness = str(spec["t"])
+		off.here_def = self
+		_away = weakref(off)
+	return off
 
 
 ## Keyword abilities that carry costs or numbers, read from the Oracle text (see KeywordLines).
@@ -245,6 +271,9 @@ func first_half() -> CardDefinition:
 
 ## A copy of the printed card (token copies: encore, eternalize, embalm). Abilities are shared, not re-read.
 func copy_def() -> CardDefinition:
+	## (a copy is made of it for the battlefield)
+	if here_def != null:
+		return here_def.copy_def()
 	var d := CardDefinition.new()
 	d.oracle_id = oracle_id
 	d.name = name

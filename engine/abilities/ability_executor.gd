@@ -80,6 +80,8 @@ func resolve(engine: RulesEngine, entry: StackEntry) -> bool:
 	var forced: int = engine.state.forced_by
 	engine.state.forced_by = entry.controller_id
 	engine.state.acting.append(entry)
+	if not engine.state.puppets.is_empty():
+		RulesEngine.Puppets.settle(engine)
 	## "You may ... Do this only once each turn.": another one of these on the stack has done it already
 	var spent := entry.ctx.has("if_done") and from != null and int(from.trigger_turns.get(str(entry.ctx["if_done"]), -1)) == engine.state.turn_number
 	var done := true
@@ -93,6 +95,10 @@ func resolve(engine: RulesEngine, entry: StackEntry) -> bool:
 		engine._check_tap_changes()
 		engine._check_counters_lost()
 	engine.state.acting.pop_back()
+	if not engine.state.puppets.is_empty():
+		if done:
+			RulesEngine.Puppets.let_go(engine, entry.stack_id)
+		RulesEngine.Puppets.settle(engine)
 	engine.state.resolving -= 1
 	engine.state.forced_by = forced
 	if alone:
@@ -285,6 +291,9 @@ static func _at_target(v: Variant, from: int, to: int) -> Variant:
 	return v
 
 
+const Gannet := preload("res://engine/abilities/gannet_effects.gd")
+
+
 ## What a permanent has chosen "as ~ enters" (the reader's AS_ENTERS abilities): [AbilityEffect].
 static func as_enters(obj: GameObject) -> Array:
 	var out: Array = []
@@ -310,13 +319,26 @@ func _resolve_once(engine: RulesEngine, entry: StackEntry) -> bool:
 		source = engine.state.objects.get(entry.object_id)
 	## Targets a person still has to choose (see TriggerManager._put_trigger) are asked first.
 	if entry.ctx.has("pick_slots") and not bool(entry.ctx.get("picked_targets", false)):
-		if not _pick_trigger_targets(engine, entry, source):
+		if not _pick_trigger_targets(engine, entry, source) or not Gannet.late(self, engine, entry, entry):
 			return false
 		entry.ctx["picked_targets"] = true
 	if bool(entry.ctx.get("new_targets", false)):
-		if not _pick_copy_targets(engine, entry):
+		if not _pick_copy_targets(engine, entry) or not Gannet.late(self, engine, entry, entry):
 			return false
 		entry.ctx.erase("new_targets")
+	## Riot (CR 702.136a): chosen as the creature enters
+	if entry.kind == StackEntry.Kind.SPELL and not entry.ctx.has("riots"):
+		var rebel: GameObject = engine.state.objects.get(entry.object_id)
+		if rebel != null and rebel.definition is CardDefinition and (rebel.definition as CardDefinition).is_creature():
+			var says: Array = []
+			for i in engine.triggers.riots(engine, rebel):
+				var ran := _ask_yes_no(engine, entry, entry.controller_id, "riot_%d" % i, "Riot: does %s enter with a +1/+1 counter? (No: it gains haste.)" % _name_of(engine, rebel.object_id))
+				if ran.s == "paused":
+					return false
+				says.append(ran.s == "auto" or bool(ran.value))
+			if not says.is_empty():
+				rebel.marks["riot"] = says
+		entry.ctx["riots"] = true
 	## Clone (CR 707.2, 614.1c): a person picks what their permanent spell enters as a copy of, or none; the bot's pick is made
 	## as it enters (ZoneManager._enter_as_copy).
 	if entry.kind == StackEntry.Kind.SPELL and not bool(entry.ctx.get("copy_asked", false)):
@@ -569,7 +591,7 @@ func _remember_name(engine: RulesEngine, entry: StackEntry, i: int, tid: int, o:
 			if (pending as StackEntry).stack_id == tid:
 				o = engine.state.objects.get((pending as StackEntry).object_id if (pending as StackEntry).object_id > 0 else (pending as StackEntry).source_id)
 	if o != null and o.definition is CardDefinition:
-		names[i] = (o.definition as CardDefinition).name
+		names[i] = ("*" if engine.state.all_names.has(o.object_id) else "") + (o.definition as CardDefinition).name
 
 
 ## Effects that move things a later "that many" can count (JUST_MOVED: all that one kind of effect just moved).
@@ -808,7 +830,9 @@ func _target_matches(engine: RulesEngine, entry: StackEntry, source: GameObject,
 	if obj == null:
 		## (a player isn't a creature or planeswalker: "It deals X plus 1 damage instead if that target is a creature or planeswalker")
 		return bool(gate.get("negate", false)) and TargetingManager.decode_player(int(entry.targets[ti])) >= 0
-	var hit := Query._matches(obj, source if source != null else obj, gate.get("query", {}) as Dictionary)
+	## (~ may have been sacrificed for it: what was chosen for it still counts, CR 608.2h)
+	var by: GameObject = source if source != null else engine.as_it_left(entry.source_id).get("old")
+	var hit := Query._matches(obj, by if by != null else obj, gate.get("query", {}) as Dictionary)
 	if gate.has("memo"):
 		var key := "cond:" + str(gate["memo"])
 		if not entry.ctx.has(key):
@@ -883,12 +907,19 @@ func _apply(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: Abil
 	if not engine.state.diverted.is_empty() and str(fx.kind) != "DIVERT" and entry.stack_id > 0 and engine.state.stack is MagicStack \
 			and (engine.state.stack as MagicStack).top() == entry and not settle_diverted(engine, entry):
 		return
+	if not engine.state.martyrs.is_empty() and not Gannet.martyrs_ready(self, engine, entry, fx):
+		return
 	if _doing.all(func(k: String) -> bool: return k in ONE_BY_ONE):
 		engine.state.move_group += 1
 	_doing.append(str(fx.kind))
+	## (Opposition Agent)
+	var looks := RulesEngine.Puppets.SEARCHES.has(str(fx.kind)) and not fx.params.has("whose") and not fx.params.has("as_player") and not fx.params.has("about_player") \
+		and RulesEngine.Puppets.search_begins(engine, _acting_player(entry, fx))
 	if not SwiftEffects.before(self, engine, entry, source, fx):
 		_carry_out(engine, entry, source, fx)
 		engine.state.token_swap = {}
+	if looks:
+		RulesEngine.Puppets.search_ends(engine)
 	_doing.pop_back()
 
 
@@ -1744,6 +1775,9 @@ func _carry_out(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: 
 					rsrc = GameObject.new()
 					rsrc.object_id = entry.source_id
 					rsrc.controller_id = entry.controller_id
+					rsrc.game = weakref(engine.state)
+					if engine.state.left_defs.get(entry.source_id) is CardDefinition:
+						rsrc.definition = engine.state.left_defs[entry.source_id]
 				## (it keeps what the parent knew, such as the card it moved: see _put_trigger)
 				engine.triggers._put_trigger(engine, rsrc, rabs[0] as Ability, entry.ctx.merged({"outer_targets": entry.targets.duplicate()}, true))
 		"LEND_KW":
@@ -3047,6 +3081,11 @@ func _players_for(engine: RulesEngine, entry: StackEntry, who: String) -> Array:
 		var held: GameObject = engine.state.objects.get(entry.source_id)
 		var by := held.controller_id if held != null and held.controller_id >= 0 else entry.controller_id
 		return [by] if not engine.state.players[by].lost else []
+	## The enchanted player (a Curse, for effects that aren't about what set the trigger off)
+	if who == "HOST_SEAT":
+		var worn: GameObject = engine.state.objects.get(entry.source_id)
+		var on := TargetingManager.decode_player(worn.attached_to) if worn != null and worn.attached_to != 0 else -1
+		return [on] if on >= 0 and on < engine.state.players.size() and not engine.state.players[on].lost else []
 	## "destroy enchanted land and ~ deals 2 damage to that land's controller"
 	if who == "HOST_CONTROLLER":
 		var hid := AttachEffects.host_of(entry, engine.state.objects.get(entry.source_id))
@@ -3093,7 +3132,7 @@ func _players_for(engine: RulesEngine, entry: StackEntry, who: String) -> Array:
 				if namesake != null and namesake.definition is CardDefinition and engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids.any(func(nid: Variant) -> bool:
 						var no: GameObject = engine.state.objects.get(int(nid))
 						return no != null and no.controller_id == p.player_id and no.definition is CardDefinition and not no.face_down \
-							and (no.definition as CardDefinition).name == (namesake.definition as CardDefinition).name):
+							and Query.same_name(no, namesake)):
 					out.append(p.player_id)
 			"DEFENDER":
 				## The player the source is attacking or dealt combat damage to (afflict, ingest, poisonous).
@@ -4007,6 +4046,9 @@ func _lose_life(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> vo
 			to_player = pid,
 			amount = gone_n,
 		})
+		## ("whenever a spell or ability you control causes you to lose exactly 1 life")
+		if int(pid) == entry.controller_id:
+			Events.tell(engine, "EV_STUNG", {"player": pid, "n": gone_n})
 	if engine.sba != null:
 		engine.sba.check(engine)
 
@@ -4880,7 +4922,7 @@ func _draw_cards(engine: RulesEngine, entry: StackEntry, pid: int, n: int) -> bo
 				if how.s == "paused":
 					entry.choices[key] = done
 					return false
-				if not (bool(how.value) if how.s == "picked" else not skips):
+				if not (bool(how.value) if how.s == "picked" else not skips and DrawRules.wise(engine, changed)):
 					entry.choices["%s_no_%d" % [key, done]] = turned_down + [changed["key"]]
 					continue
 				if skips:
@@ -5255,6 +5297,7 @@ func _bolster(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: Ab
 	for o in _permanents_of(engine, entry.controller_id, "Creature"):
 		if weakest == null or engine.toughness_of(o) < engine.toughness_of(weakest):
 			weakest = o
+	entry.ctx["bolstered"] = weakest.object_id if weakest != null else 0
 	if weakest != null:
 		engine.add_counters(weakest, "+1/+1", n)
 
@@ -5430,7 +5473,7 @@ func _search_library(engine: RulesEngine, entry: StackEntry, source: GameObject,
 		if not bool(fx.params.get("no_shuffle", false)):
 			engine.searched(pid)
 			engine.shuffle_library(pid)
-		_put_on_top(lib, top_ids)
+		_put_on_top(lib, top_ids, engine)
 		return
 	for _i in want:
 		var best_id := -1
@@ -5468,11 +5511,15 @@ func _search_library(engine: RulesEngine, entry: StackEntry, source: GameObject,
 	if not bool(fx.params.get("no_shuffle", false)):
 		engine.searched(pid)
 		engine.shuffle_library(pid)
-	_put_on_top(lib, top_ids)
+	_put_on_top(lib, top_ids, engine)
 
 
 ## Cards a search found stay in the library; after the shuffle they go on top (the first found ends up topmost).
-func _put_on_top(lib: Zone, ids: Array) -> void:
+func _put_on_top(lib: Zone, ids: Array, engine: RulesEngine = null) -> void:
+	if engine != null and not engine.state.found_by.is_empty():
+		for id in ids:
+			engine.state.zones.move(int(id), EngineEnums.ZoneId.EXILE)
+		return
 	for i in range(ids.size() - 1, -1, -1):
 		if lib.object_ids.has(int(ids[i])):
 			lib.object_ids.erase(int(ids[i]))
@@ -5534,6 +5581,8 @@ func _fight(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: Abil
 	var pb := engine.power_of(b)
 	## (`quiet`: they deal damage to each other, but nothing fought)
 	if engine.triggers != null and not bool(fx.params.get("one_sided", false)) and not bool(fx.params.get("quiet", false)):
+		for brawler in [a, b]:
+			(brawler as GameObject).marks["brawled_turn"] = engine.state.turn_number
 		engine.triggers.fire_object_event(engine, "FIGHTS", a, engine.triggers._ctx_for(engine, a))
 		engine.triggers.fire_object_event(engine, "FIGHTS", b, engine.triggers._ctx_for(engine, b))
 	var over := _spilled(engine, a, b, pa, fx)
@@ -5984,6 +6033,19 @@ func _look_at_top(engine: RulesEngine, entry: StackEntry, n: int, to_graveyard: 
 			var c: GameObject = engine.state.objects.get(oid)
 			if c != null and c.definition is CardDefinition and (c.definition as CardDefinition).is_land() and lands >= 6:
 				away.append(oid)
+	## "... and the rest on top of your library in any order" (CR 701.22a, 701.25a): a person with two or more left says which comes first.
+	var kept: Array = top_ids.filter(func(id: Variant) -> bool: return not away.has(id))
+	var order: Array = []
+	while kept.size() > 1:
+		var pick := _ask(engine, entry, pid, "look_order_%d" % order.size(), "Which card goes %s? (Skip keeps the rest as they are.)" % ("on top" if order.is_empty() else "under that"),
+			kept.map(func(id: Variant) -> Dictionary: return {"value": int(id), "label": _name_of(engine, int(id)), "detail": ""}), true)
+		if pick.s == "paused":
+			return
+		if pick.s != "picked" or not kept.has(int(pick.value)):
+			break
+		order.append(int(pick.value))
+		kept.erase(int(pick.value))
+	order.append_array(kept)
 	entry.ctx["binned"] = []
 	entry.ctx["kept_on_top"] = top_ids.size() - away.size()
 	for oid in away:
@@ -5994,6 +6056,9 @@ func _look_at_top(engine: RulesEngine, entry: StackEntry, n: int, to_graveyard: 
 				(entry.ctx.get_or_add("binned", []) as Array).append(seen)
 		else:
 			engine.put_library_bottom(int(oid), pid)
+	if order.size() > 1 and lib.object_ids.size() >= order.size() and lib.object_ids.slice(0, order.size()).all(func(id: int) -> bool: return order.has(id)):
+		for i in order.size():
+			lib.object_ids[i] = int(order[i])
 	if not to_graveyard and not away.is_empty():
 		Events.did(engine, pid, "scry_away", {"n": away.size(), "name": "scry_away"})
 	## "Whenever you surveil" / "whenever you scry" (after every choice is made, so a paused question doesn't fire it twice).
@@ -6139,6 +6204,8 @@ func _pick_trigger_targets(engine: RulesEngine, entry: StackEntry, source: GameO
 	var slots: Array = entry.ctx.get("pick_slots", [])
 	var pid := entry.controller_id
 	var src_name := _name_of(engine, source.object_id) if source != null else "the ability"
+	if source == null and engine.state.left_defs.get(entry.source_id) is CardDefinition:
+		src_name = (engine.state.left_defs[entry.source_id] as CardDefinition).name
 	var stopped: Variant = null
 	var from_id := entry.object_id if entry.kind == StackEntry.Kind.SPELL and entry.object_id != 0 else entry.source_id
 	## (asked again from the first question after every answer: what the last round put in the list is taken out first)

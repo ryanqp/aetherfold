@@ -56,7 +56,8 @@ static func changed(engine: RulesEngine, target: GameObject, pid: int, amount: i
 				continue
 			if mod.has("cond") and not engine.layers.condition_met(engine.state, o, mod["cond"]):
 				continue
-			steps.append([mod, maxi(0, engine.amount_now(o, mod["plus"])) if mod.has("plus") else 0])
+			## (`floor`: "an amount ... less than ~'s power ... deals damage equal to ~'s power instead")
+			steps.append([mod, maxi(0, engine.amount_now(o, mod["plus"] if mod.has("plus") else mod["floor"])) if mod.has("plus") or mod.has("floor") else 0])
 	return _least(amount, steps)
 
 
@@ -91,7 +92,7 @@ static func _least(amount: int, steps: Array) -> int:
 
 
 static func _cuts(mod: Dictionary) -> bool:
-	return mod.has("minus") or mod.has("half") or mod.has("set") or mod.has("at_least")
+	return mod.has("minus") or mod.has("half") or mod.has("set") or mod.has("at_least") or mod.has("floor")
 
 
 static func _rank(mod: Dictionary) -> int:
@@ -108,6 +109,8 @@ static func _one(amount: int, step: Array) -> int:
 		return amount
 	if mod.has("set"):
 		return int(mod["set"])
+	if mod.has("floor"):
+		return maxi(amount, int(step[1]))
 	if mod.has("half"):
 		return (amount + 1) >> 1 if str(mod["half"]) == "UP" else amount >> 1
 	return maxi(0, amount * int(mod.get("times", 1)) + int(step[1]) - int(mod.get("minus", 0)))

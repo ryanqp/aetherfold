@@ -42,7 +42,8 @@ static func parse(json: Dictionary, source_url: String = "") -> NormalizedDeck:
 			for c in cv:
 				cats.append(str(c).to_lower())
 		if bool(row.get("companion", false)):
-			continue  ## a companion waits outside the 100
+			deck.set_companion(_name_of(row), _printing(row))  ## it waits outside the 100
+			continue
 		var primary := str(cats[0]) if not cats.is_empty() else ""
 		var in_deck := true
 		if counted.has(primary):

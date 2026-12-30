@@ -100,6 +100,8 @@ func create(owner_id: int, zone_id: int, opts: Dictionary = {}) -> GameObject:
 	obj.controller_id = int(opts.get("controller_id", owner_id))
 	obj.zone = zone_id
 	obj.definition = opts.get("definition", null)
+	if obj.definition is CardDefinition and (obj.definition as CardDefinition).here_def != null and zone_id == EngineEnums.ZoneId.BATTLEFIELD:
+		obj.definition = (obj.definition as CardDefinition).here_def
 	obj.timestamp = gs.next_timestamp
 	gs.next_timestamp += 1
 	obj.linked_from = EngineIds.NONE
@@ -173,7 +175,12 @@ func _on_enter(gs: GameState, obj: GameObject) -> void:
 		for pab in def.abilities:
 			if pab is Ability and (pab as Ability).kind == &"STATIC" and (pab as Ability).static_spec.has("enters_prepared"):
 				prepare(obj)
-	for c in enters_with_counters(def):
+	for has_counter in obj.marks.get("riot", []):
+		if has_counter:
+			obj.counters["+1/+1"] = int(obj.counters.get("+1/+1", 0)) + _entering_counters(obj, "+1/+1", 1)
+		else:
+			obj.granted_haste = true
+	for c in enters_with_counters(def) if not obj.face_down else []:
 		var add_n: int = obj.x_paid if bool(c.get("x", false)) else int(c.n)
 		if bool(c.get("minus", false)):
 			add_n = maxi(0, int(c.n) - obj.x_paid)
@@ -605,6 +612,11 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	if gs == null or not gs.objects.has(object_id):
 		return null
 	var old: GameObject = gs.objects[object_id]
+	## ("While an opponent is searching their library, they exile each card they find.")
+	var found := not gs.found_by.is_empty() and old.zone == EngineEnums.ZoneId.LIBRARY and dest_zone != EngineEnums.ZoneId.LIBRARY and old.owner_id == int(gs.found_by["who"])
+	if found:
+		dest_zone = EngineEnums.ZoneId.EXILE
+		dest_owner = old.owner_id
 	if dest_zone == EngineEnums.ZoneId.EXILE and old.zone == EngineEnums.ZoneId.BATTLEFIELD and old.is_token and keeps_fn.is_valid() and bool(keeps_fn.call(old)):
 		return null
 	## "Creature cards in graveyards and libraries can't enter the battlefield.", "Lands can't enter the battlefield.": it stays where it is
@@ -676,12 +688,15 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	## "If ~ would be put into a graveyard from anywhere, exile it instead." (the back of a disturb card; CR 614.6)
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.definition is CardDefinition and not old.face_down \
 			and (old.definition as CardDefinition).oracle_text.contains("would be put into a graveyard from anywhere, exile it instead") \
+			and OracleIr.normalize(old.definition as CardDefinition).to_lower().contains("if ~ would be put into a graveyard from anywhere, exile it instead") \
 			and not (old.zone == EngineEnums.ZoneId.BATTLEFIELD and gs.layers != null and gs.layers.loses_abilities(gs, old)):
 		dest_zone = EngineEnums.ZoneId.EXILE
 	## "If ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead." (Darksteel
 	## Colossus, Progenitus; CR 614.1a)
 	var shuffle_in := false
 	if dest_zone == EngineEnums.ZoneId.GRAVEYARD and old.zone != EngineEnums.ZoneId.GRAVEYARD and old.definition is CardDefinition \
+			and (old.definition as CardDefinition).oracle_text.contains("shuffle it into its owner's library instead") \
+			and not (old.zone == EngineEnums.ZoneId.BATTLEFIELD and (old.face_down or (gs.layers != null and gs.layers.loses_abilities(gs, old)))) \
 			and OracleIr.normalize(old.definition as CardDefinition).to_lower().contains("if ~ would be put into a graveyard from anywhere, reveal ~ and shuffle it into its owner's library instead"):
 		dest_zone = EngineEnums.ZoneId.LIBRARY
 		shuffle_in = true
@@ -797,6 +812,9 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	## A prototyped permanent is the whole card again anywhere else (CR 718.4)
 	if new_obj.definition is CardDefinition and (new_obj.definition as CardDefinition).prototype_of != null and not (old.zone == EngineEnums.ZoneId.STACK and dest_zone == EngineEnums.ZoneId.BATTLEFIELD):
 		new_obj.definition = (new_obj.definition as CardDefinition).prototype_of
+	## (Grist is a creature too anywhere but there)
+	if new_obj.definition is CardDefinition and (new_obj.definition as CardDefinition).in_zone(dest_zone == EngineEnums.ZoneId.BATTLEFIELD) != new_obj.definition:
+		new_obj.definition = (new_obj.definition as CardDefinition).in_zone(dest_zone == EngineEnums.ZoneId.BATTLEFIELD)
 	new_obj.timestamp = gs.next_timestamp
 	gs.next_timestamp += 1
 	new_obj.linked_from = old.object_id
@@ -883,7 +901,7 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 		for mk in ["two_seats", "names", "said", "picked_words", "way", "as_chosen", "chosen_word", "chosen_number", "chosen_object", "exile instead of graveyard", "evoked", "blitzed", "warped", "bargained", "evidence collected",
 				"offspring paid", "squad", "teamwork", "prototyped", "converted", "disturbed", "cleaved", "mutating", "sneaked",
 				"bestowing", "sneak_defender", "evidence", "phyrexian_life", "enter_copy_of", "sac_cleanup", "spent_amounts", "spent_snow", "spent_from", "chosen_player_pick",
-				"hues", "life_in", "eaten_in", "land_first", "land_second", "paid_types", "discarded_mv", "cost", "cost_had", "enter_with", "kick_paid", "paid_mode", "main_phase_cast", "zone_riders", "shape", "sac_sizes"]:
+				"rolled_pt", "masked", "riot", "hues", "life_in", "eaten_in", "land_first", "land_second", "paid_types", "discarded_mv", "cost", "cost_had", "enter_with", "kick_paid", "paid_mode", "main_phase_cast", "zone_riders", "shape", "sac_sizes"]:
 			if old.marks.has(mk):
 				new_obj.marks[mk] = old.marks[mk]
 		## Cards exiled as an additional cost are "the exiled card" / "exiled with it" of the permanent (CR 607.2q: Champion of the
@@ -973,6 +991,8 @@ func move(object_id: int, dest_zone: int, dest_owner: int = -1, skip_replacement
 	if shuffle_in and shuffle_fn.is_valid():
 		gs.log.append(EngineEnums.EventType.NOTE, new_obj.owner_id, {"text": "%s is revealed and shuffled into its owner's library." % (new_obj.definition as CardDefinition).name if new_obj.definition is CardDefinition else "?"})
 		shuffle_fn.call(new_obj.owner_id)
+	if found and new_obj.zone == EngineEnums.ZoneId.EXILE:
+		RulesEngine.Puppets.found(gs, new_obj)
 	return new_obj
 
 

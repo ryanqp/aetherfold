@@ -378,6 +378,56 @@ func test_a_guests_attack_on_a_planeswalker_runs_on_the_host() -> void:
 	table.free()
 
 
+## CR 723: whoever controls the other player plays that player's side of the table; the controlled player only watches.
+func test_a_guest_who_controls_the_host_plays_the_hosts_cards() -> void:
+	var pair := _table_with_session()
+	var table: Node = pair[0]
+	var session: GameSession = pair[1]
+	var engine := session.engine
+	session.skip_ai = true
+	engine.interactive_seats = [0, 1]
+	RulesEngine.Puppets.take(engine, 0, 1, "TURN")
+	table._refresh()
+	assert_eq(session.you_seat, 0)
+	assert_false(session.can_play(), "the host watches")
+	var land := Play.put(engine, db, 0, EngineEnums.ZoneId.HAND, "Forest")
+	table.apply_net_action("play", {"id": land.object_id, "zone": "hand", "kind": "land"}, 1)
+	assert_eq(Play.count_in(engine, EngineEnums.ZoneId.BATTLEFIELD, 0, "Forest"), 1, "the guest played it")
+	var plain: Dictionary = session.view_for_guest().to_plain_for_remote()
+	assert_eq(int(plain["rival"]["seat"]), 0, "the guest sees the table from the host's side")
+	for c in plain["you"]["hand"]:
+		assert_true(bool((c as Dictionary).get("hidden", false)))
+	assert_true((plain["rival"]["hand"] as Array).all(func(c: Dictionary) -> bool: return not bool(c.get("hidden", false))), "with the cards the host can see")
+	table.apply_net_action("end_turn", {}, 1)
+	assert_eq(engine.state.active_player_id, 1)
+	assert_true(session.can_play(), "over with the turn")
+	table.free()
+
+
+func test_a_guest_the_host_controls_only_watches() -> void:
+	var pair := _table_with_session()
+	var table: Node = pair[0]
+	var session: GameSession = pair[1]
+	var engine := session.engine
+	session.skip_ai = true
+	engine.interactive_seats = [0, 1]
+	RulesEngine.Puppets.order(engine, 1, 0, "TURN")
+	session.end_you_turn()
+	table._refresh()
+	assert_eq(engine.state.active_player_id, 1)
+	assert_eq(session.you_seat, 1, "the host's table shows the guest's side")
+	table.apply_net_action("end_turn", {}, 1)
+	assert_eq(engine.state.active_player_id, 1, "the guest can't end the turn")
+	var plain: Dictionary = session.view_for_guest().to_plain_for_remote()
+	assert_eq(int(plain["rival"]["seat"]), 1)
+	assert_true((plain.get("rival_prompt", {}) as Dictionary).is_empty())
+	session.end_you_turn()
+	table._refresh()
+	assert_eq(engine.state.active_player_id, 0)
+	assert_eq(session.you_seat, 0)
+	table.free()
+
+
 func test_number_keys_pick_on_a_choice_screen_and_esc_cancels() -> void:
 	var dlg := ChoiceDialog.new()
 	var got: Array = []

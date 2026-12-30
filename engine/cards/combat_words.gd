@@ -320,6 +320,8 @@ static func parse(kw: String) -> Dictionary:
 			out = {"block_crowd": 2}
 		"Can't phase out":
 			out = {"no_phase": true}
+		"Must attack a player":
+			out = {"must": "attack", "at_players": true}
 		"Must block", "Must attack", "Must attack or block":
 			out = {"must": kw.substr(5)}
 		"Can attack despite defender":
@@ -466,8 +468,9 @@ static func printed(def: CardDefinition) -> Array:
 	if _printed.has(id) and str(_printed[id][0]) == def.oracle_text:
 		return _printed[id][1]
 	var out: Array = []
+	## (without the label in front: "Berzerker — ~ attacks or blocks each combat if able.")
 	for raw in OracleIr.normalize(def).split("\n"):
-		out.append_array(line_rules(str(raw)))
+		out.append_array(line_rules(OracleIr.strip_ability_word(str(raw).strip_edges())))
 	_printed[id] = [def.oracle_text, out]
 	return out
 

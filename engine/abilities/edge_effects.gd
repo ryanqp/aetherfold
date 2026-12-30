@@ -210,4 +210,4 @@ static func named_as_exiled(o: GameObject, source: GameObject) -> bool:
 	return gs != null and source.imprinted.any(func(id: Variant) -> bool:
 		var card: GameObject = gs.objects.get(int(id))
 		return card != null and card.zone == EngineEnums.ZoneId.EXILE and card.definition is CardDefinition \
-			and (card.definition as CardDefinition).name == (o.definition as CardDefinition).name)
+			and Query.same_name(card, o))

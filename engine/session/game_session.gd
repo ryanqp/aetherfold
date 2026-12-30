@@ -29,9 +29,12 @@ var debug_enabled: bool = false
 var debug_lines: PackedStringArray = PackedStringArray()
 var last_seed: int = 1
 var skip_ai: bool = false
+## The seat this table plays: its own, or that of a player its own player controls (`follow`; its own is then in own_seat).
 var you_seat: int = 0
+var own_seat: int = -1
 ## True while an online guest's action runs as that seat (see as_seat): the host's history is left alone then.
 var _swapped := false
+var _swap_home: int = 0
 ## Online: the seat that must declare blockers now (-1 = nobody), and whose prompt (target / land) is open.
 var blocks_seat: int = -1
 ## Online: cards a guest still has to put on the bottom after a mulligan (seat -> count).
@@ -62,7 +65,70 @@ func dbg(msg: String) -> void:
 
 
 func can_play() -> bool:
-	return match_start == MatchStart.MAIN_GAME
+	return match_start == MatchStart.MAIN_GAME and (_swapped or _bulk > 0 or at_table(you_seat))
+
+
+## Why not, for the person who clicked.
+func why_not() -> String:
+	return "Keep or Mulligan first." if match_start != MatchStart.MAIN_GAME or engine == null \
+		else "%s controls you now and plays for you." % engine.state.players[engine.driver_of(you_seat)].name
+
+
+# --- Controlling another player (CR 723, engine/turn/puppets.gd) ----------------------------------------------------------------------------
+
+## The seat whose own player sits at this table.
+func home() -> int:
+	return own_seat if own_seat >= 0 else (_swap_home if _swapped else you_seat)
+
+
+## This table's player decides for that seat.
+func at_table(seat: int) -> bool:
+	return engine == null or engine.state == null or engine.state.puppets.is_empty() or engine.driver_of(seat) == home()
+
+
+## The seat a table plays now: of the players that are in its player's hands, the one who has something to decide.
+func seat_for(table: int) -> int:
+	if engine == null or engine.state == null or engine.state.puppets.is_empty() or engine.is_over():
+		return table
+	var mine: Array = range(engine.state.players.size()).filter(func(s: int) -> bool: return engine.driver_of(s) == table)
+	if mine.is_empty():
+		return table
+	if mine.has(blocks_seat):
+		return blocks_seat
+	if (target_pending or not land_prompt.is_empty() or not cost_prompt.is_empty()) and mine.has(prompt_seat):
+		return prompt_seat
+	if mine.has(_awaiting_id()):
+		return _awaiting_id()
+	return engine.state.active_player_id if mine.has(engine.state.active_player_id) else int(mine[0])
+
+
+## The table turns to the seat its player has to play now (asked whenever the table is drawn again).
+func follow() -> void:
+	var seat := seat_for(home())
+	if seat == you_seat:
+		return
+	if own_seat < 0:
+		own_seat = you_seat
+	you_seat = seat
+	if you_seat == own_seat:
+		own_seat = -1
+	choosing_attackers = false
+	rebuild_view()
+
+
+## The table as the online guest is to see it: turned to the seat the guest plays now.
+func view_for_guest() -> TableView:
+	var seat := 1 - seat_for(1)
+	if engine == null or engine.state == null or seat == you_seat:
+		return view
+	var was := [you_seat, own_seat]
+	own_seat = home()
+	you_seat = seat
+	var v := TableView.from_engine(engine, self)
+	_stamp_unsupported(v)
+	you_seat = was[0]
+	own_seat = was[1]
+	return v
 
 
 func start_table_demo(seed: int = -1) -> void:
@@ -123,6 +189,8 @@ func start_with_demo(demo: DemoSetup, seed: int = -1) -> void:
 	debug_lines = PackedStringArray()
 	db = demo.db
 	engine = RulesEngine.new()
+	engine.restart_fn = _match_restarted
+	_restarting = false
 	engine.interactive_seats = [0, 1] if skip_ai else [0]  ## people answer their own choices on screen; the bot decides for itself
 	match_start = MatchStart.SHUFFLING
 	history.clear()
@@ -133,6 +201,10 @@ func start_with_demo(demo: DemoSetup, seed: int = -1) -> void:
 	if not demo.missing_cards.is_empty():
 		engine.state.log.append(EngineEnums.EventType.NOTE, you_seat, {
 			text = "Left out of the game (not found in the card database): %s." % ", ".join(demo.missing_cards)})
+		## (what happens before the hands are kept isn't read from the log)
+		history.add_note("Left out of the game (not found in the card database): %s." % ", ".join(demo.missing_cards), "info")
+	for said in demo.companion_notes:
+		history.add_note(said, "info")
 	_note_unread_cards()
 	selected_id = ""
 	pending_draw_anim = false
@@ -158,6 +230,37 @@ func start_with_demo(demo: DemoSetup, seed: int = -1) -> void:
 		rebuild_view()
 		return
 	_deal_opening_hands()
+
+
+## A card restarted the game (RulesEngine.restart_fn): new opening hands, and that player takes the first turn.
+func _match_restarted(first: int) -> void:
+	_restarting = true
+	first_player = first
+	kept = {0: false, 1: false}
+	put_back_need.clear()
+	put_back_remaining = 0
+	selected_id = ""
+	awaiting_blocks = false
+	blocks_seat = -1
+	target_prompt = {}
+	target_pending = false
+	land_prompt = {}
+	cost_prompt = {}
+	pending_draw_anim = false
+	pending_draw_card = {}
+	engine.manual_draw_seats = ([0, 1] if skip_ai else [home()]) if manual_draw else []
+	if not _swapped:
+		follow()
+	history.add_note("%s restarts the game." % str(engine.state.players[first].name), "info")
+	_deal_opening_hands()
+
+
+var _restarting := false
+
+
+## Nothing goes by itself any more: the game is over, or starts again.
+func _stopped() -> bool:
+	return engine == null or engine.is_over() or _restarting
 
 
 ## Seven cards each, then the keep-or-mulligan step.
@@ -294,6 +397,8 @@ func _other_seat() -> int:
 func as_seat(seat: int, fn: Callable) -> void:
 	var saved := you_seat
 	var was_swapped := _swapped
+	if not _swapped:
+		_swap_home = home()
 	you_seat = seat
 	_swapped = true
 	fn.call()
@@ -308,7 +413,9 @@ var all_bots: bool = false
 
 
 func _is_human(pid: int) -> bool:
-	return (pid == you_seat and not all_bots) or skip_ai
+	if skip_ai or all_bots:
+		return skip_ai
+	return pid == you_seat if engine == null else engine.driver_of(pid) == home()
 
 
 ## Time spent (microseconds) and call counts per hot spot, for tools/sim_games.gd and the bug report: {name: [usec, calls]}.
@@ -360,7 +467,7 @@ func rebuild_view() -> void:
 	pending_draw_anim = draw_waiting()
 	if not _swapped:
 		var th := Time.get_ticks_usec()
-		history.pump(engine, you_seat, match_start == MatchStart.MAIN_GAME)
+		history.pump(engine, home(), match_start == MatchStart.MAIN_GAME)
 		_perf_add("history.pump", th)
 	view = TableView.from_engine(engine, self)
 	_stamp_unsupported(view)
@@ -528,11 +635,15 @@ func _mark_kept(player_id: int) -> void:
 	kept[player_id] = true
 	if bool(kept.get(0, false)) and bool(kept.get(1, false)):
 		match_start = MatchStart.MAIN_GAME
+		var again := _restarting
+		_restarting = false
 		_opening_hand_to_battlefield()
+		AbilityExecutor.Gannet.begin(engine)
 		dbg("GAME_READY. Hand %d, library %d" % [engine.hand_size(0), engine.library_size(0)])
 		## The rival won the flip: it plays its first turn before you get yours.
 		if first_player != you_seat and not skip_ai and engine.state.active_player_id == first_player:
-			history.add_note("Talrand won the flip and goes first.", "info")
+			if not again:
+				history.add_note("Talrand won the flip and goes first.", "info")
 			rebuild_view()
 			_finish_bot_turn(first_player)
 	rebuild_view()
@@ -666,7 +777,9 @@ func prompt_text() -> String:
 			return "You won."
 		return "You lost."
 	if not can_play():
-		return "Keep or Mulligan first."
+		return why_not()
+	if you_seat != home() and engine.state.mode != EngineEnums.EngineMode.AWAITING_DECISION and not awaiting_blocks and not choosing_attackers:
+		return "You control %s: you're playing for them, with their cards." % engine.state.players[you_seat].name
 	if choosing_attackers:
 		return "Declare attackers — double-click each creature to send in (summoning-sick ones can't attack), then right-click one and choose Attack, or press Attack."
 	if awaiting_blocks and engine.block_boss() == you_seat and engine.blocks_defender() != you_seat:
@@ -1718,6 +1831,7 @@ func attack_with(ids: Array, at: Dictionary = {}) -> SubmitResult:
 		choosing_attackers = false
 		_pass_through_combat()
 	rebuild_view()
+	_carry_on()
 	return r
 
 
@@ -1736,7 +1850,7 @@ func pass_once() -> void:
 	if _awaiting_id() == you_seat:
 		pass_priority(you_seat)
 	var n := 0
-	while n < 32 and engine != null and not engine.is_over():
+	while n < 32 and not _stopped():
 		n += 1
 		if engine.state.draw_pending:
 			rebuild_view()
@@ -1749,9 +1863,14 @@ func pass_once() -> void:
 		if _awaiting_id() == you_seat:
 			rebuild_view()
 			return
+		## (online: it's the other player's turn and nothing is waiting any more, so it's theirs to go on)
+		if _waiting_entries().is_empty() and _awaiting_id() == _other_seat() and engine.state.active_player_id == _other_seat() \
+				and engine.state.mode == EngineEnums.EngineMode.GIVING_PRIORITY:
+			break
 		if not _ai_respond():
 			return
 	rebuild_view()
+	_carry_on()
 
 
 # --- Getting to the right moment (the green button, and clicking a card too early) -------------------------------------------------
@@ -1868,10 +1987,13 @@ func _waiting_name() -> String:
 
 
 func resolve_stack_then_yield() -> void:
+	## (what was just answered may have been the last thing you did for the other player)
+	if not _swapped and _bulk == 0:
+		follow()
 	if engine == null or not can_play():
 		return
 	var n := 0
-	while n < 80 and engine != null and not engine.is_over():
+	while n < 80 and not _stopped():
 		n += 1
 		if engine.state.draw_pending:
 			rebuild_view()
@@ -1897,6 +2019,7 @@ func resolve_stack_then_yield() -> void:
 			return
 		if empty and pid == _other_seat() and engine.state.active_player_id == _other_seat():
 			rebuild_view()
+			_carry_on()
 			return
 		if pid == you_seat:
 			pass_priority(you_seat)
@@ -1908,7 +2031,7 @@ func resolve_stack_then_yield() -> void:
 
 func _advance_to_attackers() -> void:
 	var n := 0
-	while n < 40 and engine != null and not engine.is_over():
+	while n < 40 and not _stopped():
 		n += 1
 		if engine.state.draw_pending:
 			rebuild_view()
@@ -1931,7 +2054,7 @@ func _advance_to_attackers() -> void:
 
 func _pass_through_combat() -> void:
 	var n := 0
-	while n < 40 and engine != null and not engine.is_over():
+	while n < 40 and not _stopped():
 		n += 1
 		if engine.state.draw_pending:
 			rebuild_view()
@@ -1949,7 +2072,7 @@ func _pass_through_combat() -> void:
 			## (a card lets you choose how the other player's creatures block)
 			if _is_human(you_seat) and not all_bots:
 				blocks_seat = you_seat
-				awaiting_blocks = you_seat == 0
+				awaiting_blocks = _here(you_seat)
 				rebuild_view()
 				return
 			_declare_planned(you_seat)
@@ -1967,10 +2090,10 @@ func _ai_respond() -> bool:
 	if pid != _other_seat():
 		pass_priority(pid)
 		return true
-	if skip_ai:
+	if _is_human(pid):
 		if blocks_needed(pid):
 			blocks_seat = pid
-			awaiting_blocks = pid == 0
+			awaiting_blocks = _here(pid)
 			rebuild_view()
 			return false
 		if engine.state.mode == EngineEnums.EngineMode.PAYING_COSTS or engine.state.mode == EngineEnums.EngineMode.CASTING:
@@ -2020,6 +2143,19 @@ func _ai_respond() -> bool:
 		return true
 	pass_priority(_other_seat())
 	return true
+
+
+## Whether that seat's choices are made at this table, and not at an online guest's.
+func _here(pid: int) -> bool:
+	return engine.driver_of(pid) == (home() if engine.state.puppets.size() > 0 else 0)
+
+
+## The bot goes on with its turn: you answered a question of its, or you no longer control it.
+func _carry_on() -> void:
+	if engine == null or engine.is_over() or skip_ai or all_bots or _bulk > 0 or awaiting_blocks or target_pending or engine.state.draw_pending \
+			or engine.state.mode != EngineEnums.EngineMode.GIVING_PRIORITY or match_start != MatchStart.MAIN_GAME or _is_human(engine.state.active_player_id):
+		return
+	_finish_bot_turn(engine.state.active_player_id)
 
 
 ## A bot's blocks where it's the one who chooses them.
@@ -2168,10 +2304,16 @@ func pass_until_active(player_id: int, max_steps: int = 80) -> void:
 		rebuild_view()
 
 
+## (it also stops at the main phase of any other turn that begins on the way: an extra turn)
 func _pass_until_active_inner(player_id: int, max_steps: int) -> void:
 	var n := 0
-	while n < max_steps and engine != null and not engine.is_over():
+	var turn := engine.state.turn_number if engine != null else 0
+	var on_screen := engine != null and _is_human(engine.state.active_player_id)
+	while n < max_steps and not _stopped():
 		n += 1
+		## (you controlled only their combat phase: the rest of the turn is theirs again)
+		if on_screen and engine.state.turn_number == turn and not _is_human(engine.state.active_player_id):
+			return
 		if engine.state.draw_pending:
 			rebuild_view()
 			return
@@ -2179,11 +2321,12 @@ func _pass_until_active_inner(player_id: int, max_steps: int) -> void:
 			continue
 		if _stop_for_human_decision():
 			return
-		if engine.state.active_player_id == player_id:
+		if engine.state.active_player_id == player_id or engine.state.turn_number != turn:
+			var whose := engine.state.active_player_id
 			if engine.state.phase == EngineEnums.Phase.MAIN_1 or engine.state.phase == EngineEnums.Phase.MAIN_2:
 				if engine.state.stack == null or (engine.state.stack as MagicStack).is_empty():
-					if engine.state.mode != EngineEnums.EngineMode.GIVING_PRIORITY or _awaiting_id() != player_id:
-						engine.priority.give(engine.state, player_id)
+					if engine.state.mode != EngineEnums.EngineMode.GIVING_PRIORITY or _awaiting_id() != whose:
+						engine.priority.give(engine.state, whose)
 					return
 		var pid := _awaiting_id()
 		if engine.state.mode == EngineEnums.EngineMode.PAYING_COSTS or engine.state.mode == EngineEnums.EngineMode.CASTING:
@@ -2226,14 +2369,19 @@ func _ai_take_turn_inner(player_id: int) -> void:
 	var skip_cast: Dictionary = {}
 	var declared_attack := false
 	var used_abilities := {}
-	while n < 48 and engine != null and not engine.is_over() and engine.state.active_player_id == player_id:
+	while n < 48 and not _stopped() and engine.state.active_player_id == player_id:
 		n += 1
+		if _restarting:
+			return
 		if engine.state.draw_pending:
 			rebuild_view()
 			return
 		if _resolve_choice_if_needed():
 			continue
 		if _stop_for_human_decision():
+			return
+		## (somebody plays it on screen from here on)
+		if _is_human(player_id) and not all_bots:
 			return
 		var pid := _awaiting_id()
 		if pid != player_id:
@@ -2242,6 +2390,9 @@ func _ai_take_turn_inner(player_id: int) -> void:
 				blocks_seat = you_seat
 				rebuild_view()
 				return
+			if blocks_needed(pid) and not engine.state.puppets.is_empty():
+				_declare_planned(pid)
+				continue
 			pass_priority(pid)
 			continue
 		if blocks_needed(pid):
@@ -2344,17 +2495,27 @@ func end_you_turn() -> void:
 	pass_until_active(other)
 	if engine.is_over():
 		return
-	if skip_ai:
+	if _is_human(engine.state.active_player_id):
 		return
-	_finish_bot_turn(other)
+	_finish_bot_turn(engine.state.active_player_id)
 
 
-## Runs the bot's turn to the end, unless it stops for your blockers.
+## Runs the bot's turn to the end, unless it stops for your blockers. The turn after it is played too when that one is the bot's: an extra turn,
+## or yours while the bot controls you.
 func _finish_bot_turn(bot_id: int) -> void:
-	ai_take_turn(bot_id)
-	if awaiting_blocks or engine.is_over():
-		return
-	pass_until_active(you_seat)
+	for _i in 12:
+		ai_take_turn(bot_id)
+		if _restarting or awaiting_blocks or engine.is_over() or (engine.state.mode == EngineEnums.EngineMode.AWAITING_DECISION and _stop_for_human_decision()):
+			return
+		var next := engine.state.active_player_id
+		## (you control it from here on, for its combat phase)
+		if next == bot_id and _is_human(bot_id) and not all_bots and engine.state.phase == EngineEnums.Phase.COMBAT:
+			rebuild_view()
+			return
+		pass_until_active(next if next != bot_id or _is_human(bot_id) else 1 - bot_id)
+		if all_bots or engine.is_over() or engine.state.draw_pending or _is_human(engine.state.active_player_id) or engine.state.mode != EngineEnums.EngineMode.GIVING_PRIORITY:
+			return
+		bot_id = engine.state.active_player_id
 
 
 ## True when player_id is being attacked (or chooses how the attacked player's creatures block), blockers haven't been declared yet
@@ -2367,7 +2528,7 @@ func blocks_needed(player_id: int) -> bool:
 	if not (engine.state.combat is CombatState):
 		return false
 	var cs := engine.state.combat as CombatState
-	if cs.blocks_declared:
+	if cs.blocks_declared or cs.piling:
 		return false
 	var boss := engine.block_boss()
 	if boss >= 0:
@@ -2407,14 +2568,16 @@ func declare_blocks(blocks: Dictionary) -> SubmitResult:
 		return r
 	awaiting_blocks = false
 	blocks_seat = -1
-	if skip_ai:
+	if skip_ai or (engine.state.active_player_id != you_seat and _is_human(engine.state.active_player_id)):
 		## Online: the attacker's combat carries on, played out from the attacker's seat.
 		var attacker := engine.state.active_player_id
 		as_seat(attacker, func() -> void: _pass_through_combat())
+		_carry_on()
 	elif engine.state.active_player_id == you_seat:
 		_pass_through_combat()
+		_carry_on()
 	else:
-		_finish_bot_turn(1 if you_seat == 0 else 0)
+		_finish_bot_turn(engine.state.active_player_id)
 	rebuild_view()
 	return r
 

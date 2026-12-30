@@ -69,6 +69,8 @@ func _enter_current_step() -> void:
 	var st := eng.state
 	st.passed_since_action.clear()
 	_sync_phase(st)
+	if not st.puppets.is_empty() or not st.puppet_orders.is_empty():
+		RulesEngine.Puppets.at_step(eng)
 	PlayEffects.expire(st, st.step)
 	SbaManager.Holding.settle(eng)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {
@@ -155,6 +157,8 @@ func _finish_step_and_enter_next() -> void:
 			passed_over = true
 			continue
 		_sync_phase(st)
+		if not st.puppets.is_empty() or not st.puppet_orders.is_empty():
+			RulesEngine.Puppets.at_step(eng)
 		PlayEffects.expire(st, st.step)
 		## ("until your next upkeep", "until the next end step" are over as the step begins, before anything happens in it)
 		SbaManager.Holding.settle(eng)
@@ -165,7 +169,7 @@ func _finish_step_and_enter_next() -> void:
 			turn = st.turn_number,
 		})
 		_start_tba(eng, st)
-		if eng.combat_damage_paused:
+		if eng.combat_damage_paused or eng.asking():
 			return
 		if _receives_priority(st.step):
 			eng.priority.give(st, st.active_player_id)
@@ -221,6 +225,7 @@ func end_the_turn() -> void:
 	st.step_queue = []
 	st.step = EngineEnums.Step.CLEANUP
 	_sync_phase(st)
+	RulesEngine.Puppets.at_step(eng)
 	PlayEffects.expire(st, st.step)
 	st.log.append(EngineEnums.EventType.STEP_BEGIN, st.active_player_id, {step = st.step, phase = st.phase, turn = st.turn_number})
 	_start_tba(eng, st)
@@ -357,7 +362,8 @@ func _start_tba(eng: RulesEngine, st: GameState) -> void:
 				pcs.damage_passes_done = 0
 				pcs.damage_split = false
 		EngineEnums.Step.DECLARE_BLOCKERS:
-			eng.settle_blocks(false)
+			if not AbilityExecutor.Gannet.divide(eng):
+				eng.settle_blocks(false)
 		EngineEnums.Step.COMBAT_DAMAGE:
 			if st.combat is CombatState:
 				(st.combat as CombatState).by_steps = true
@@ -439,7 +445,7 @@ func _has_skip_draw(st: GameState, player_id: int) -> bool:
 	for oid in bf.object_ids:
 		var obj: GameObject = st.objects.get(oid)
 		if obj != null and obj.controller_id == player_id and obj.definition is CardDefinition \
-				and (obj.definition as CardDefinition).oracle_text.to_lower().contains("skip your draw step."):
+				and (obj.definition as CardDefinition).oracle_text.to_lower().contains("skip your draw step.") and (_eng() == null or _eng().text_works(obj)):
 			return true
 	return false
 
@@ -488,7 +494,7 @@ func _untap(st: GameState) -> void:
 				continue
 			## "You may choose not to untap ~ during your untap step.": the player is asked once the step has begun.
 			if obj.tapped and obj.definition is CardDefinition \
-					and (obj.definition as CardDefinition).oracle_text.to_lower().contains("you may choose not to untap"):
+					and (obj.definition as CardDefinition).oracle_text.to_lower().contains("you may choose not to untap") and (eng == null or eng.text_works(obj)):
 				optional.append(obj)
 				continue
 			if eng != null:
@@ -513,7 +519,7 @@ func _untap(st: GameState) -> void:
 ## CR 502.3: "doesn't untap during its controller's untap step" (unless that player is the monarch: Fall from Favor).
 func _held_tapped(st: GameState, layers: LayerManager, obj: GameObject) -> bool:
 	## "~ doesn't untap during your untap step." printed on the permanent (no condition on the line).
-	if obj.definition is CardDefinition:
+	if obj.definition is CardDefinition and not obj.face_down and not layers.loses_abilities(st, obj):
 		for raw_line in (obj.definition as CardDefinition).oracle_text.to_lower().split("\n"):
 			var l := str(raw_line).strip_edges()
 			if l.contains("doesn't untap during your untap step") and not l.contains(" if ") and not l.contains("unless") and not l.begins_with("enchanted") and not l.begins_with("equipped"):

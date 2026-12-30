@@ -24,13 +24,29 @@ var is_token: bool = false
 ## can only go to the stack; anywhere else it ceases to exist, or is a token on the battlefield (CR 707.10f).
 var spell_copy: bool = false
 var is_commander: bool = false
-var tapped: bool = false
+var tapped: bool = false:
+	set(now):
+		if now and not tapped and face_down and marks.has("masked"):
+			unmask()
+		tapped = now
 var summoned_this_turn: bool = false
 var damage_marked: int = 0
 ## Dealt damage this turn by a source with deathtouch (CR 702.2b, 704.5h). Cleared in cleanup.
 var deathtouch_damage: bool = false
 var counters: Dictionary = {}
 var attachments: Array[int] = []
+## "If the creature ... has not been turned face up and would assign or deal damage, be dealt damage, or become tapped, instead it's turned face up and
+## ..." (Illusionary Mask)
+func unmask() -> void:
+	var st: GameState = game.get_ref() as GameState if game != null else null
+	if zone != EngineEnums.ZoneId.BATTLEFIELD or st == null or st.engine == null or not face_down:
+		return
+	marks.erase("masked")
+	var eng: Variant = st.engine.get_ref()
+	if eng != null:
+		eng.kw.turn_up_now(self)
+
+
 ## Equipment: the creature this is attached to (0 = unattached). Checked for validity when read.
 var attached_to: int = 0:
 	set(v):

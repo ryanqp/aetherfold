@@ -395,7 +395,8 @@ static func name_of(o: GameObject) -> String:
 	## 'Enchanted creature ... is a Citizen creature with base power and toughness 1/1 named Legitimate Businessperson.'
 	for pair in RuleWords.standing(st, "host_name"):
 		if (pair[0] as GameObject).attached_to == o.object_id and o.object_id != 0:
-			plain = str(pair[1]["host_name"])
+			var chosen := (pair[0] as GameObject).chosen_name
+			plain = str(pair[1]["host_name"]) if str(pair[1]["host_name"]) != "$chosen" else (chosen if chosen != "" else plain)
 	var words := Array(plain.split(" ", false))
 	for s in on(st, o, "NAME"):
 		var at := clampi(int(s["at"]), 0, words.size())

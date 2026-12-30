@@ -25,6 +25,7 @@ func check(engine: RulesEngine) -> bool:
 	_check_sagas(engine)
 	KeywordActions.check_dungeons(engine)
 	if engine.kw != null:
+		AbilityExecutor.DipperEffects.MerlinEffects.OspreyEffects.AvocetEffects.settle(engine)
 		engine.kw.update_speed()
 		engine.kw.sync_day_night()
 	_check_storied(engine)
@@ -36,6 +37,7 @@ func check(engine: RulesEngine) -> bool:
 		if p.lost and not p.loss_told:
 			p.loss_told = true
 			RulesEngine.Events.tell(engine, "EV_LOST", {"player": p.player_id})
+			AbilityExecutor.DipperEffects.MerlinEffects.OspreyEffects.AvocetEffects.GannetEffects.lost(engine, p.player_id)
 	_check_game_over(st)
 	return st.mode == EngineEnums.EngineMode.CHOOSING_SBA or st.ended
 
@@ -208,6 +210,19 @@ func _check_legend(engine: RulesEngine) -> void:
 		if not by_key.has(key):
 			by_key[key] = []
 		by_key[key].append(obj.object_id)
+	## (a legendary creature with every nonlegendary creature card's name: Spy Kit)
+	for kid in st.all_names:
+		var spy: GameObject = st.objects.get(int(kid))
+		if spy == null:
+			continue
+		var alike: Array = []
+		for ids in by_key.values():
+			for oid2 in ids:
+				var other: GameObject = st.objects.get(int(oid2))
+				if other.controller_id == spy.controller_id and (other == spy or Query.same_name(other, spy)):
+					alike.append(other.object_id)
+		if alike.has(spy.object_id) and alike.size() > 1:
+			by_key["%d|*%d" % [spy.controller_id, spy.object_id]] = alike
 	for key in by_key.keys():
 		var group: Array = by_key[key]
 		if group.size() < 2:

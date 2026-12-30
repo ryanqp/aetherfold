@@ -582,7 +582,7 @@ static func pool(engine: RulesEngine, obj: GameObject, ab: Ability, part: Dictio
 			continue
 		if bool(part.get("attached", false)) and o.attached_to != obj.object_id:
 			continue
-		if bool(part.get("named_self", false)) and (o.definition as CardDefinition).name != (obj.definition as CardDefinition).name:
+		if bool(part.get("named_self", false)) and not Query.same_name(o, obj):
 			continue
 		## ("... and pay its mana cost": only a card whose cost can be paid)
 		if bool(part.get("pay_it", false)) and not engine._act_paying and not engine.can_afford(pid, RulesEngine.card_price(o)):

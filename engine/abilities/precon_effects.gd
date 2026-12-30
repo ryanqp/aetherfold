@@ -94,6 +94,9 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				## "Exile ~ with three time counters on it." (MagicStack puts them on as it lands in exile)
 				if int(fx.params.get("time", 0)) > 0:
 					entry.ctx["exile_time"] = int(fx.params["time"])
+				## ("Exile ~ with two scream counters on it.")
+				if fx.params.has("under"):
+					entry.ctx["exile_under"] = fx.params["under"]
 		"DISCARD_ANY_DRAW":
 			_discard_any_draw(ex, engine, entry, int(fx.params.get("most", 99)))
 		"TAP_ATTACHED":
@@ -405,6 +408,7 @@ static func _emblem_of(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 		if int(pid) < 0 or int(pid) >= engine.state.players.size():
 			continue
 		var o := _ability_object(engine, int(pid), text, "Emblem", source)
+		o.marks["emblem_of"] = source.object_id if source != null else entry.source_id
 		engine.state.emblems.append({"player_id": int(pid), "text": text.replace("~", "this emblem"), "object_id": o.object_id})
 
 
@@ -443,7 +447,8 @@ static func watch_while(engine: RulesEngine, entry: StackEntry, source: GameObje
 
 
 static func _watch(engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
-	var text := str(fx.params["text"])
+	## ("=x": the X of what made it)
+	var text := str(fx.params["text"]).replace("=x", str(int(entry.ctx.get("x", 0))))
 	var o := _ability_object(engine, entry.controller_id, text, "", source)
 	o.marks["watch_of"] = entry.source_id if entry.object_id == 0 else entry.object_id
 	## ("When you next cast a creature spell this turn, ...": gone once it has triggered)
@@ -452,6 +457,9 @@ static func _watch(engine: RulesEngine, entry: StackEntry, source: GameObject, f
 	var next_turn := str(fx.params.get("until", "")) == "UNTIL_YOUR_NEXT_TURN"
 	engine.state.watches.append({"object_id": o.object_id, "eot": not next_turn and str(fx.params.get("until", "")) != "EVER", "until_turn_of": entry.controller_id if next_turn else -1, "text": text,
 		"combat": str(fx.params.get("until", "")) == "COMBAT"})
+	## ("until the end of your next turn": LayerManager.end_watches)
+	if str(fx.params.get("until", "")) == "NEXT_TURN_END":
+		(engine.state.watches.back() as Dictionary).merge({"eot": false, "after": [entry.controller_id, engine.state.players[entry.controller_id].turns_taken]}, true)
 
 
 static func _emblem(engine: RulesEngine, entry: StackEntry, fx: AbilityEffect) -> void:
@@ -689,7 +697,7 @@ static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int, 
 	if obj != null:
 		copy.ctx["copy_choices"] = {"kicked": obj.kicked, "x_paid": obj.x_paid, "marks": obj.marks.duplicate()}
 	copy.ctx.erase("targets_checked")
-	for stale in ["new_targets", "copy_old_targets", "copy_new_targets"]:
+	for stale in ["new_targets", "copy_old_targets", "copy_new_targets", "storm"]:
 		copy.ctx.erase(stale)
 	var sp: Ability = def.spell_ability() if def != null else null
 	var person := engine.interactive_seats.has(controller)
@@ -699,6 +707,7 @@ static func copy_spell(engine: RulesEngine, spell: StackEntry, controller: int, 
 		copy.ctx["new_targets"] = person and not same_targets
 	elif sp != null and engine.targeting != null:
 		var hostile := TargetingManager.effects_hostile(sp.effects)
+		copy.ctx["aimed"] = true
 		## New targets: rather something no other copy of the spell (or the spell) is aimed at already - two of them on one creature
 		## would leave the later one without a legal target (CR 608.2b).
 		var taken: Array = spell.targets.duplicate()

@@ -422,7 +422,7 @@ static func _more(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 						return
 		"GROUP_OVER":
 			var foe := engine.next_opponent(pid)
-			for o in _bf(engine).filter(func(o: GameObject) -> bool: return o == source or (engine.is_creature_now(o) and Query.called(o).to_lower() == str(p["name"]).to_lower())):
+			for o in _bf(engine).filter(func(o: GameObject) -> bool: return o == source or (engine.is_creature_now(o) and Query.goes_by(o, str(p["name"])))):
 				(o as GameObject).tapped = true
 				if foe >= 0:
 					AbilityExecutor.Holding.give(engine, entry, o, foe, "")

@@ -3,6 +3,7 @@ extends RefCounted
 
 const SIDE_SECTIONS := ["sideboard", "maybeboard", "maybe", "considering", "wishlist", "tokens"]
 const CMD_SECTIONS := ["commander", "commanders", "command zone", "partner"]
+const FRIEND_SECTIONS := ["companion", "companions"]
 const MAIN_SECTIONS := ["mainboard", "main", "deck", "library", "about", "attractions", "attraction", "stickers", "sticker sheets"]
 
 
@@ -34,6 +35,9 @@ func parse(raw: String) -> NormalizedDeck:
 		var n := str(parsed.get("name", ""))
 		var q := int(parsed.get("quantity", 1))
 		var pr: Dictionary = parsed.get("printing", {})
+		if section in FRIEND_SECTIONS:
+			deck.set_companion(n, pr)
+			continue
 		if section in CMD_SECTIONS or n.to_lower().begins_with("commander:"):
 			if n.to_lower().begins_with("commander:"):
 				n = n.substr(10).strip_edges()
@@ -53,6 +57,8 @@ func _section(line: String) -> String:
 	s = s.to_lower()
 	if s in CMD_SECTIONS:
 		return "commander"
+	if s in FRIEND_SECTIONS:
+		return "companion"
 	if s in SIDE_SECTIONS:
 		return "sideboard"
 	if s in MAIN_SECTIONS:

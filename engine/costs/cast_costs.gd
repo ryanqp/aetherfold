@@ -31,6 +31,15 @@ static func _m(pattern: String, s: String) -> RegExMatch:
 static func read(low: String) -> Dictionary:
 	## ("blight X. X can't be greater than the greatest toughness among creatures you control": OracleIr.spell_rule has the limit)
 	low = RegEx.create_from_string("\\. x can't be greater than [^.]+\\.?$").sub(low, "")
+	if _m("^as an additional cost to cast (?:this spell|~), collect evidence x, where x is the total mana value of the permanents (?:this spell|~) targets\\.?$", low) != null:
+		return {"parts": [[{"kind": "evidence", "n": "TARGETS", "text": "collect evidence X"}]]}
+	## (each as often as you like: extra.add_ns)
+	var both := _m("^as an additional cost to cast (?:this spell|~), you may pay " + MANA + " and/or " + MANA + " any number of times\\.?$", low)
+	if both != null:
+		return {"may": true, "apart": true, "parts": [both.get_string(1), both.get_string(2)].map(func(c: String) -> Array:
+			return [{"kind": "mana", "cost": c.to_upper(), "times": true, "text": "pay %s any number of times" % c.to_upper()}])}
+	if _m("^as an additional cost to cast (?:this spell|~), you may choose a creature type and behold two creatures of that type\\.?$", low) != null:
+		return {"may": true, "parts": [[{"kind": "behold", "n": 2, "query": {"type": "creature"}, "same_kind": true, "text": "behold two creatures of a type you choose"}]]}
 	var m := _m("^as an additional cost to cast (?:this spell|~), (you may )?(.+?)(?:\\. (?:this spell|~) costs " + MANA
 		+ " less to cast for each [a-z]+ (?:exiled|sacrificed|tapped|returned|discarded|removed) this way)?(\\. when you do, copy (?:this spell|~) for each [a-z]+ sacrificed this way)?$", low)
 	if m == null or m.get_string(2).contains(". "):
@@ -325,12 +334,16 @@ static func plan_costs(kr: KeywordRules, pid: int, obj: GameObject, spec: Dictio
 	if bool(spec.get("may", false)) and not bool(extra.get("add", false)):
 		return
 	var parts: Array = spec["parts"]
+	var ns: Array = extra.get("add_ns", [])
 	for i in parts.size():
 		var alts: Array = parts[i]
-		_plan_one(kr, pid, obj, alts[which(kr, pid, obj, alts, extra, out)], "add%d" % i, extra, base, out)
+		var bid := extra.merged({"add_n": int(ns[i]) if i < ns.size() else 0}, true) if bool(spec.get("apart", false)) else extra
+		_plan_one(kr, pid, obj, alts[which(kr, pid, obj, alts, extra, out)], "add%d" % i, bid, base, out)
 		if not bool(out.ok):
 			return
 	out["cost_paid"] = true
+	if bool(spec.get("apart", false)):
+		out["add_ns"] = ns.duplicate()
 	if spec.has("less"):
 		base.generic -= ManaCost.parse(str(spec["less"])).generic * int(out.get("cost_n", 0))
 	if bool(spec.get("copies", false)):
@@ -339,6 +352,12 @@ static func plan_costs(kr: KeywordRules, pid: int, obj: GameObject, spec: Dictio
 
 ## Adds a keyword's own cost ("Kicker—Sacrifice a land"; paid = {parts, text}) to a plan. What "this way" and "the sacrificed creature" are
 ## about stays the printed additional cost, if there is one.
+## Whether what it costs depends on what it's aimed at ("collect evidence X, where X is the total mana value of the permanents ~ targets").
+static func weighs_targets(def: CardDefinition) -> bool:
+	return def != null and ((def.kw().get("add_cost", {}) as Dictionary).get("parts", []) as Array).any(func(alts: Array) -> bool:
+		return alts.any(func(a: Dictionary) -> bool: return str(a.get("n", "")) == "TARGETS"))
+
+
 static func plan_paid(kr: KeywordRules, pid: int, obj: GameObject, paid: Dictionary, key: String, extra: Dictionary, base: ManaCost, out: Dictionary) -> void:
 	var kept := {}
 	for k in ["cost_n", "cost_ids", "cost_kind"]:
@@ -362,6 +381,13 @@ static func outside(kr: KeywordRules, pid: int, obj: GameObject, kw: Dictionary,
 	var paid: Dictionary = kw.get("paid", {})
 	if paid.has(key):
 		plan_paid(kr, pid, obj, paid[key], key, extra, out["mana"], out)
+	## (Drought: activating an ability costs a Swamp more for each black mana symbol; these keywords are activated abilities)
+	if Query.ACTED.has(key):
+		for pair in RulesEngine.RuleWords.standing(kr.engine.state, "act_cost"):
+			var also: Dictionary = (pair[1]["act_cost"] as Dictionary).get("also", {})
+			var owed := pips(mana, str(also["per_pip"])) if also.has("per_pip") else 0
+			if owed > 0 and bool(out.ok):
+				plan_paid(kr, pid, obj, {"parts": [[also.merged({"n": owed}, true)]]}, "toll%d_" % (pair[0] as GameObject).object_id, extra, out["mana"], out)
 	## "Cycling {X}{1}{U}": the X named, else the most that can be paid
 	var cost: ManaCost = out["mana"]
 	if cost.x > 0:
@@ -410,6 +436,22 @@ static func ways(kr: KeywordRules, pid: int, obj: GameObject, kw: Dictionary, ke
 
 
 ## The alternative being paid: the caster's, else something that only has to be shown, else the mana, else the first that can be paid.
+## "choose a creature type and behold two creatures of that type": the types at least two of these have, the most shared first. What the player's
+## own cards are is what they'd think of (two changelings can be anything).
+static func shared_kinds(kr: KeywordRules, pid: int, ids: Array) -> Array:
+	var words := {}
+	for o in kr.engine.state.objects.values():
+		if o is GameObject and (o as GameObject).owner_id == pid and (o as GameObject).definition is CardDefinition and ((o as GameObject).definition as CardDefinition).is_creature():
+			for w in Query._subtype_words(((o as GameObject).definition as CardDefinition).type_line):
+				if SubtypeDb.is_creature_type(str(w)):
+					words[str(w)] = 0
+	for w in words:
+		words[w] = ids.filter(func(id: Variant) -> bool: return Query._matches(kr._obj(int(id)), null, {"subtype": w})).size()
+	var fit := words.keys().filter(func(w: String) -> bool: return int(words[w]) >= 2)
+	fit.sort_custom(func(a: String, b: String) -> bool: return int(words[a]) > int(words[b]) or (int(words[a]) == int(words[b]) and a < b))
+	return fit
+
+
 static func which(kr: KeywordRules, pid: int, obj: GameObject, alts: Array, extra: Dictionary, out: Dictionary) -> int:
 	if alts.size() == 1:
 		return 0
@@ -446,6 +488,8 @@ static func payable(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictionary
 		return kr.engine.state.players[pid].energy >= int(n)
 	if kind == "life":
 		return not kr.engine.cant_pay_with("life") and (str(n) == "X" or kr.engine.state.players[pid].can_pay(int(n)))
+	if bool(alt.get("same_kind", false)):
+		return not shared_kinds(kr, pid, pool(kr, pid, obj, alt, out)).is_empty()
 	var have := pool(kr, pid, obj, alt, out).size()
 	if kind == "strip":
 		return have > 0
@@ -579,6 +623,12 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 		out["opp_gain"] = int(out.get("opp_gain", 0)) + int(n)
 		return
 	if kind == "evidence":
+		## (nothing to collect when what it targets has no mana value)
+		if str(n) == "TARGETS":
+			n = kr.engine.aimed_worth()
+			if int(n) <= 0:
+				out["evidence"] = true
+				return
 		var ev: Array = kr._evidence(pid, obj.object_id, int(n))
 		if ev.is_empty():
 			kr._fail(out, "not enough mana value in your graveyard to collect evidence %d" % int(n))
@@ -596,6 +646,11 @@ static func _plan_one(kr: KeywordRules, pid: int, obj: GameObject, alt: Dictiona
 		out["cost_n"] = amount
 		return
 	var have := pool(kr, pid, obj, alt, out)
+	if bool(alt.get("same_kind", false)):
+		var kinds := shared_kinds(kr, pid, have)
+		var word := str(extra.get("cost_type", kinds[0] if not kinds.is_empty() else ""))
+		have = have.filter(func(id: Variant) -> bool: return word != "" and Query._matches(kr._obj(int(id)), null, {"subtype": word}))
+		out["cost_word"] = word
 	var need := int(n) if n is int else 0
 	match str(n):
 		"X":
@@ -712,9 +767,43 @@ static func _doing(alt: Dictionary, n: int = -1) -> String:
 
 ## The cast options a printed additional cost adds: [{label, detail, extra}]. The plain "Cast" pays the default (see which()) and leaves
 ## an optional cost unpaid.
+## How many symbols of that color a mana cost has (a hybrid symbol is one of each of its colors, CR 107.4e).
+static func pips(cost: String, hue: String) -> int:
+	return RegEx.create_from_string("\\{([^}]+)\\}").search_all(cost).filter(func(m: RegExMatch) -> bool: return m.get_string(1).split("/").has(hue)).size()
+
+
+## "you may pay {1}{R} and/or {1}{G} any number of times": every way there's mana and a target for ("destroy another target artifact" for each).
+static func _apart(kr: KeywordRules, pid: int, obj: GameObject, spec: Dictionary) -> Array:
+	var out: Array = []
+	var a: Dictionary = spec["parts"][0][0]
+	var b: Dictionary = spec["parts"][1][0]
+	var def := kr._def(obj)
+	var spell: Ability = def.spell_ability() if def != null else null
+	var most := 6
+	if spell != null and not spell.targets.is_empty() and kr.engine.targeting != null:
+		most = clampi(kr.engine.targeting.legal_ids(kr.engine, spell.targets[0], obj.object_id).size() - 1, 0, 6)
+	for n in range(1, most + 1):
+		for i in range(n, -1, -1):
+			var cost := ManaCost.parse(def.mana_cost)
+			for _j in i:
+				cost.absorb(ManaCost.parse(str(a.cost)))
+			for _k in n - i:
+				cost.absorb(ManaCost.parse(str(b.cost)))
+			if not kr.engine.can_afford(pid, cost):
+				continue
+			var said: Array = []
+			for pair in [[str(a.cost), i], [str(b.cost), n - i]]:
+				if int(pair[1]) > 0:
+					said.append("%s %s" % [pair[0], "once" if int(pair[1]) == 1 else "%d times" % int(pair[1])])
+			out.append(kr._opt("Cast, paying %s" % " and ".join(PackedStringArray(said)), "An additional cost", {"add": true, "add_ns": [i, n - i]}))
+	return out
+
+
 static func options(kr: KeywordRules, pid: int, obj: GameObject, spec: Dictionary, has_x: bool) -> Array:
 	var out: Array = []
 	var may := bool(spec.get("may", false))
+	if bool(spec.get("apart", false)):
+		return _apart(kr, pid, obj, spec)
 	for pi in (spec["parts"] as Array).size():
 		var alts: Array = spec["parts"][pi]
 		var plain := which(kr, pid, obj, alts, {}, {})
@@ -725,6 +814,10 @@ static func options(kr: KeywordRules, pid: int, obj: GameObject, spec: Dictionar
 			var ex := {}
 			if may:
 				ex["add"] = true
+			if bool(alt.get("same_kind", false)):
+				for word in shared_kinds(kr, pid, pool(kr, pid, obj, alt, {})).slice(0, 12):
+					out.append(kr._opt("Cast, beholding two creatures of the type %s" % str(word), "An optional additional cost", {"add": true, "cost_type": word}))
+				continue
 			if alts.size() > 1:
 				ex["cost_alt"] = i
 			var n: Variant = alt.get("n", 1)

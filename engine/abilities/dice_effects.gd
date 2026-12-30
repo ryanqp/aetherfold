@@ -87,7 +87,7 @@ static func _roll(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		return
 	if not entry.choices.has(key + "_shown"):
 		entry.choices[key + "_shown"] = rolls.duplicate()
-	if not _adjusted(ex, engine, entry, pid, rolls):
+	if not _adjusted(ex, engine, entry, pid, rolls) or not _swapped(ex, engine, entry, pid, sides, rolls, key):
 		return
 	var result: int = 0 if rolls.is_empty() else int(rolls.max())
 	var other := 0
@@ -211,6 +211,35 @@ static func _adjusted(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntr
 
 
 ## `rolls` as they count, `shown` what the dice themselves showed (the natural results, CR 706.2).
+## "If you would roll one or more six-sided dice, instead roll them and you may exchange one result with ~'s base power or base toughness."
+## (static roll_swap: how many sides; marks.rolled_pt is what they are; a bot leaves it as it is)
+static func _swapped(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, pid: int, sides: int, rolls: Array, key: String) -> bool:
+	for pair in _mine(engine, pid, "roll_swap"):
+		var src: GameObject = pair[0]
+		var link := "%s_swap_%d" % [key, src.object_id]
+		if int(pair[1]["roll_swap"]) != sides or rolls.is_empty() or entry.choices.has(link + "_done"):
+			continue
+		var base: Array = (src.marks.get("rolled_pt", [0, 0]) as Array).duplicate()
+		var options: Array = []
+		for i in rolls.size():
+			for k in 2:
+				options.append({"value": i * 2 + k, "label": "The %d and its base %s, %d" % [int(rolls[i]), "toughness" if k == 1 else "power", int(base[k])], "detail": ""})
+		var ans := ex._ask(engine, entry, pid, link, "Exchange a result with %s's base power or base toughness?" % ex._name_of(engine, src.object_id), options, true)
+		if ans.s == "paused":
+			return false
+		entry.choices[link + "_done"] = true
+		if ans.s != "picked":
+			continue
+		var at := int(ans.value) / 2
+		var side := int(ans.value) % 2
+		var was := int(rolls[at])
+		rolls[at] = int(base[side])
+		base[side] = was
+		src.marks["rolled_pt"] = base
+		ex._note(engine, pid, "%s is now %d/%d." % [ex._name_of(engine, src.object_id), int(base[0]), int(base[1])])
+	return true
+
+
 static func _tell(engine: RulesEngine, pid: int, rolls: Array, shown: Array, sides: int, result: int) -> void:
 	if rolls.is_empty() or engine.triggers == null:
 		return

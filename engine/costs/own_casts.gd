@@ -132,7 +132,7 @@ static func all(def: CardDefinition, obj: GameObject = null) -> Array:
 
 
 static func _open(engine: RulesEngine, pid: int, obj: GameObject, how: Dictionary) -> bool:
-	return obj.owner_id == pid and (how["from"] as Array).any(func(z: Variant) -> bool: return int(ZONES[str(z)]) == obj.zone) \
+	return (obj.owner_id == pid or (obj.zone == EngineEnums.ZoneId.GRAVEYARD and engine.yard_is(pid, obj))) and (how["from"] as Array).any(func(z: Variant) -> bool: return int(ZONES[str(z)]) == obj.zone) \
 		and (not how.has("condition") or engine.layers.condition_met(engine.state, obj, how["condition"]))
 
 

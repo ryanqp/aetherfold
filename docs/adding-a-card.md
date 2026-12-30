@@ -980,11 +980,22 @@ Each helper file says in its header which kinds, keys and words are its own; thi
 - **What the bot exiles**: with a `CAST_EXILED` or `PERMIT` later in the same effect list it exiles its best card, otherwise its worst.
 - **`Dipper` and `Merlin`** are asked after Kite, in the same two forms: rows (`dipper_rows.gd`, `merlin_rows.gd`) and whole lines (`dipper_lines.gd`, `merlin_lines.gd`; a line that is only a
   static goes in the table `SAID`). Their effects are in `dipper_effects.gd` and `merlin_effects.gd`, kinds and statics in the header.
+- **`Osprey`, `Avocet` and `Gannet`** follow, the same way again: `osprey_rows.gd`, `osprey_lines.gd`, `avocet_lines.gd`, `gannet_lines.gd`, each extending the one before, and
+  `osprey_effects.gd`, `avocet_effects.gd`, `gannet_effects.gd`. They hold the last odd cards; a wording more than one card has belongs in an earlier file.
+- **Controlling another player** (CR 723) is `turn/puppets.gd`: the seat stays that player's, and only who is asked changes (`engine.driver_of(pid)`). Effects ask `pid` as ever.
+  At the table `GameSession.follow()` turns the view to the seat you're playing (`you_seat`, against `home()`).
+- **Before damage is dealt** a player can be asked about it: `GannetEffects.martyrs_ready` before each effect that deals damage (a new one goes in its list `HURTS`) and
+  `before_combat_damage`.
+- **Restarting the game** (CR 727): `RESTART` notes it, `RulesEngine` does it once that ability has resolved (`GannetEffects.restart`), and `RulesEngine.restart_fn` tells the session,
+  which deals new opening hands. Anything new on `GameState` starts afresh by itself; what must outlive a game goes over there by name.
 - **"Other than ~"** in a query is `other: true`. An unknown query key matches everything, silently.
 - **Amounts in a loss of life** are dictionaries too: half a player's life is `{"expr": "HALF_LIFE_UP"}`.
 - **"Not attacking or blocking"** is `in_combat: false`; a type something has from its printed line only is asked with `not_printed`.
 - **X that costs no {X}** ("As an additional cost to cast ~, exile X cards"): static `x_named`, with `x_most` for its limit.
 - **A debt** ("... unless they pay {1} before their next upkeep"): `DEBT {who, cost, effects}` puts something the player can click beside their commander, and `state.delayed` holds what happens otherwise.
+- **Rules carried out from the printed text** (`CardDatabase._handled_elsewhere`): ask with `RulesEngine.plain_text(def)` (name as "~", "his" as "its") and a whole sentence, never a
+  phrase that can sit in a longer one ("can't cast more than one spell each turn" is also "Enchanted player can't ..."), and check `RulesEngine.text_works(o)` (face down, phased out,
+  no abilities). A line there counts as read without the reader, so give it a row in `test_engine_printed_lines.gd`.
 - **Every setting must be read by something**: `IrLoader` only checks that a key is allowed. A key nothing asks for is silently ignored, so take it out of the list when you stop using it.
 
 ## 6c. Effects in `engine/abilities/card_effects.gd`

@@ -531,7 +531,7 @@ static func value(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, _
 			if spell == null or spell.face_down:
 				return 0
 			var called := Query.called(spell)
-			var n := _bf(engine).filter(func(o: GameObject) -> bool: return not o.is_token and not o.face_down and Query.called(o) == called).size()
+			var n := _bf(engine).filter(func(o: GameObject) -> bool: return not o.is_token and not o.face_down and (Query.called(o) == called or Query.also_named(o, called))).size()
 			for pl in st.players:
 				n += Array(st.zones.get_zone(GY, pl.player_id).object_ids).filter(func(id: int) -> bool: return Query.called(st.objects.get(id)) == called).size()
 			return n

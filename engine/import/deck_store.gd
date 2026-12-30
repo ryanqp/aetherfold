@@ -118,6 +118,7 @@ func save(deck: NormalizedDeck, rows: Dictionary, validation: Dictionary, replac
 		importedAt = Time.get_datetime_string_from_system(true, true),
 		commander = deck.commanders.duplicate(true),
 		mainboard = deck.mainboard.duplicate(true),
+		companion = deck.companion.duplicate(true),
 		cards = _compact_rows(rows),
 		validation = {
 			ok = bool(validation.get("ok", false)),
@@ -169,6 +170,8 @@ static func export_text(rec: Dictionary) -> String:
 	lines.append("Commander")
 	for e in rec.get("commander", []):
 		lines.append("%d %s" % [int((e as Dictionary).get("quantity", 1)), str((e as Dictionary).get("name", ""))])
+	if rec.get("companion") is Dictionary and str((rec["companion"] as Dictionary).get("name", "")) != "":
+		lines.append_array(["", "Companion", "1 %s" % str(rec["companion"]["name"])])
 	lines.append("")
 	lines.append("Deck")
 	for e2 in rec.get("mainboard", []):

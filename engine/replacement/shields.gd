@@ -116,6 +116,9 @@ static func _rules(engine: RulesEngine) -> Array:
 static func _covers(engine: RulesEngine, src: GameObject, rule: Dictionary, dealer: GameObject, target: GameObject, pid: int, amount: int, combat: bool) -> bool:
 	if rule.has("combat") and bool(rule["combat"]) != combat:
 		return false
+	## ("you may have that damage dealt to you instead": the creatures they said)
+	if rule.has("asks") and (target == null or int(engine.state.martyred.get(target.object_id, -1)) != int(rule["asks"])):
+		return false
 	if rule.has("at_most") and amount > int(rule["at_most"]) or rule.has("at_least") and amount < int(rule["at_least"]):
 		return false
 	if rule.has("spent") and int(rule["spent"]) != engine.state.damage_event:

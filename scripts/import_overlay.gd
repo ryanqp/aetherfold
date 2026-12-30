@@ -333,6 +333,11 @@ func _paint_preview(deck: NormalizedDeck, rows: Dictionary) -> void:
 	for e in deck.commanders:
 		preview_row.add_child(_mini_card(str(e.get("name", "")), rows, cat, true))
 		shown += 1
+	if str(deck.companion.get("name", "")) != "":
+		var friend := _mini_card(str(deck.companion["name"]), rows, cat, false)
+		friend.tooltip_text = "Your companion: it waits outside the 100."
+		preview_row.add_child(friend)
+		shown += 1
 	for e2 in deck.mainboard:
 		if shown >= 8:
 			break

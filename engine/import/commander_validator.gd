@@ -166,6 +166,16 @@ func validate(deck: NormalizedDeck, rows: Dictionary, unresolved: PackedStringAr
 		var maxc := _max_copies(row2)
 		if q > maxc:
 			errors.append("Illegal duplicate: %s x%d (max %d)." % [n2, q, maxc])
+	## (a companion that doesn't fit only stays out of the game: the deck itself is fine)
+	var friend: Dictionary = rows.get(str(deck.companion.get("name", "")), {})
+	if not friend.is_empty():
+		var starting: Array = []
+		for e3 in deck.commanders + deck.mainboard:
+			for _i in int((e3 as Dictionary).get("quantity", 1)):
+				starting.append(rows.get(str((e3 as Dictionary).get("name", "")), {}))
+		var fault := companion_fault(friend, starting, allowed_ci)
+		if fault != "":
+			warnings.append("%s can't be your companion: %s." % [str(friend.get("name", "")), fault])
 	for u in unresolved:
 		warnings.append("Unresolved: %s" % u)
 	var commander_ok := deck.commanders.size() >= 1 and deck.commanders.size() <= 2
@@ -191,12 +201,100 @@ func validate(deck: NormalizedDeck, rows: Dictionary, unresolved: PackedStringAr
 	}
 
 
+## Banned as a companion only (Commander announcement of February 9, 2026).
+const NO_COMPANIONS := ["lutri, the spellchaser"]
+const PERMANENTS := ["Artifact", "Battle", "Creature", "Enchantment", "Land", "Planeswalker"]
+const TYPES := ["Artifact", "Battle", "Creature", "Enchantment", "Instant", "Kindred", "Land", "Planeswalker", "Sorcery"]
+const BASIC_TYPES := ["Plains", "Island", "Swamp", "Mountain", "Forest"]
+## Keywords that are activated abilities (CR 702), at the start of a line.
+const ACTIVATED_WORDS := "aura swap|commander ninjutsu|craft|crew|embalm|encore|equip|eternalize|fortify|level up|ninjutsu|outlast|reconfigure|reinforce|saddle|scavenge|station|" \
+		+ "transfigure|transmute|unearth|(?:[a-z]+ )?[a-z]*cycling"
+
+
+## Why that card can't be the companion of a deck of these cards, commander included (CR 702.139b, 903), or "" when it can. The cards are catalog rows
+## (name, type_line, mana_cost, cmc, layout, oracle_text, faces, keywords, color_identity).
+func companion_fault(friend: Dictionary, starting: Array, identity: PackedStringArray) -> String:
+	var asks := ""
+	for line in _text_lines(friend):
+		if line.begins_with("companion —"):
+			asks = line.trim_prefix("companion —").get_slice("(", 0).strip_edges().trim_suffix(".")
+	if asks == "":
+		return "it has no companion ability"
+	if str(friend.get("name", "")).to_lower() in NO_COMPANIONS:
+		return "it's banned as a companion in Commander"
+	if not _ci_subset(friend.get("color_identity", []), identity):
+		return "%s is outside your commander's color identity" % _ci_outside(friend.get("color_identity", []), identity)
+	if asks.contains("more than the minimum deck size"):
+		return "a Commander deck is always 100 cards"
+	var names := {}
+	var shared: Array = TYPES.duplicate()
+	for c in starting:
+		var row := c as Dictionary
+		if row.is_empty():
+			continue
+		var card := str(row.get("name", ""))
+		var type_line := str(row.get("type_line", "")).get_slice(" // ", 0)
+		var land := type_line.contains("Land")
+		var mv := float(row.get("cmc", 0))
+		var permanent := PERMANENTS.any(func(t: String) -> bool: return type_line.contains(t))
+		var fits := true
+		if asks == "your starting deck contains only cards with even mana values":
+			fits = int(mv) % 2 == 0
+		elif asks == "your starting deck contains only cards with odd mana values and land cards":
+			fits = land or int(mv) % 2 == 1
+		elif asks == "your starting deck contains only cards with mana value 3 or greater and land cards":
+			fits = land or mv >= 3.0
+		elif asks == "each permanent card in your starting deck has mana value 2 or less":
+			fits = not permanent or mv <= 2.0
+		elif asks.begins_with("each creature card in your starting deck is a"):
+			fits = not type_line.contains("Creature") or Array(row.get("keywords", [])).has("Changeling") or Array(asks.trim_prefix("each creature card in your starting deck is a").trim_suffix(" card") \
+				.replace(", or ", ", ").split(",")).any(func(k: Variant) -> bool: return type_line.to_lower().contains(str(k).trim_prefix("n ").strip_edges()))
+		elif asks == "each nonland card in your starting deck has a different name":
+			fits = land or not names.has(card)
+			names[card] = true
+		elif asks == "each nonland card in your starting deck shares a card type":
+			if not land:
+				shared = shared.filter(func(t: String) -> bool: return type_line.contains(t))
+			fits = not shared.is_empty()
+		elif asks == "each permanent card in your starting deck has an activated ability":
+			fits = not permanent or _has_activated(row, type_line)
+		elif asks == "no card in your starting deck has more than one of the same mana symbol in its mana cost":
+			var seen := {}
+			for m in RegEx.create_from_string("\\{([^}]+)\\}").search_all(str(row.get("mana_cost", "")) if str(row.get("layout", "")) in ["split", "aftermath"] \
+					else str(row.get("mana_cost", "")).get_slice(" // ", 0)):
+				fits = fits and not seen.has(m.get_string(1))
+				seen[m.get_string(1)] = true
+		else:
+			return "its condition isn't known to this game"
+		if not fits:
+			return "%s breaks its condition (%s)" % [card, asks]
+	return ""
+
+
+## Whether a card has an activated ability: "cost: effect", a keyword that is one, or a basic land type (CR 305.6).
+func _has_activated(row: Dictionary, type_line: String) -> bool:
+	if type_line.contains("Land") and BASIC_TYPES.any(func(t: String) -> bool: return type_line.contains(t)):
+		return true
+	var faces: Array = row.get("faces", []) if row.get("faces", []) is Array else []
+	var text := str(row.get("oracle_text", ""))
+	if text == "" and not faces.is_empty() and faces[0] is Dictionary:
+		text = str((faces[0] as Dictionary).get("oracle_text", ""))
+	text = RegEx.create_from_string("\\([^)]*\\)|\"[^\"]*\"").sub(text.to_lower(), "", true)
+	for line in text.split("\n"):
+		if str(line).contains(": ") or RegEx.create_from_string("^(?:%s)\\b" % ACTIVATED_WORDS).search(str(line)) != null:
+			return true
+	return false
+
+
 func _can_be_commander(row: Dictionary) -> bool:
 	var tl := str(row.get("type_line", ""))
 	var ot := str(row.get("oracle_text", ""))
 	if tl.find("Legendary") >= 0 and tl.find("Creature") >= 0:
 		return true
 	if ot.to_lower().find("can be your commander") >= 0:
+		return true
+	## ("As long as ~ isn't on the battlefield, it's a 1/1 Insect creature in addition to its other types.")
+	if tl.find("Legendary") >= 0 and RegEx.create_from_string("isn't on the battlefield, it's an? \\d+/\\d+ [A-Za-z]+ creature").search(ot.replace("’", "'")) != null:
 		return true
 	if tl.find("Legendary") >= 0 and tl.find("Planeswalker") >= 0 and ot.to_lower().find("can be your commander") >= 0:
 		return true

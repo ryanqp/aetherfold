@@ -116,11 +116,20 @@ func resolve_top(engine: RulesEngine) -> bool:
 		var shelf := int(entry.ctx.get("shelf", 0)) if dest == EngineEnums.ZoneId.GRAVEYARD and not bool(entry.ctx.get("bottom_self", false)) else 0
 		if shelf > 0:
 			dest = EngineEnums.ZoneId.EXILE
+		## "exile that card with a dream counter on it instead of putting it into your graveyard as it resolves" (KEEP_AS)
+		var kept: Dictionary = entry.ctx.get("kept_as", {}) if dest == EngineEnums.ZoneId.GRAVEYARD and not bool(entry.ctx.get("bottom_self", false)) else {}
+		if not kept.is_empty():
+			dest = EngineEnums.ZoneId.EXILE
 		var bottom := bool(entry.ctx.get("bottom_self", false)) and dest != EngineEnums.ZoneId.EXILE
 		var landed: GameObject = engine.put_library_bottom(obj.object_id, obj.owner_id) if bottom else engine.state.zones.move(obj.object_id, dest, obj.owner_id)
 		## ("exile that spell instead of putting it into its owner's graveyard as it resolves": exiled with the permanent that said so)
 		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and entry.ctx.has("exiled_by"):
 			landed.marks["exiled_with"] = int(entry.ctx["exiled_by"])
+		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and not kept.is_empty():
+			landed.marks["exiled_with"] = int(kept["source"])
+			landed.marks["exiled_by"] = int(kept["by"])
+			if str(kept["counter"]) != "":
+				landed.counters[str(kept["counter"])] = 1
 		if landed != null and landed.zone == EngineEnums.ZoneId.EXILE and not homeward.is_empty():
 			engine.state.delayed.append({"step": "END", "whose": "ANY", "turn": engine.state.turn_number, "step_index": int(engine.state.step), "controller": int(homeward["pid"]),
 				"object_id": landed.object_id, "action": "RETURN_HAND_FROM_EXILE", "source_id": int(homeward["source"])})
@@ -135,6 +144,9 @@ func resolve_top(engine: RulesEngine) -> bool:
 		elif dest == EngineEnums.ZoneId.LIBRARY and not bottom:
 			engine.shuffle_library(obj.owner_id)
 		## "Exile ~ with three time counters on it." (Inspiring Refrain): a card with suspend is suspended again (CR 702.62a).
+		if landed != null and dest == EngineEnums.ZoneId.EXILE:
+			for under in entry.ctx.get("exile_under", {}):
+				landed.counters[str(under)] = int(landed.counters.get(str(under), 0)) + int(entry.ctx["exile_under"][under])
 		if landed != null and dest == EngineEnums.ZoneId.EXILE and int(entry.ctx.get("exile_time", 0)) > 0:
 			landed.counters["time"] = int(entry.ctx["exile_time"])
 			if landed.definition is CardDefinition and (landed.definition as CardDefinition).kw().has("suspend"):

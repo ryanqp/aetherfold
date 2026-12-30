@@ -6,6 +6,15 @@ var source: String = "text"
 var source_url: String = ""
 var commanders: Array = []
 var mainboard: Array = []
+## The chosen companion, outside the 100 (CR 702.139): {name, quantity, printing?}, empty without one.
+var companion: Dictionary = {}
+
+
+func set_companion(card_name: String, printing: Dictionary = {}) -> void:
+	var one: Array = []
+	_add_to(one, card_name, 1, printing)
+	if not one.is_empty():
+		companion = one[0]
 
 
 ## `printing` is the edition the deck list chose, when it says: {set, collector_number, scryfall_id} (any of them). It is kept
@@ -45,6 +54,9 @@ func unique_names() -> PackedStringArray:
 		if n2 != "" and not seen.has(n2):
 			seen[n2] = true
 			out.append(n2)
+	var n3 := str(companion.get("name", ""))
+	if n3 != "" and not seen.has(n3):
+		out.append(n3)
 	return out
 
 
@@ -71,6 +83,7 @@ func to_dict() -> Dictionary:
 		sourceUrl = source_url,
 		commander = commanders.duplicate(true),
 		mainboard = mainboard.duplicate(true),
+		companion = companion.duplicate(true),
 	}
 
 
@@ -85,6 +98,10 @@ static func from_dict(d: Dictionary) -> NormalizedDeck:
 	for e2 in d.get("mainboard", []):
 		if e2 is Dictionary:
 			deck.add_main(str(e2.get("name", "")), int(e2.get("quantity", 1)), e2.get("printing", {}))
+	var friend: Variant = d.get("companion", {})
+	if friend is Dictionary and str((friend as Dictionary).get("name", "")) != "":
+		var its: Variant = (friend as Dictionary).get("printing", {})
+		deck.set_companion(str((friend as Dictionary)["name"]), its if its is Dictionary else {})
 	return deck
 
 
@@ -108,6 +125,7 @@ func to_deck_list() -> DeckList:
 		if (e2 as Dictionary).has("printing"):
 			row["printing"] = e2["printing"]
 		list.library.append(row)
+	list.companion = companion.duplicate(true)
 	return list
 
 
@@ -118,6 +136,8 @@ func stamp_entry(card_name: String, row: Dictionary) -> void:
 	for e2 in mainboard:
 		if str(e2.get("name", "")) == card_name:
 			_stamp(e2, row)
+	if str(companion.get("name", "")) == card_name:
+		_stamp(companion, row)
 
 
 func _stamp(e: Dictionary, row: Dictionary) -> void:

@@ -40,6 +40,9 @@ static func problem(rec: Variant) -> String:
 		return "the deck has too many cards"
 	if (d.get("commander", []) as Array).size() > 2:
 		return "more than two commanders"
+	var friend: Variant = d.get("companion", {})
+	if not (friend is Dictionary) or str((friend as Dictionary).get("name", "")).length() > MAX_NAME:
+		return "the companion is malformed"
 	var cards: Variant = d.get("cards", {})
 	if not (cards is Dictionary) or (cards as Dictionary).size() > MAX_ENTRIES + 10:
 		return "the card rows are malformed or too many"

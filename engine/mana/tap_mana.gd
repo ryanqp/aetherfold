@@ -7,7 +7,7 @@ extends RefCounted
 ##   cond    "if ~ is tapped" (LayerManager.condition_met)
 ##   times   "it produces twice as much of that mana instead"
 ##   instead "it produces {B} instead of any other type", one = "and amount", min = only when it makes that many
-##   bonus   "add an additional {B}": the mana, SAME ("one mana of any type that land produced") or {CHOSEN}
+##   bonus   "add an additional {B}": the mana, SAME ("one mana of any type that land produced") or {CHOSEN}; made = only when it was tapped for this type
 ##   hurt    damage to whoever tapped it, by_land = dealt by the land; freeze = the land skips its next untap step
 ## Preload this file, it has no class name: const TapMana := preload("res://engine/mana/tap_mana.gd").
 
@@ -98,7 +98,10 @@ static func add_bonuses(engine: RulesEngine, rules: Array, tapper: int, obj: Gam
 		var text := _bonus_text(src, spec, types)
 		if text == "":
 			continue
-		var more := engine.resolve_mana(tapper, ManaCost.parse(text))
+		var times := _bonus_times(engine, spec, obj)
+		if times <= 0:
+			continue
+		var more := engine.resolve_mana(tapper, ManaCost.parse(text.repeat(times)))
 		## ("Spend this mana only to pay cumulative upkeep costs")
 		if spec.has("spend_only"):
 			var pot: ManaPool = engine.mana.pool(tapper)
@@ -116,7 +119,21 @@ static func add_bonuses(engine: RulesEngine, rules: Array, tapper: int, obj: Gam
 			obj.marks["frozen"] = true
 
 
+## "for each other land you control with the same name as it" (Sasaya's Essence); once for any other.
+static func _bonus_times(engine: RulesEngine, spec: Dictionary, obj: GameObject) -> int:
+	if not bool(spec.get("namesakes", false)):
+		return 1
+	var n := 0
+	for id in (engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) as Zone).object_ids:
+		var o: GameObject = engine.state.objects.get(id)
+		if o != null and o != obj and not o.phased_out and not o.face_down and o.controller_id == obj.controller_id and engine._is_land(o) and Query.called(o) == Query.called(obj):
+			n += 1
+	return n
+
+
 static func _bonus_text(src: GameObject, spec: Dictionary, types: Array) -> String:
+	if spec.has("made") and not types.has(str(spec["made"])):
+		return ""
 	if bool(spec.get("of_chosen", false)):
 		return "{%s}" % src.chosen_color if src.chosen_color != "" and types.has(src.chosen_color) else ""
 	if str(spec["bonus"]) == "SAME":
@@ -178,6 +195,6 @@ static func slots(engine: RulesEngine, rules: Array, tapper: int, obj: GameObjec
 				if not types.has(c) and str(c) != ANY:
 					types.append(c)
 		var text := _bonus_text(r[0], spec, types)
-		if text != "":
+		for _i in (_bonus_times(engine, spec, obj) if text != "" else 0):
 			out.append_array([[ANY]] if types.size() > 1 and str(spec["bonus"]) == "SAME" else engine._slots_of(ManaCost.parse(text), identity))
 	return out

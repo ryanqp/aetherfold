@@ -1166,6 +1166,14 @@ static func _meld(engine: RulesEngine, entry: StackEntry, source: GameObject, p:
 		var o: GameObject = engine.state.objects.get(oid)
 		if o != null and o.owner_id == entry.controller_id and o.controller_id == entry.controller_id and not o.is_token and _def(o) != null and _def(o).name == str(p.get("partner", "")):
 			partner = o
+	## (something with every name can take its place, but then nothing melds: both stay in exile, CR 701.42c)
+	if partner == null:
+		for oid2 in _bf(engine):
+			var spy: GameObject = engine.state.objects.get(oid2)
+			if spy != null and spy != source and spy.owner_id == entry.controller_id and spy.controller_id == entry.controller_id and Query.also_named(spy, str(p.get("partner", ""))):
+				engine.state.zones.move(source.object_id, EngineEnums.ZoneId.EXILE, source.owner_id)
+				engine.state.zones.move(spy.object_id, EngineEnums.ZoneId.EXILE, spy.owner_id)
+				return
 	if partner == null:
 		return
 	var melded: CardDefinition = null
@@ -1177,6 +1185,7 @@ static func _meld(engine: RulesEngine, entry: StackEntry, source: GameObject, p:
 	engine.state.zones.move(partner.object_id, EngineEnums.ZoneId.EXILE, partner.owner_id)
 	var m: GameObject = engine.state.zones.create(entry.controller_id, EngineEnums.ZoneId.BATTLEFIELD, {definition = melded, controller_id = entry.controller_id})
 	if m != null:
+		m.marks["melded"] = true
 		engine.state.log.append(EngineEnums.EventType.ZONE_CHANGE, entry.controller_id, {from_id = 0, to_id = m.object_id, from_zone = -1, to_zone = EngineEnums.ZoneId.BATTLEFIELD, linked_from = 0})
 		## ("It enters tapped and attacking.", CR 508.4)
 		if bool(p.get("attacking", false)):
@@ -1187,6 +1196,10 @@ static func _meld(engine: RulesEngine, entry: StackEntry, source: GameObject, p:
 ## Space sculptor (CR 702.158c): each creature without a sector gets one, chosen by its controller.
 static func _sector_pick(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:
 	var opts := [{"value": "alpha", "label": "Alpha sector"}, {"value": "beta", "label": "Beta sector"}, {"value": "gamma", "label": "Gamma sector"}]
+	## "Creatures in each sector can be blocked this turn only by creatures in the same sector."
+	if str(p.get("act", "")) == "each_sector_blocks":
+		engine.state.turn_marks["sector_blocks"] = engine.state.turn_number
+		return
 	if str(p.get("act", "")) != "":
 		## A loyalty ability that names a sector: "the sector of your choice".
 		var a := ex._ask(engine, entry, entry.controller_id, "sector", "Choose a sector.", opts)

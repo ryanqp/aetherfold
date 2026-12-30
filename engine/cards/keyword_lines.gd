@@ -136,7 +136,7 @@ const FLAGS := ["convoke", "delve", "extort", "flanking", "banding", "enlist", "
 	"living metal", "decayed", "exploit", "melee", "mentor", "training", "ingest", "provoke", "undaunted", "soulbond",
 	"fuse", "daybound", "nightbound", "compleated", "bargain", "ravenous", "jump-start", "sunburst", "umbra armor",
 	"totem armor", "increment", "storied", "paradigm", "station", "start your engines!", "for mirrodin!", "job select",
-	"assist", "spree", "tiered", "mayhem"]
+	"assist", "spree", "tiered", "mayhem", "space sculptor"]
 
 
 static func _one(low: String, out: Dictionary) -> bool:

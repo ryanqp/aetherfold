@@ -486,6 +486,9 @@ func on_event(engine: RulesEngine, e: GameEvent) -> void:
 			if p.has("to_player") and int(p.get("amount", 0)) > 0:
 				_tally_life(engine, int(p.get("to_player", -1)), int(p.get("amount", 0)), false)
 				## "Whenever you're dealt damage, put that many charge counters on ~." (Sun Droplet)
+				## ("whenever a source you control deals exactly 1 damage to you")
+				if dmg_ctrl == int(p.get("to_player", -1)):
+					Events.tell(engine, "EV_STUNG", {"player": dmg_ctrl, "n": int(p.get("amount", 0))})
 				fire_player_event(engine, "YOU_DAMAGED", int(p.get("to_player", -1)), {amount = int(p.get("amount", 0)),
 					damage_source = int(p.get("object_id", 0)), source_controller = dmg_ctrl})
 			if p.has("to_object") and int(p.get("amount", 0)) > 0:
@@ -910,6 +913,10 @@ func _on_draw(engine: RulesEngine, drawer: int, nth: int = 0, step_draw: bool = 
 			if (rule[0] as GameObject).controller_id == drawer and (str((rule[1] as Dictionary)["show_first_draw"]) != "OWN" or engine.state.active_player_id == drawer):
 				engine.state.log.append(EngineEnums.EventType.NOTE, drawer, {text = "%s reveals %s." % [str(engine.state.players[drawer].name), (drawn.definition as CardDefinition).name]})
 				break
+	## "The chosen player reveals each card they draw." (Booby Trap)
+	if drawn != null and drawn.definition is CardDefinition and RulesEngine.RuleWords.standing(engine.state, "open_draws").any(func(r: Array) -> bool:
+			return (r[0] as GameObject).chosen_player == drawer):
+		engine.state.log.append(EngineEnums.EventType.NOTE, drawer, {text = "%s draws and reveals %s." % [str(engine.state.players[drawer].name), (drawn.definition as CardDefinition).name]})
 	for src in _battlefield(engine):
 		for ab in _triggered(engine, src, "DRAWS"):
 			if step_draw and bool(ab.trigger.get("not_draw_step", false)):
@@ -949,8 +956,6 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 			watchers.append(o)
 	if self_obj != null:
 		watchers.append(self_obj)
-	if on == "ENTERS_BATTLEFIELD" and subject != null and self_obj != null and subject.object_id == self_obj.object_id:
-		_riot_on_enter(engine, subject)
 	for w in watchers:
 		var same: bool = self_obj != null and w.object_id == self_obj.object_id
 		var tlist := _triggered(engine, w, on, same)
@@ -1102,6 +1107,9 @@ func _fire(engine: RulesEngine, on: String, subject: GameObject, self_obj: GameO
 					continue
 				for _i in trigger_count(engine, on, subject, w, ctx):
 					_put_trigger(engine, w, ab, tctx, true)
+	## (on top of its "when ~ enters" abilities: they see the counter)
+	if on == "ENTERS_BATTLEFIELD" and subject != null and self_obj != null and subject.object_id == self_obj.object_id:
+		_riot_on_enter(engine, subject)
 
 
 static var _rule_texts := {}
@@ -1657,25 +1665,39 @@ func on_crime_watch(engine: RulesEngine) -> bool:
 	return false
 
 
-## Riot (CR 702.136): "enters with your choice of a +1/+1 counter or haste", from the card or from a static
-## "nontoken creatures you control have riot".
+## "Nontoken creatures you control have riot.", "Other Spiders you control have riot."
+const RIOT_FOR := "(?im)^(other )?(nontoken )?([a-z]+) you control have riot\\b"
+
+
+## How many times that creature has riot as it enters (CR 702.136b): its own, and what others give it.
+func riots(engine: RulesEngine, obj: GameObject) -> int:
+	if obj == null or obj.face_down or not (obj.definition is CardDefinition):
+		return 0
+	var out := RegEx.create_from_string("(?im)^riot\\b").search_all((obj.definition as CardDefinition).oracle_text).size() if engine.text_works(obj) else 0
+	for o in _battlefield(engine):
+		if o.controller_id != obj.controller_id or not (o.definition is CardDefinition) or not (o.definition as CardDefinition).oracle_text.contains(" have riot") or not engine.text_works(o):
+			continue
+		for m in RegEx.create_from_string(RIOT_FOR).search_all((o.definition as CardDefinition).oracle_text):
+			var kind := SubtypeDb.canonical(m.get_string(3))
+			if (m.get_string(1) == "" or o != obj) and (m.get_string(2) == "" or not obj.is_token) \
+					and (m.get_string(3).to_lower() == "creatures" or (kind != "" and Query._matches(obj, o, {"subtype": kind}))):
+				out += 1
+	return out
+
+
+## Riot (CR 702.136): "enters with your choice of a +1/+1 counter or haste". A creature spell's controller has chosen before it entered (mark `riot`,
+## AbilityExecutor._resolve_once); for one that enters another way they choose now, before anything else happens.
 func _riot_on_enter(engine: RulesEngine, obj: GameObject) -> void:
-	if not engine.is_creature_now(obj) or not (obj.definition is CardDefinition):
+	if obj.marks.has("riot"):
+		obj.marks.erase("riot")
 		return
-	var def := obj.definition as CardDefinition
-	var has_riot := RegEx.create_from_string("(?im)^riot\\b").search(def.oracle_text) != null
-	if not has_riot and not obj.is_token:
-		for o in _battlefield(engine):
-			if o.controller_id == obj.controller_id and o.definition is CardDefinition \
-					and (o.definition as CardDefinition).oracle_text.to_lower().contains("nontoken creatures you control have riot"):
-				has_riot = true
-				break
-	if not has_riot:
+	if not engine.is_creature_now(obj):
 		return
-	var fx := AbilityEffect.new()
-	fx.kind = &"RIOT"
-	fx.params = {}
-	engine.put_synthetic(null, obj.controller_id, [fx], {"object_id": obj.object_id}, obj.object_id)
+	for _i in riots(engine, obj):
+		var fx := AbilityEffect.new()
+		fx.kind = &"RIOT"
+		fx.params = {}
+		engine.put_synthetic(null, obj.controller_id, [fx], {"object_id": obj.object_id, "at_once": true, "back_to": engine.state.active_player_id}, obj.object_id)
 
 
 
@@ -1853,9 +1875,10 @@ func check_crime(engine: RulesEngine, pid: int, targets: Array, quiet: bool = fa
 
 func fire_player_event(engine: RulesEngine, on: String, pid: int, ctx: Dictionary = {}) -> void:
 	for src in _battlefield(engine):
-		if src.controller_id != pid:
-			continue
 		for ab in _triggered(engine, src, on):
+			## ("Whenever an opponent scries": scope OPPONENT; everything else here is about its controller)
+			if (src.controller_id != pid) != (str(ab.trigger.get("scope", "")) == "OPPONENT"):
+				continue
 			if bool(ab.trigger.get("creature", false)) and not bool(ctx.get("creature_tokens", true)):
 				continue
 
@@ -2072,6 +2095,9 @@ func _on_source_damage(engine: RulesEngine, p: Dictionary) -> void:
 		for ab in _triggered(engine, w, "SOURCE_DAMAGE"):
 			var t: Dictionary = (ab as Ability).trigger
 			if (t.has("combat") and bool(t["combat"]) != combat) or amount < int(t.get("min", 0)) or (t.has("exactly") and amount != int(t["exactly"])):
+				continue
+			## ("equal to that creature's toughness": what it was as the damage was dealt)
+			if bool(t.get("as_toughness", false)) and (hit == null or amount != int(p.get("to_toughness", -1))):
 				continue
 			var also: bool = hit != null and t.has("or_to") and str(t["or_to"]) == RulesEngine.AttackTargets.kind_of(engine, hit)
 			if (not also and not DamageMods._to_ok(engine, w, t["to"], hit, to_player)) or not DamageMods._from_ok(engine, w, t["from"], src):

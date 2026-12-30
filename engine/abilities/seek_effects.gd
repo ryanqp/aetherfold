@@ -154,7 +154,7 @@ static func _carry_out(ex: AbilityExecutor, engine: RulesEngine, entry: StackEnt
 			engine.shuffle_library(me)
 	## (put there after the shuffle)
 	if not top.is_empty():
-		ex._put_on_top(lib, top)
+		ex._put_on_top(lib, top, engine)
 	for id3 in third:
 		if lib.object_ids.has(int(id3)):
 			lib.object_ids.erase(int(id3))
@@ -287,7 +287,7 @@ static func _like(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 		var od := o.definition as CardDefinition
 		match what:
 			"name":
-				if od.name == def.name:
+				if od.name == def.name or Query.also_named(o, def.name):
 					return true
 			"mana value":
 				if od.cmc == def.cmc:

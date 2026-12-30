@@ -860,7 +860,8 @@ static func _third(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				_do(ex, engine, entry, source, "PUMP", {"each": {"ids": strong}, "power": 0, "toughness": 0, "keywords": ["First strike"], "duration": "END_OF_TURN"})
 		"PEACE":
 			for who in ex._players_for(engine, entry, str(p["who"])):
-				st.orders.append({"who": int(who), "turns": st.players[int(who)].turns_taken, "rule": {"no_attack_seat": pid} if bool(p.get("only_you", false)) else {"no_attack_seat": pid, "reach": "BOTH"}})
+				## (`now`: this turn, not their next one)
+				st.orders.append({"who": int(who), "turns": st.players[int(who)].turns_taken - (1 if bool(p.get("now", false)) else 0), "rule": {"no_attack_seat": pid} if bool(p.get("only_you", false)) else {"no_attack_seat": pid, "reach": "BOTH"}})
 		"LEGACY":
 			var heir := _target(engine, entry, p)
 			var left := engine.as_it_left(entry.source_id)

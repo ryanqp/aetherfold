@@ -66,7 +66,7 @@ static func any_for(engine: RulesEngine, pid: int, zone: int) -> bool:
 ## Whether the card is somewhere the permission is about.
 static func _near(engine: RulesEngine, pid: int, obj: GameObject, where: String) -> bool:
 	if not where in PRICES:
-		return obj.owner_id == pid and obj.zone == int(ZONES[where])
+		return (engine.yard_is(pid, obj) if where == "GRAVEYARD" else obj.owner_id == pid) and obj.zone == int(ZONES[where])
 	match obj.zone:
 		EngineEnums.ZoneId.HAND:
 			return where != "EXILE" and obj.owner_id == pid

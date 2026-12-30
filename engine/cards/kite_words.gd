@@ -10,6 +10,9 @@ const DipperRows := preload("res://engine/cards/dipper_rows.gd")
 const DipperLines := preload("res://engine/cards/dipper_lines.gd")
 const MerlinRows := preload("res://engine/cards/merlin_rows.gd")
 const MerlinLines := preload("res://engine/cards/merlin_lines.gd")
+const OspreyRows := preload("res://engine/cards/osprey_rows.gd")
+const OspreyLines := preload("res://engine/cards/osprey_lines.gd")
+const GannetLines := preload("res://engine/cards/gannet_lines.gd")
 
 ## The rows as they're used: {plain, pattern, start (its first words), effects, targets}.
 static var _ready_rows: Array = []
@@ -23,8 +26,8 @@ static func sentence(r: OracleIr, s: String) -> bool:
 ## Several printed sentences told as one (ExtraWords.said_plainly): [a part of them, a pattern for them, the one sentence].
 static func rewordings() -> Array:
 	if _said_rows.is_empty():
-		_said_rows = KiteRows.OTHER_WORDS + LinnetRows.OTHER_WORDS + DipperRows.OTHER_WORDS + MerlinRows.OTHER_WORDS
-		for row in KiteRows.ROWS + LinnetRows.ROWS + DipperRows.ROWS + MerlinRows.ROWS:
+		_said_rows = KiteRows.OTHER_WORDS + LinnetRows.OTHER_WORDS + DipperRows.OTHER_WORDS + MerlinRows.OTHER_WORDS + OspreyRows.OTHER_WORDS
+		for row in KiteRows.ROWS + LinnetRows.ROWS + DipperRows.ROWS + MerlinRows.ROWS + OspreyRows.ROWS:
 			## (written as a part and a pattern when the words don't fit)
 			if row[0] is Array:
 				_said_rows.append([str(row[0][0]), "(?i)" + str(row[0][1]), str(row[1])])
@@ -51,7 +54,7 @@ static func _pattern(words: String) -> String:
 
 static func _row(r: OracleIr, s: String) -> bool:
 	if _ready_rows.is_empty():
-		for row in KiteRows.ROWS + LinnetRows.ROWS + DipperRows.ROWS + MerlinRows.ROWS:
+		for row in KiteRows.ROWS + LinnetRows.ROWS + DipperRows.ROWS + MerlinRows.ROWS + OspreyRows.ROWS:
 			var plain := str(row[1]).trim_suffix(".")
 			_ready_rows.append({"start": plain.get_slice("$", 0).get_slice("@", 0).to_lower(), "pattern": RegEx.create_from_string("(?i)^" + _pattern(plain) + "$"), "effects": row[2], "targets": row[3] if row.size() > 3 else []})
 	var low := s.to_lower()
@@ -295,7 +298,11 @@ static func count(r: OracleIr, p: String) -> Variant:
 
 static func condition(r: OracleIr, t: String) -> Dictionary:
 	var got := DipperLines.condition(r, t)
-	return got if not got.is_empty() else MerlinLines.condition(r, t)
+	if got.is_empty():
+		got = MerlinLines.condition(r, t)
+	if got.is_empty():
+		got = OspreyLines.condition(r, t)
+	return got if not got.is_empty() else GannetLines.condition(r, t)
 
 
 static func header(_r: OracleIr, _h: String) -> Dictionary:
@@ -306,4 +313,8 @@ static func line(def: CardDefinition, t: String) -> Array:
 	var got := KiteLines.line(def, t)
 	if got.is_empty():
 		got = DipperLines.line(def, t)
-	return got if not got.is_empty() else MerlinLines.line(def, t)
+	if got.is_empty():
+		got = MerlinLines.line(def, t)
+	if got.is_empty():
+		got = OspreyLines.line(def, t)
+	return got if not got.is_empty() else GannetLines.line(def, t)

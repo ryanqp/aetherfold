@@ -75,7 +75,7 @@ const EventWords = preload("res://engine/cards/event_words.gd")
 const NUMBER_WORDS := {
 	"a": 1, "an": 1, "another": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
 	"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
-	"fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+	"fourteen": 14, "fifteen": 15, "twenty": 20, "twenty-five": 25, "thirty": 30, "forty": 40, "fifty": 50,
 }
 
 ## Permanent types a spell can name after "target", mapped to a targeting query.
@@ -1277,6 +1277,8 @@ static func normalize(def: CardDefinition) -> String:
 	if text.contains("[") and RegEx.create_from_string("(?m)^Cleave ").search(text) != null:
 		text = RegEx.create_from_string("\\. \\[X is ([^.\\]]+)\\.\\]").sub(text, ", where X is $1.")
 		text = text.replace("[", "").replace("]", "")
+	## (space sculptor is a keyword, whatever the card is called)
+	text = text.replace("~ sculptor", "Space sculptor")
 	## ("as long as you control a Lukka planeswalker": the kind, not the card)
 	if text.contains(" ~ planeswalker"):
 		var kind := SubtypeDb.canonical(own_name.get_slice(",", 0).get_slice(" ", 0))
@@ -1811,7 +1813,7 @@ func _read_line_text(def: CardDefinition, line: String) -> Array:
 		]
 	# Forsaken Monument: "Whenever you tap a permanent for {C}, add an additional {C}."
 	if _match("^whenever you tap a permanent for \\{c\\}, add an additional \\{c\\}$", line) != null:
-		return [{"kind": "STATIC", "costs": [], "targets": [], "effects": [], "restrictions": [], "static": {"scope": "NONE", "extra_colorless": 1}}]
+		return [{"kind": "STATIC", "costs": [], "targets": [], "effects": [], "restrictions": [], "static": {"scope": "NONE", "tap_mana": {"who": "YOU", "bonus": "{C}", "made": "C"}}}]
 	# Path of Ancestry: the scry rider rides on the mana ability.
 	if _match("^\\{T\\}: add one mana of any color in your commander's color identity\\. when that mana is spent to cast a creature spell that shares a creature type with your commander, scry 1$", line) != null:
 		return [{
@@ -3430,6 +3432,8 @@ static func spell_rule(sentence: String) -> Dictionary:
 	if _match("^as long as .+ and ~ is in your graveyard, it has ", sentence.strip_edges()) != null:
 		return r._lend_static(sentence)
 	var said: Dictionary = ExtraWords.KITE.MerlinLines.spell_rule(sentence.strip_edges())
+	if said.is_empty():
+		said = ExtraWords.KITE.GannetLines.spell_rule(sentence.strip_edges())
 	if not said.is_empty():
 		return said
 	var s := RegEx.create_from_string("(?i)^~ has flash as long as (?=[a-z])").sub(sentence.strip_edges().trim_suffix("."), "You may cast ~ as though it had flash if ")
@@ -6217,7 +6221,7 @@ func _grave_card_query(desc: String, whose: String) -> Dictionary:
 ## "an opponent casts a spell with mana value 4 or greater", "you cast an instant or sorcery spell during an opponent's turn",
 ## "you cast a spell that targets a creature you control", "you cast or copy an instant or sorcery spell" (magecraft: casting).
 func _cast_header(h: String) -> Dictionary:
-	var m := _match("^(you|a player|an opponent|another player|each opponent) (?:casts?|cast or copy|casts or copies) (?:an?|another) (.+?)(?: spell)?(?: (during an opponent's turn|during your turn|that targets (.+)|from your hand|from their hand))?$", h)
+	var m := _match("^(you|a player|an opponent|another player|each opponent) (?:casts?|cast or copy|casts or copies) (?:an?|another) (.+?)(?: spell)?(?: (during an opponent's turn|during your turn|during their(?: own)? turn|that targets (.+)|from your hand|from their hand))?$", h)
 	if m == null:
 		return {}
 	var who := m.get_string(1).to_lower()
@@ -6260,6 +6264,8 @@ func _cast_header(h: String) -> Dictionary:
 		f["when_turn"] = "OPPONENT"
 	elif tail == "during your turn":
 		f["when_turn"] = "YOURS"
+	elif tail in ["during their turn", "during their own turn"]:
+		f["when_turn"] = "CASTER"
 	elif tail in ["from your hand", "from their hand"]:
 		## "Whenever you cast an instant or sorcery spell from your hand" (Cryptic Pursuit)
 		f["from_hand"] = true
@@ -6893,11 +6899,18 @@ func _put_modes(v: Variant, params: Dictionary) -> int:
 func _read_modal(def: CardDefinition, text: String) -> Dictionary:
 	var header := ""
 	var bullets: Array = []
+	## "Choose up to five {P} worth of modes.": how many of them each mode is worth
+	var paws: Array = []
 	## lines around the modes: what it does first and last whichever is chosen ("Draw a card.")
 	var around: Array = [[], []]
 	for raw in text.split("\n"):
 		var l := str(raw).strip_edges()
 		if l == "":
+			continue
+		var prints := _match("^((?:\\{P\\})+) — (.+)$", l)
+		if prints != null:
+			paws.append(prints.get_string(1).count("{P}"))
+			bullets.append(prints.get_string(2))
 			continue
 		## ("Delirium — Choose one. If ..., choose one or more instead —")
 		if not l.begins_with("•") and not l.begins_with("+") and l.to_lower().contains("— choose "):
@@ -6931,9 +6944,18 @@ func _read_modal(def: CardDefinition, text: String) -> Dictionary:
 			header = l
 		else:
 			return {}
+	var worth := _match("^choose up to (\\w+) \\{P\\} worth of modes\\. (you may choose the same mode more than once)\\.$", header) if not paws.is_empty() else null
+	if worth != null:
+		header = "Choose up to %s. %s —" % [worth.get_string(1), _cap(worth.get_string(2))]
+	elif not paws.is_empty():
+		return {}
 	var params := _modal_params(header, bullets)
 	if params.is_empty():
 		return {}
+	if worth != null:
+		params["paws"] = _num(worth.get_string(1))
+		for i in paws.size():
+			(params["modes"][i] as Dictionary)["paws"] = int(paws[i])
 	var costs: Array = []
 	if def.mana_cost != "":
 		costs.append({"kind": "MANA", "mana": def.mana_cost})
@@ -14891,7 +14913,7 @@ var _left_out: bool = false
 func _read(def: CardDefinition) -> Dictionary:
 	_is_spell = true
 	var text := _take_own_abilities(def, normalize(def))
-	if text.contains("•") or text.contains("\n+ {"):
+	if text.contains("•") or text.contains("\n+ {") or text.contains("{P} — "):
 		return _read_modal(def, text)
 	var any := not _extra.is_empty()
 	var spell_lines := text.split("\n")
@@ -15035,8 +15057,8 @@ static func enchant_query(what: String) -> Dictionary:
 func _enchant_query(what: String) -> Dictionary:
 	var w := what.strip_edges()
 	var ctrl := ""
-	if w == "creature card in a graveyard":
-		return {"zone": "GRAVEYARD", "type": "creature", "any_owner": true}
+	if w.ends_with(" card in a graveyard") and w.trim_suffix(" card in a graveyard") in TYPE_WORDS + ["instant", "sorcery"]:
+		return {"zone": "GRAVEYARD", "type": w.trim_suffix(" card in a graveyard"), "any_owner": true}
 	if w.ends_with(" you control"):
 		ctrl = "SOURCE_CONTROLLER"
 		w = w.trim_suffix(" you control")
@@ -15094,9 +15116,9 @@ func _precon_sentence(s: String) -> bool:
 		_effects.append({"kind": "CLASH", "params": {"link": _coin_link}})
 		return true
 	# Empower <name> N (Reality Fracture): loyalty counters on your <name> token, made first if you have none.
-	m = _match("^empower ([a-z]+) (\\d+|x)$", low)
+	m = _match("^empower ([a-z]+|~) (\\d+|x)$", low)
 	if m != null and (m.get_string(2) != "x" or _x_override != null):
-		_effects.append({"kind": "EMPOWER", "params": {"name": _cap(m.get_string(1)), "n": _amt(m.get_string(2))}})
+		_effects.append({"kind": "EMPOWER", "params": {"name": _cap(m.get_string(1)) if m.get_string(1) != "~" else own_name.get_slice(",", 0).get_slice(" ", 0), "n": _amt(m.get_string(2))}})
 		return true
 	# Double (CR 701.10): "double the power and toughness of each creature you control until end of turn".
 	if _match("^double the power and toughness of each creature you control until end of turn$", low) != null:
@@ -19998,7 +20020,7 @@ func _count_condition(low: String) -> Dictionary:
 		return {"amount": {"query": hq}, "n_max": 0}
 	m = _match("^(?:an opponent controls|your opponents control|defending player controls) an? (.+)$", t)
 	if m != null:
-		var oq := _one_query(m.get_string(1))
+		var oq := _one_query(RegEx.create_from_string(" or an? ").sub(m.get_string(1), " or "))
 		if oq.is_empty():
 			return {}
 		oq["controller"] = "OPPONENT"

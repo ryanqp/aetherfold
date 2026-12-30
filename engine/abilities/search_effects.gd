@@ -137,7 +137,7 @@ static func _options(ex: AbilityExecutor, engine: RulesEngine, owner: int, p: Di
 			if c == null or picked.has(int(oid)) or not Query._matches(c, ref, filt):
 				continue
 			var nm := ex._name_of(engine, int(oid))
-			if (wanted != "" and nm != wanted) or names.has(nm) or (seen.has(nm + str(z)) and not all):
+			if (wanted != "" and nm != wanted and not (wanted.begins_with("*") and Query.goes_by(c, wanted))) or names.has(nm) or (seen.has(nm + str(z)) and not all):
 				continue
 			seen[nm + str(z)] = true
 			var o := ex._card_option(engine, int(oid))
@@ -182,7 +182,7 @@ static func _finish(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 		if to == "TOP" and c.zone == EngineEnums.ZoneId.LIBRARY:
 			top.append(int(id))
 			continue
-		var moved := c if to == "STAY" else _put(ex, engine, entry, owner, c, p)
+		var moved := c if to == "STAY" and engine.state.found_by.is_empty() else _put(ex, engine, entry, owner, c, p)
 		if moved != null:
 			ids.append(moved.object_id)
 	entry.ctx["picked_names"] = found
@@ -195,7 +195,7 @@ static func _finish(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry,
 	if to == "SHUFFLE" or ((p.get("zones", []) as Array).has("LIBRARY") and (used_library or not bool(p.get("and_or", false)))):
 		engine.shuffle_library(owner)
 	if not top.is_empty():
-		ex._put_on_top(lib, top)
+		ex._put_on_top(lib, top, engine)
 	## (what was found is public, except a card put into a hand or on top unrevealed, or exiled face down)
 	if not found.is_empty() and (bool(p.get("reveal", false)) or to in ["BATTLEFIELD", "GRAVEYARD"] or (to == "EXILE" and not bool(p.get("face_down", false)))):
 		ex._note(engine, entry.controller_id, "Found %s." % ", ".join(PackedStringArray(found)))
@@ -278,4 +278,4 @@ static func _name_meant(engine: RulesEngine, entry: StackEntry, source: GameObje
 	## (a face-down permanent has no name, CR 708.2a)
 	if o != null and o.face_down and o.zone == EngineEnums.ZoneId.BATTLEFIELD:
 		return ""
-	return (o.definition as CardDefinition).name if o != null and o.definition is CardDefinition else ""
+	return ("*" if engine.state.all_names.has(id) else "") + (o.definition as CardDefinition).name if o != null and o.definition is CardDefinition else ""

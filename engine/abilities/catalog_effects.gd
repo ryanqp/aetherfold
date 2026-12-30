@@ -91,7 +91,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				engine.state.log.append(EngineEnums.EventType.NOTE, entry.controller_id, {text = "Top card of your library: %s." % ex._name_of(engine, int(lib.object_ids[0])), private_to = entry.controller_id})
 
 		"GET_EXPERIENCE":
-			engine.give_player_counters(entry.controller_id, "experience", int(p.get("n", 1)), entry.controller_id)
+			engine.give_player_counters(entry.controller_id, "experience", ex._value(engine, entry, source, p.get("n", 1)), entry.controller_id)
 
 
 static func _grave_card_move(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, p: Dictionary) -> void:

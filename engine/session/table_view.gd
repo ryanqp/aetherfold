@@ -108,7 +108,6 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 	_caching = true
 	var st := engine.state
 	v.turn = st.turn_number
-	v.active_is_you = st.active_player_id == 0
 	v.phase_name_str = _phase_label(st.phase)
 	v.step_name = _step_label(st.step)
 	v.game_over = engine.is_over()
@@ -116,6 +115,7 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 	var seat := 0
 	if session != null:
 		seat = int(session.you_seat)
+	v.active_is_you = st.active_player_id == seat
 	v.your_priority = int(st.awaiting.get("player_id", -1)) == seat
 	var tp := Time.get_ticks_usec()
 	v.attacker_count = engine.legal_attacker_ids(seat).size()
@@ -142,9 +142,9 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 		v.you_kept = bool(session.kept.get(seat, false))
 		v.rival_kept = bool(session.kept.get(1 - seat if seat < 2 else 0, false))
 		tp = Time.get_ticks_usec()
-		v.you_prompt = session.prompt_for(seat)
+		v.you_prompt = session.prompt_for(seat) if session.at_table(seat) else {}
 		GameSession._perf_add("view.prompt_for", tp)
-		v.blocks_for_you = session.blocks_seat == seat
+		v.blocks_for_you = session.blocks_seat == seat and session.at_table(seat)
 		var boss := engine.block_boss() if session.blocks_seat >= 0 and engine.blocks_defender() != engine.block_boss() else -1
 		v.block_boss_you = boss == seat
 		v.block_boss_rival = boss == (1 - seat if seat < 2 else 0)
@@ -152,8 +152,8 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 		v.putback_rival = int(session.put_back_need.get(1 - seat if seat < 2 else 0, 0))
 		v.draw_waiting_you = engine.state.draw_pending and engine.state.active_player_id == seat
 		v.draw_waiting_rival = engine.state.draw_pending and engine.state.active_player_id == (1 - seat if seat < 2 else 0)
-		v.blocks_for_rival = session.skip_ai and session.blocks_seat == (1 - seat if seat < 2 else 0)
-		if session.skip_ai:
+		v.blocks_for_rival = session.skip_ai and session.blocks_seat == (1 - seat if seat < 2 else 0) and not session.at_table(1 - seat if seat < 2 else 0)
+		if session.skip_ai and not session.at_table(1 - seat if seat < 2 else 0):
 			v.rival_prompt = session.prompt_for(1 - seat if seat < 2 else 0)
 		v.blocking_mode = session.awaiting_blocks
 		v.attack_mode = session.choosing_attackers
@@ -169,7 +169,7 @@ static func from_engine(engine: RulesEngine, session: GameSession) -> TableView:
 	v.you["exile_cards"] = _seen_exile(v.you_exile, seat)
 	GameSession._perf_add("view.player_dicts", tp)
 	var can_act := session != null and session.match_start == GameSession.MatchStart.MAIN_GAME \
-		and not session.draw_waiting() and not session.awaiting_blocks and not session.choosing_attackers
+		and not session.draw_waiting() and not session.awaiting_blocks and not session.choosing_attackers and session.at_table(seat)
 	tp = Time.get_ticks_usec()
 	_mark_playable(engine, seat, v.you, can_act, v.rival)
 	GameSession._perf_add("view.mark_playable", tp)
@@ -486,6 +486,8 @@ static func _status(engine: RulesEngine, player_id: int) -> String:
 		return ""
 	var p: PlayerState = st.players[player_id]
 	var parts: PackedStringArray = []
+	if engine.driver_of(player_id) != player_id:
+		parts.append("Played by %s" % st.players[engine.driver_of(player_id)].name)
 	if p.poison > 0:
 		parts.append("☠%d" % p.poison)
 	if p.rad > 0:
@@ -498,6 +500,8 @@ static func _status(engine: RulesEngine, player_id: int) -> String:
 		parts.append("%d ticket%s" % [p.tickets, "" if p.tickets == 1 else "s"])
 	if p.attractions_ready:
 		parts.append("%d Attraction%s left" % [p.attraction_deck.size(), "" if p.attraction_deck.size() == 1 else "s"])
+	if p.contract_by >= 0:
+		parts.append("Contract counter")
 	if p.enduring_story:
 		parts.append("Enduring story")
 	if st.monarch_id == player_id:
@@ -572,6 +576,8 @@ static func _mark_playable(engine: RulesEngine, seat: int, you: Dictionary, can_
 				var em: GameObject = engine.state.objects.get(int(str(card.get("id", "0"))))
 				ok = can_act and em != null and (mana_now.has(em.object_id) or engine._active_abilities(em).any(func(a: Variant) -> bool:
 					return (a as Ability).is_activated() and engine._activation_reason(em, a) == "LEGAL"))
+				if bool(card.get("companion", false)):
+					ok = can_act and engine.kw.special_actions(seat).any(func(a: GameAction) -> bool: return a.object_id == em.object_id)
 			card["playable"] = ok
 	## Cards you can play from a graveyard or exile, yours or the other player's ("you may play that card this turn"): the table points at the pile.
 	for side in [you, rival_side]:
@@ -598,6 +604,13 @@ static func _zone_cards(engine: RulesEngine, zone_id: int, player_id: int, cat: 
 ## they sit beside the commander, marked `emblem`, so they can be clicked.
 static func _emblem_cards(engine: RulesEngine, player_id: int, cat: Object) -> Array:
 	var out: Array = []
+	## (and the companion waiting outside the game)
+	var friend: GameObject = engine.state.objects.get(engine.state.players[player_id].companion)
+	if friend != null:
+		var waits := _card_dict(engine, friend, cat)
+		waits["emblem"] = true
+		waits["companion"] = true
+		out.append(waits)
 	for row in engine.state.emblems:
 		var o: GameObject = engine.state.objects.get(int((row as Dictionary).get("object_id", 0))) if row is Dictionary else null
 		if o == null or o.controller_id != player_id or not (o.definition is CardDefinition):
@@ -974,7 +987,7 @@ static func _has_top_text(engine: RulesEngine, player_id: int, fragment: String)
 		return false
 	for oid in bf.object_ids:
 		var o: GameObject = engine.state.objects.get(oid)
-		if o != null and o.controller_id == player_id and o.definition is CardDefinition and (o.definition as CardDefinition).oracle_text.to_lower().contains(fragment):
+		if o != null and o.controller_id == player_id and o.definition is CardDefinition and engine.text_works(o) and (o.definition as CardDefinition).oracle_text.to_lower().contains(fragment):
 			return true
 	return false
 

@@ -413,7 +413,7 @@ static func _like_theirs(ex: AbilityExecutor, engine: RulesEngine, entry: StackE
 	var k := 0
 	for o in _of(engine, foe).filter(func(t: GameObject) -> bool: return t.tapped and not engine._is_land(t)):
 		var name := Query.called(o)
-		var same := _in(engine, LIB, foe).filter(func(c: GameObject) -> bool: return name != "" and Query.called(c) == name and not found.has(c))
+		var same := _in(engine, LIB, foe).filter(func(c: GameObject) -> bool: return name != "" and Query.same_name(c, o) and not found.has(c))
 		var one: Variant = _pick(ex, engine, entry, entry.controller_id, "like_theirs_%d" % k, "Take which %s from the library?" % name, same, true)
 		k += 1
 		if one is String:

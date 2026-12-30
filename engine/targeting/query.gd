@@ -84,6 +84,38 @@ static func called(obj: GameObject) -> String:
 	return KeywordRules.Fair.name_of(obj) if gs != null and gs.stickered and not obj.face_down else (obj.definition as CardDefinition).name
 
 
+## Whether that's its name: the one it's called by, or one of "all names of nonlegendary creature cards". A name after "*" is the name of
+## something that has all those names itself (SearchEffects._name_meant).
+static func goes_by(obj: GameObject, name: String) -> bool:
+	var its := called(obj).to_lower()
+	var asked := name.trim_prefix("*").to_lower()
+	if asked == "" or its == "":
+		return false
+	return asked in [its, its.get_slice(" // ", 0)] or also_named(obj, asked) or (name.begins_with("*") and is_common_name(_state_of(obj), its))
+
+
+static func also_named(obj: GameObject, name: String) -> bool:
+	var gs := _state_of(obj)
+	return gs != null and not gs.all_names.is_empty() and gs.all_names.has(obj.object_id) and is_common_name(gs, name)
+
+
+static func same_name(a: GameObject, b: GameObject) -> bool:
+	var gs := _state_of(a)
+	return called(a) == called(b) or also_named(a, called(b)) or also_named(b, called(a)) \
+		or (gs != null and gs.all_names.has(a.object_id) and gs.all_names.has(b.object_id))
+
+
+## The name of a nonlegendary creature card.
+static func is_common_name(gs: GameState, name: String) -> bool:
+	var engine: RulesEngine = gs.engine.get_ref() as RulesEngine if gs != null and gs.engine != null else null
+	var def: CardDefinition = engine.cards.definition_for(name) if engine != null and engine.cards != null and name != "" else null
+	return def != null and def.type_line.contains("Creature") and not def.type_line.contains("Legendary")
+
+
+static func _state_of(obj: GameObject) -> GameState:
+	return obj.game.get_ref() as GameState if obj != null and obj.game != null else null
+
+
 ## The names a card or permanent has (CR 201.2): both halves of a split card, otherwise the one it goes by.
 static func names(def: CardDefinition) -> Array:
 	if def == null or def.name == "":
@@ -105,7 +137,8 @@ static func _named_like(obj: GameObject, source: GameObject, what: Variant) -> b
 	var q := {}
 	if what is Dictionary and bool((what as Dictionary).get("self", false)):
 		## (~ has its own name too)
-		return source != null and source.definition is CardDefinition and names(source.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n))
+		return source != null and source.definition is CardDefinition and (names(source.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n)) \
+			or same_name(obj, source))
 	elif what is Dictionary and bool((what as Dictionary).get("exiled_with", false)):
 		if source == null:
 			return false
@@ -124,7 +157,7 @@ static func _named_like(obj: GameObject, source: GameObject, what: Variant) -> b
 		var o := raw as GameObject
 		if o == null or o == obj or o.object_id == obj.object_id or not (o.definition is CardDefinition) or (o.face_down and o.zone == EngineEnums.ZoneId.BATTLEFIELD):
 			continue
-		if names(o.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n)) and (q.is_empty() or _matches(o, source if source != null else o, q)):
+		if (names(o.definition as CardDefinition).any(func(n: String) -> bool: return mine.has(n)) or same_name(obj, o)) and (q.is_empty() or _matches(o, source if source != null else o, q)):
 			return true
 	return false
 
@@ -184,6 +217,21 @@ static func _now(obj: GameObject, spec: Dictionary) -> Dictionary:
 		if spec.has(k3):
 			return gs.layers.snapshot(gs, obj, "type")
 	return {}
+
+
+## Keyword abilities that are activated abilities and aren't written out as such (KeywordRules.kw_of).
+const ACTED := ["cycling", "ninjutsu", "commander_ninjutsu", "transmute", "transfigure", "outlast", "level_up", "scavenge", "unearth", "embalm", "eternalize", "encore", "fortify",
+	"reconfigure", "aura_swap", "crew", "saddle", "station", "reinforce", "forecast"]
+
+
+## How many activated abilities a card has; `among`: those it has now (LayerManager.abilities_for), mana abilities counted too.
+static func acts_on(obj: GameObject, among: Variant = null) -> int:
+	if not (obj.definition is CardDefinition) or (obj.face_down and among == null):
+		return 0
+	var kw := (obj.definition as CardDefinition).kw() if not obj.face_down else {}
+	var list: Array = among if among is Array else (obj.definition as CardDefinition).abilities
+	return ACTED.filter(func(k: String) -> bool: return kw.has(k)).size() + list.filter(func(a: Variant) -> bool:
+		return a is Ability and ((a as Ability).is_activated() or (among != null and (a as Ability).is_mana())) and (among != null or not (a as Ability).is_mana())).size()
 
 
 ## A face-down permanent has no name, mana value or text (CR 708.2a).
@@ -392,6 +440,10 @@ static func _with_limits(obj: GameObject, source: GameObject, spec: Dictionary, 
 		if lim is Dictionary and (lim as Dictionary).get("its") is bool and bool((lim as Dictionary)["its"]):
 			out[k] = int(obj.counters.get(str((lim as Dictionary)["name"]), 0)) + int((lim as Dictionary).get("add", 0))
 			continue
+		## ("with mana value less than ~'s loyalty")
+		if str(k) == "mv_below":
+			out["mv_max"] = mini(int(out.get("mv_max", 999)), int(eng.amount_now(source, lim)) - 1)
+			continue
 		out[k] = int(eng.amount_now(source, lim))
 	return out
 
@@ -448,10 +500,9 @@ static func _has_twin(obj: GameObject) -> bool:
 	var gs: GameState = obj.game.get_ref() as GameState if obj.game != null else null
 	if gs == null or obj.face_down or not (obj.definition is CardDefinition):
 		return false
-	var its := (obj.definition as CardDefinition).name
 	return (gs.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD) as Zone).object_ids.any(func(id: Variant) -> bool:
 		var o: GameObject = gs.objects.get(id)
-		return o != null and o != obj and not o.face_down and o.definition is CardDefinition and (o.definition as CardDefinition).name == its)
+		return o != null and o != obj and not o.face_down and o.definition is CardDefinition and same_name(o, obj))
 
 
 ## "each creature that entered the battlefield under your control this turn", whoever controls it now
@@ -593,6 +644,12 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 			return false
 	if bool(spec.get("exiled_with_self", false)) and (source == null or int(obj.marks.get("exiled_with", 0)) != source.object_id):
 		return false
+	## ("the last card exiled with ~")
+	if bool(spec.get("noted_card", false)) and (source == null or str(source.marks.get("last_out", "")) != obj.instance_uuid):
+		return false
+	## ("creature cards with activated abilities that aren't mana abilities")
+	if spec.has("has_act") and (acts_on(obj) > 0) != bool(spec["has_act"]):
+		return false
 	## "spells that share a card type with the exiled card" (imprint)
 	if bool(spec.get("type_of_exiled", false)):
 		var gst: GameState = obj.game.get_ref() as GameState if obj.game != null else null
@@ -621,6 +678,19 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	## "controlled by players who chose war"
 	if spec.has("said") and (source == null or str((source.marks.get("said", {}) as Dictionary).get(obj.controller_id, "")) != str(spec["said"])):
 		return false
+	## The permanent chosen for the source (CHOOSE_AS PERMANENT), or (false) anything but that
+	if spec.has("the_chosen") and (source != null and int(source.marks.get("chosen_object", 0)) == obj.object_id) != bool(spec["the_chosen"]):
+		return false
+	## "a creature that fought this turn"
+	if bool(spec.get("has_fought", false)) and (obj.game == null or int(obj.marks.get("brawled_turn", -1)) != (obj.game.get_ref() as GameState).turn_number):
+		return false
+	## "that shares a mana value with the exiled card"
+	if bool(spec.get("mv_of_exiled", false)):
+		var mv_state: GameState = obj.game.get_ref() as GameState if obj.game != null else null
+		if mv_state == null or source == null or not mv_state.objects.values().any(func(gone: GameObject) -> bool:
+			return gone.zone == EngineEnums.ZoneId.EXILE and int(gone.marks.get("exiled_with", 0)) == source.object_id and not gone.face_down and gone.definition is CardDefinition \
+				and RulesEngine.mana_value(gone) == RulesEngine.mana_value(obj)):
+			return false
 	## "with the chosen names" (Null Chamber)
 	if bool(spec.get("named_here", false)) and (source == null or not (source.marks.get("names", []) as Array).has(called(obj))):
 		return false
@@ -886,7 +956,7 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		return false
 	## "not named ~"
 	if bool(spec.get("not_same_name", false)) and source != null and obj.definition is CardDefinition and source.definition is CardDefinition \
-			and called(obj) == called(source):
+			and same_name(obj, source):
 		return false
 	## "that has the same name as a card in your graveyard" / "... as a permanent"
 	if spec.has("named_like") and not _named_like(obj, source, spec["named_like"]):
@@ -1076,6 +1146,9 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	## "you own but don't control", "a spell you don't own"
 	if spec.has("own") and source != null and (obj.owner_id == source.controller_id) != bool(spec["own"]):
 		return false
+	## ("a spell they don't own": whoever controls it)
+	if bool(spec.get("not_owners", false)) and obj.owner_id == obj.controller_id:
+		return false
 	if bool(spec.get("token", false)) and not obj.is_token:
 		return false
 	if bool(spec.get("other", false)) and source != null and obj.object_id == source.object_id:
@@ -1223,14 +1296,14 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 	if bool(spec.get("permanent", false)) and (type_line.contains("Instant") or type_line.contains("Sorcery")):
 		return false
 	## "each creature you control named ~" (Gruff Triplets): the same name as the source.
-	if bool(spec.get("same_name_as_source", false)) and (def == null or source == null or not (source.definition is CardDefinition) or called(source) != called(obj)) \
+	if bool(spec.get("same_name_as_source", false)) and (def == null or source == null or not (source.definition is CardDefinition) or not same_name(source, obj)) \
 			and (source == null or not source.definition is CardDefinition or not AbilityExecutor.RimEffects.counts_as(obj, source, (source.definition as CardDefinition).name)):
 		return false
 	## "with the chosen name" (Pithing Needle, Meddling Mage): the name the source named as it entered.
 	if spec.has("name") and str(spec["name"]) == "$chosen":
-		if def == null or source == null or source.chosen_name == "" or called(obj) != source.chosen_name:
+		if def == null or source == null or source.chosen_name == "" or (called(obj) != source.chosen_name and not also_named(obj, source.chosen_name)):
 			return false
-	elif spec.has("name") and (def == null or not str(spec["name"]).to_lower() in [called(obj).to_lower(), called(obj).split(" // ")[0].to_lower()]) \
+	elif spec.has("name") and (def == null or not goes_by(obj, str(spec["name"]))) \
 			and not AbilityExecutor.RimEffects.counts_as(obj, source, str(spec["name"])):
 		return false
 	## "attacking a player": not a planeswalker or a battle
@@ -1238,10 +1311,10 @@ static func _matches(obj: GameObject, source: GameObject, spec: Dictionary) -> b
 		var fight_game: GameState = obj.game.get_ref() if obj.game != null else null
 		if fight_game == null or not (fight_game.combat is CombatState) or (fight_game.combat as CombatState).attacked.has(obj.object_id):
 			return false
-	if spec.has("names") and (def == null or not (spec["names"] as Array).has(called(obj).to_lower())):
+	if spec.has("names") and (def == null or not (spec["names"] as Array).any(func(n1: Variant) -> bool: return called(obj).to_lower() == str(n1) or also_named(obj, str(n1)))):
 		return false
 	## "target permanent not named ~"
-	if spec.has("not_name") and def != null and str(spec["not_name"]).to_lower() in [called(obj).to_lower(), called(obj).split(" // ")[0].to_lower()]:
+	if spec.has("not_name") and def != null and goes_by(obj, str(spec["not_name"])):
 		return false
 	var not_color := str(spec.get("not_color", "")).strip_edges()
 	if not_color == "$chosen":

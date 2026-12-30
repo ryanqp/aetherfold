@@ -95,6 +95,49 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 				ok = mine <= least
 			"solved":
 				ok = src != null and src.marks.has("solved") == bool(v)
+			## "if ~ and at least two other creatures attacked this combat" (also as the combat ends, and those that are gone since)
+			## "if two or more players have lost the game"
+			"players_out":
+				ok = state.players.filter(func(p: PlayerState) -> bool: return p.lost).size() >= int(v)
+			## "~ has another activated ability" (besides the one that asks)
+			"other_act":
+				ok = src != null and state.layers != null and Query.acts_on(src, state.layers.abilities_for(state, src)) >= 2
+			## "if a player controls no creatures"
+			"someone_without":
+				var with := {}
+				for oid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+					var held: GameObject = state.objects.get(oid)
+					if held != null and not held.phased_out and Query._matches(held, src, v):
+						with[held.controller_id] = true
+				ok = state.players.any(func(p: PlayerState) -> bool: return not p.lost and not with.has(p.player_id))
+			## "the chosen color is the most common color among nontoken permanents the chosen player controls but isn't tied for most common"
+			"top_hue":
+				var hues := {}
+				for oid2 in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
+					var of_them: GameObject = state.objects.get(oid2)
+					if src != null and of_them != null and not of_them.phased_out and not of_them.is_token and of_them.controller_id == src.chosen_player:
+						for hue in "WUBRG":
+							if Query._matches(of_them, src, {"color": hue}):
+								hues[hue] = int(hues.get(hue, 0)) + 1
+				ok = src != null and int(hues.get(src.chosen_color, 0)) > 0 and hues.keys().all(func(h: String) -> bool:
+					return h == src.chosen_color or int(hues[h]) < int(hues[src.chosen_color]))
+			"fought_beside":
+				var fray := (state.combat as CombatState).get_instance_id() if state.combat is CombatState else 0
+				var there := {}
+				for row in state.attacks_this_turn:
+					if row.obj is GameObject and int((row.obj as GameObject).marks.get("fought_in", -1)) == fray:
+						there[int(row.id)] = true
+				ok = src != null and there.has(src.object_id) and there.size() - 1 >= int(v)
+			## "only if red sources you controlled dealt 4 or more noncombat damage this turn"
+			"seared":
+				var burn := 0
+				for e in state.log.since(state.turn_seq):
+					var hit: Dictionary = (e as GameEvent).payload
+					if (e as GameEvent).type != EngineEnums.EventType.DAMAGE or bool(hit.get("combat", false)) or not hit.get("by") is GameObject:
+						continue
+					if int(hit.get("seat", (hit["by"] as GameObject).controller_id)) == pid and Query._matches(hit["by"], hit["by"], v["query"]):
+						burn += int(hit.get("amount", 0))
+				ok = burn >= int(v["min"])
 			## "only if you were dealt damage this turn by a red instant or sorcery spell"
 			"burnt_by":
 				ok = OracleIr.RuleWords.burner(state, pid, v) >= 0
@@ -166,6 +209,14 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 			"was_monarch":
 				ok = state.monarch_was == pid
 			## "if ~'s additional cost was paid" (one that may be declined)
+			## "... to a player who doesn't have a contract counter" / "if another player spent mana to cast it"
+			"no_contract":
+				var hit := int(ctx.get("player_id", -1))
+				ok = hit >= 0 and hit < state.players.size() and (state.players[hit].contract_by < 0) == bool(v)
+			"one_aim":
+				ok = AbilityExecutor.DipperEffects.MerlinEffects.OspreyEffects.AvocetEffects.GannetEffects.one_aim(state, int(ctx.get("spell_stack_id", 0))) == bool(v)
+			"helped":
+				ok = state.helpers.has(int(ctx.get("object_id", 0))) == bool(v)
 			"extra_paid":
 				ok = src != null and src.marks.has("extra_paid") == bool(v)
 			"none_attack_you":
@@ -267,12 +318,19 @@ static func holds(layers: LayerManager, state: GameState, src: GameObject, pid: 
 				ok = state.players.all(func(p: PlayerState) -> bool: return p.lost or p.life <= int(v))
 			"same_named":
 				var named := {}
+				## (a creature with every name has the same name as each of them)
+				var every := 0
 				for nid in state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids:
 					var no: GameObject = state.objects.get(nid)
 					if no != null and src != null and not no.face_down and no.definition is CardDefinition and Query._matches(no, src, v["query"]):
+						if state.all_names.has(nid):
+							every += 1
+							continue
 						var called := (no.definition as CardDefinition).name
 						named[called] = int(named.get(called, 0)) + 1
-				ok = not named.is_empty() and int(named.values().max()) >= int(v["min"])
+				for called in named:
+					named[called] += every if every > 0 and Query.is_common_name(state, called) else 0
+				ok = maxi(every, 0 if named.is_empty() else int(named.values().max())) >= int(v["min"])
 			"life_lost":
 				ok = _players(state, pid, str(v["who"])).any(func(p: PlayerState) -> bool: return p.life_lost_this_turn >= int(v["min"]))
 			"deaths":

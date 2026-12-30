@@ -8,7 +8,7 @@ extends McpTestSuite
 
 const Play := preload("res://tests/engine/catalog_play.gd")
 
-const CARDS := ["Vantress Paladin", "Stomped by the Foot", "Slobad, Iron Goblin", "Sol Ring", "Hill Giant", "Grizzly Bears",
+const CARDS := ["Vantress Paladin", "Stomped by the Foot", "Slobad, Iron Goblin", "Sol Ring", "Hill Giant", "Grizzly Bears", "Shock",
 	"Plains", "Island", "Swamp", "Mountain", "Forest"]
 
 var db: CardDatabase
@@ -108,4 +108,15 @@ func test_slobad_is_a_restricted_mana_ability() -> void:
 	act.player_id = 0
 	act.object_id = slobad.object_id
 	act.ability_id = ab.ability_id
-	assert_false(engine.submit(act).ok, "not with nothing to pay for")
+	## (made by hand before the spell it's for: it waits in the pool and pays for artifacts only)
+	assert_true(engine.submit(act).ok)
+	assert_eq(Play.count_in(engine, EngineEnums.ZoneId.GRAVEYARD, 0, "Sol Ring"), 1, "sacrificed")
+	var shock := _put(engine, 0, EngineEnums.ZoneId.HAND, "Shock")
+	Play.cast(engine, 0, shock, [TargetingManager.encode_player(1)])
+	assert_eq(engine.state.mode, EngineEnums.EngineMode.PAYING_COSTS, "not an artifact spell: it still waits for mana")
+	var undo := GameAction.new()
+	undo.kind = GameAction.Kind.CANCEL_CAST
+	undo.player_id = 0
+	assert_true(engine.submit(undo).ok)
+	assert_true(Play.cast(engine, 0, _put(engine, 0, EngineEnums.ZoneId.HAND, "Sol Ring")).ok)
+	assert_eq(engine.state.mode, EngineEnums.EngineMode.GIVING_PRIORITY, "one that is")

@@ -101,6 +101,8 @@ var bitten_by: Dictionary = {}
 ## How many untapped lands they controlled as this turn began, and how many extra turns they've begun this game.
 var untapped_lands_at_start: int = 0
 var extra_turns_begun: int = 0
+## Who the contract counter on this player is owed to (Miss Highwater), -1 without one.
+var contract_by: int = -1
 ## Everything that has ever dealt damage to them this game (object ids), and how many cards they had in hand as this turn began.
 var ever_struck_by: Dictionary = {}
 var hand_as_turn_began: int = 0
@@ -122,6 +124,8 @@ var last_drawn: Array = [0, 0]
 ## Attractions and stickers (engine/keywords/fair.gd). What the deck list names, then the piles made from it the first time they're needed: the face-down
 ## Attraction deck (CardDefinitions, the top one first), the junkyard, tickets ({TK}), and the stickers of the three sheets used this game.
 var attraction_names: Array = []
+## The companion waiting outside the game (CR 702.139): its object id, 0 without one or once it's in hand. It is in no zone (zone -1).
+var companion: int = 0
 var attraction_deck: Array = []
 var attractions_ready: bool = false
 var junkyard: Array = []

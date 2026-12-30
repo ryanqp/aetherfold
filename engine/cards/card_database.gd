@@ -47,7 +47,7 @@ func _from_row(row: Dictionary) -> CardDefinition:
 	for face in d.other_faces():
 		(face as CardDefinition).abilities = _abilities_for(face)
 	_build_abilities(d)
-	return d
+	return d.in_zone(false)
 
 
 ## Hand-written IR, else what the Oracle text says.
@@ -147,9 +147,7 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	if low_line in ["you have no maximum hand size.", "players have no maximum hand size.", "each player has no maximum hand size."]:
 		return true
 
-	## Enforced from the printed text: the draw step (TurnManager._has_skip_draw) and blocking (Engine._can_block).
-	if low_line.begins_with("~ can't attack unless defending player controls a"):
-		return true
+	## Enforced from the printed text (Holding)
 	if low_line.begins_with("you control enchanted "):
 		return true
 	## Shown on the table: the revealed top card of the library (TableView._revealed_top).
@@ -198,7 +196,7 @@ func _handled_elsewhere(d: CardDefinition, line: String, etb: Dictionary) -> boo
 	if low_line.ends_with("can be your commander.") or low_line.contains("entering under an opponent's control causes a triggered ability of that creature to trigger"):
 		return true
 	## ("... triggers an additional time" is read by OracleIr as an extra_trigger static; a variant it can't read stays unread.)
-	if low_line == "~ can't be countered." or low_line.contains("have riot") \
+	if low_line == "~ can't be countered." or RegEx.create_from_string(TriggerManager.RIOT_FOR).search(low_line) != null \
 			or low_line.contains("while you're the monarch, add an additional"):
 		return true
 	if str(etb.get("kind", "")) == "REVEAL_OR" and (low_line.begins_with("as ~ enters, you may reveal") or low_line.begins_with("as ~ enters, you may behold")):
@@ -270,6 +268,11 @@ func _face_lines(d: CardDefinition) -> Array:
 		if not priced.is_empty():
 			out.append({"line": line, "read": OracleIr.mode_reads(str(priced["text"]))})
 			continue
+		## ("{P}{P} — Draw a card.": so are the modes of the Season cards)
+		var paws := RegEx.create_from_string("^(?:\\{P\\})+ — (.+)$").search(raw_line)
+		if paws != null:
+			out.append({"line": line, "read": is_spell and OracleIr.mode_reads(paws.get_string(1))})
+			continue
 		if line == "" or line.begins_with("•") or _keyword_line(line) or _handled_elsewhere(d, line, etb):
 			continue
 		skipped.pop_back()
@@ -290,7 +293,11 @@ func _face_lines(d: CardDefinition) -> Array:
 			continue
 		var ok := false
 		var clean := line.trim_suffix(".")
-		if (line.ends_with("—") and line.to_lower().contains("choose ")) or (is_spell and line.to_lower().begins_with("choose ") and i + 1 < lines.size() and str(lines[i + 1]).begins_with("•")):
+		if line.contains("{P} worth of modes"):
+			var seasonal := OracleIr.new()
+			seasonal._is_spell = true
+			ok = is_spell and not seasonal._read_modal(d, text).is_empty()
+		elif (line.ends_with("—") and line.to_lower().contains("choose ")) or (is_spell and line.to_lower().begins_with("choose ") and i + 1 < lines.size() and str(lines[i + 1]).begins_with("•")):
 			## A "Choose one —" line and its bullets: read together as one modal ability.
 			if is_spell:
 				var mr := OracleIr.new()

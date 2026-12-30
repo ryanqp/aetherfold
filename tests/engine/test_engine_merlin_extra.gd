@@ -6,6 +6,7 @@ const Play := preload("res://tests/engine/catalog_play.gd")
 const Fixtures := preload("res://tests/engine/fixtures.gd")
 
 const CARDS := [
+	"Hand of Vecna",
 	"Nuka-Nuke Launcher", "Suffocation", "Coward // Killer", "Coward", "Nicol Bolas, Planeswalker", "False Dawn", "Bludgeon Brawl", "Liquid Fire", "Altar of the Pantheon",
 	"Land Equilibrium", "Storm of Memories", "Enduring Angel // Angelic Enforcer", "Soul Immolation", "The Muckslinger Gang", "Blood on the Snow", "Sabertooth Cobra",
 	"Quenchable Fire", "Close Encounter", "The Book of Vile Darkness", "Sunbird Standard // Sunbird Effigy", "Eye of Ojer Taq // Apex Observatory",
@@ -13,9 +14,7 @@ const CARDS := [
 const BODIES := [
 	"Hill Giant", "Grizzly Bears", "Island", "Shock", "Mountain", "Swamp", "Ajani Goldmane", "Plains", "Forest", "Lightning Bolt", "Darksteel Ingot", "Craw Wurm",
 	"Gray Merchant of Asphodel", "Purphoros, God of the Forge", "Snow-Covered Swamp", "Eye of Vecna", "Hall of Gemstone", "Contamination", "Sign in Blood",
-	"Llanowar Elves",
-	## (its first line isn't read yet)
-	"Hand of Vecna"]
+	"Llanowar Elves"]
 const BF := EngineEnums.ZoneId.BATTLEFIELD
 const HAND := EngineEnums.ZoneId.HAND
 const EXILE := EngineEnums.ZoneId.EXILE
@@ -695,8 +694,7 @@ func test_the_book_of_vile_darkness() -> void:
 	assert_true(god != null)
 	assert_eq([_pt(e, god), e.has_keyword(god, "Indestructible"), Query.called(god), _exiled(e, 0).size()], [[8, 8], true, "Vecna", 3])
 	assert_eq([Play.hand(e, 0) - cards, Play.life(e, 0)], [1, 38], "it enters with the Eye's ability")
-	## (the first line of Hand of Vecna isn't read yet: with it the token has four)
-	assert_eq((god.definition as CardDefinition).abilities.filter(func(a: Ability) -> bool: return a.kind == &"TRIGGERED").size(), 3, str((god.definition as CardDefinition).abilities.map(func(b: Ability) -> String: return b.text)))
+	assert_eq((god.definition as CardDefinition).abilities.filter(func(a: Ability) -> bool: return a.kind == &"TRIGGERED").size(), 4, str((god.definition as CardDefinition).abilities.map(func(b: Ability) -> String: return b.text)))
 
 
 func test_sunbird_standard() -> void:

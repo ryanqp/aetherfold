@@ -3,7 +3,7 @@ extends RefCounted
 ## (RulesEngine.draw_card, AbilityExecutor._draw_cards).
 ##   static draw_limit {who, n}: "Each opponent can't draw more than one card each turn." (0: can't draw at all); not a replacement
 ##   static draw_rule {who: YOU | EACH | FOES, but_first?: not the first draw of their own draw step, no_hand?, no_library?, once_each_turn?,
-##       may?, in_step?: only during their draw step, and one of  n: draw that many | plus: that many more, once for the whole draw | skip (you_draw?: the source's controller draws) |
+##       may?, pile?: it's about ~'s exiled pile, in_step?: only during their draw step, and one of  n: draw that many | plus: that many more, once for the whole draw | skip (you_draw?: the source's controller draws) |
 ##       min + each: "If an opponent would draw two or more cards, instead you and that player each draw a card" | do: an ability}
 ##   effect DRAW_RULE {rule, who, once}: the same for this turn (GameState.draw_rules), "The next time you would draw a card this turn, ..."
 ## An event is changed by each of them once (CR 614.5): `used` holds the keys of the ones that had their say. What needs a choice is done by
@@ -74,6 +74,12 @@ static func _applies(st: GameState, rule: Dictionary, pid: int, batch: int) -> b
 static func needs_entry(hit: Dictionary) -> bool:
 	var rule: Dictionary = hit.get("rule", {})
 	return rule.has("do") or bool(rule.get("may", false))
+
+
+## Whether a bot does it when it may: not for an exiled pile with nothing in it any more.
+static func wise(engine: RulesEngine, hit: Dictionary) -> bool:
+	var src: GameObject = engine.state.objects.get(int(hit["src_id"]))
+	return not bool((hit["rule"] as Dictionary).get("pile", false)) or (src != null and not (src.marks.get("pile", []) as Array).is_empty())
 
 
 static func spend(st: GameState, hit: Dictionary) -> void:

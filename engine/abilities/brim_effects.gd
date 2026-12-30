@@ -263,7 +263,7 @@ static func value(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 				if ev.type != EngineEnums.EventType.DAMAGE or int(ev.payload.get("to_object", 0)) != me:
 					continue
 				var by: GameObject = engine.state.objects.get(int(ev.payload.get("object_id", 0)))
-				if by != null and by.object_id != me and Query.called(by) == called:
+				if by != null and by.object_id != me and (Query.called(by) == called or Query.also_named(by, called)):
 					hurt += int(ev.payload.get("amount", 0))
 			return hurt
 		"EVENT_TYPES":

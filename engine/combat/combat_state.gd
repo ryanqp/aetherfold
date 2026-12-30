@@ -19,6 +19,8 @@ var blocks_declared: bool = false:
 			unblocked_told = false
 ## "Whenever ~ attacks and isn't blocked" was looked at for this combat.
 var unblocked_told: bool = false
+## The defending player is putting creatures into piles instead (Camouflage): nobody declares blockers.
+var piling: bool = false
 ## Combat damage the attacking player divided by hand: "attacker:pass" -> {blocker id (or the defending player's target id): amount}.
 var damage_plans: Dictionary = {}
 ## "Each opponent can't block with more than one creature this combat.": the most creatures that may block, -1 for no such limit.

@@ -17,6 +17,29 @@ var turn_number: int = 1
 ## Set by "End the turn" (Time Stop): the engine jumps to the cleanup step as soon as the spell has finished resolving.
 var end_turn_requested: bool = false
 var end_combat_requested: bool = false
+## Players controlled by others now, and from their next turn on (CR 723; engine/turn/puppets.gd).
+var puppets: Array = []
+var puppet_orders: Array = []
+## While an opponent of Opposition Agent's controller searches their library: {who, by, source}.
+var found_by: Dictionary = {}
+## Shaman's Trance: player -> the turn in which every graveyard is theirs to play from (RulesEngine.yard_is).
+var yards_mine: Dictionary = {}
+## The stack ids below this one have been told of ("whenever a spell or ability is put onto the stack", GannetEffects.tell_stack).
+var stack_told: int = 0
+## The turn in which creatures block in piles, at random (Camouflage).
+var camouflage: int = -1
+## Who may take the damage creatures would be dealt this turn (Blood of the Martyr): [{pid, turn}], and the creatures they take it for in the
+## damage being dealt now: object id -> player.
+var martyrs: Array = []
+var martyred: Dictionary = {}
+## "Restart the game" (CR 727): {by, cards}: done as soon as what says so has resolved (GannetEffects.restart). In the new game: {by, ids}, what
+## is put onto the battlefield before its first turn (GannetEffects.begin).
+var restart: Dictionary = {}
+var restart_put: Dictionary = {}
+## The permanents that have the name of every nonlegendary creature card (GannetEffects, Query.goes_by): object id -> true.
+var all_names: Dictionary = {}
+## Who paid some of a spell's cost for its caster (assist): spell's object id -> player.
+var helpers: Dictionary = {}
 ## Extra turns (CR 500.7), next one first: [{pid, lose}]; "lose" ends that player's game at the end step of that turn.
 var extra_turns: Array = []
 var lose_at_end_turn: int = -1

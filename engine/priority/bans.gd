@@ -4,7 +4,7 @@ extends RefCounted
 ##
 ## A ban: {"who", "cast"?: {filter, zones, not_hand, max}, "land"?: {filter, zones}, "activate"?: {filter, no_mana_ok, loyalty_ok, loyalty_only},
 ##   "turn"?: "YOURS" (only in the turn of the ban's controller) / "THEIRS" (only in the banned player's own turn), "combat"?: true,
-##   "attacked"?: true (only a player who attacked with a creature this turn), "more_than_you"?: query}.
+##   "attacked"?: true (only a player who attacked with a creature this turn), "attacked_me"?: true (only one who attacked you or your planeswalkers), "more_than_you"?: query}.
 ## who: YOU, OPPONENT, ANY, ENCHANTED_PLAYER, HOST_CONTROLLER, DEFENDER. A static carries it as {"ban": {...}}; an effect (BAN) adds it to
 ## GameState.bans for a turn, until its controller's next turn, or for the rest of the game.
 
@@ -242,6 +242,10 @@ static func _hits(engine: RulesEngine, ban: Dictionary, src: GameObject, pids: V
 		return false
 	if bool(ban.get("attacked", false)) and not st.players[pid].attacked_this_turn:
 		return false
+	## "Each opponent who attacked you or a planeswalker you control this turn can't cast spells."
+	if bool(ban.get("attacked_me", false)) and not st.attacks_this_turn.any(func(row: Dictionary) -> bool:
+			return int(row.controller) == pid and int(row.defender) == src.controller_id and str(row.get("kind", "")) != RulesEngine.AttackTargets.BATTLE):
+		return false
 	## "A player who controls more permanents than each other player can't ... That player may sacrifice a permanent of their choice for that player to
 	## ignore this effect until end of turn." (Damping Engine)
 	if bool(ban.get("most_permanents", false)) and not holds_back(engine, src, pid):
@@ -336,6 +340,8 @@ static func _named_like_exiled(engine: RulesEngine, src: GameObject, obj: GameOb
 
 
 static func forbids_land(engine: RulesEngine, pid: int, obj: GameObject) -> bool:
+	if obj != null and obj.zone == EngineEnums.ZoneId.GRAVEYARD and engine.yard_shut(pid):
+		return true
 	for e in _all(engine, "land"):
 		var part: Dictionary = e[0]["land"]
 		if _hits(engine, e[0], e[1], e[2], pid) and _zone_hit(part, obj.zone) \

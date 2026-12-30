@@ -70,6 +70,8 @@ static func _from(engine: RulesEngine, pid: int, source: GameObject, what: Strin
 		return source.controller_id != pid
 	if what.begins_with("protection from player "):
 		return source.controller_id == int(what.trim_prefix("protection from player "))
+	if what.begins_with("protection from the name ") and Query.also_named(source, what.to_lower().trim_prefix("protection from the name ")):
+		return true
 	if what.begins_with("protection from the name "):
 		return str((source.definition as CardDefinition).name if source.definition is CardDefinition else "").to_lower() == what.to_lower().trim_prefix("protection from the name ")
 	return engine.has_quality(source, KeywordDb.qualities(what))

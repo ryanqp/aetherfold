@@ -4,7 +4,8 @@ extends RefCounted
 ## out the activated abilities other things have (CR 613.1f). Each one is about the permanent that has it now: "~" in it is that permanent.
 ##
 ## The static's spec is {"borrow": {from, query?, whose?, but?, once?, loose?}, scope, query?, condition?}:
-##   from   BATTLEFIELD, GRAVEYARD, EXILE, EXILED_WITH (cards exiled with the source) or TOP (the top card of its controller's library)
+##   from   BATTLEFIELD, GRAVEYARD, EXILE, EXILED_WITH (cards exiled with the source), CHOSEN (the permanent chosen for it) or TOP (the top card of its
+##          controller's library)
 ##   query  which of those (about the source's controller)
 ##   whose  YOU: only cards that player owns
 ##   but    MANA or LOYALTY: not those abilities
@@ -65,8 +66,8 @@ static func line(text: String) -> Array:
 
 ## "all creature cards in all graveyards", "all cards you own in exile with cage counters on them", "each other creature with a +1/+1 counter on it"
 static func _whose(what: String, b: Dictionary) -> bool:
-	if what == "the exiled card":
-		b["from"] = "EXILED_WITH"
+	if what in ["the exiled card", "the chosen permanent"]:
+		b["from"] = "EXILED_WITH" if what == "the exiled card" else "CHOSEN"
 		return true
 	var cards := _m("^(?:all |the )?(?:([a-z ,]+?) )?cards ((?:you own )?in exile with (?:an? )?([a-z]+) counters? on them|exiled with (?:it|~)|in (your graveyard|all graveyards))$", what)
 	if cards != null:
@@ -151,6 +152,9 @@ static func _givers(state: GameState, src: GameObject, b: Dictionary) -> Array:
 		"TOP":
 			var deck: Zone = state.zones.get_zone(EngineEnums.ZoneId.LIBRARY, src.controller_id)
 			ids = [deck.object_ids[0]] if deck != null and not deck.object_ids.is_empty() else []
+		## ("the chosen permanent")
+		"CHOSEN":
+			ids = [int(src.marks.get("chosen_object", 0))] if (state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).object_ids as Array).has(int(src.marks.get("chosen_object", 0))) else []
 		## ("the last chosen card": PlayEffects' PICK_EXILED notes it)
 		"CHOSEN_CARD":
 			var card: GameObject = state.objects.get(int(src.marks.get("chosen_card", 0)))

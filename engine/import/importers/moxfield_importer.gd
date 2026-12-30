@@ -34,11 +34,21 @@ static func parse(json: Dictionary, source_url: String = "") -> NormalizedDeck:
 	else:
 		for b2 in aside:
 			_ingest_board(deck, json.get(b2, null), false)
+	## (the companion waits outside the 100, on a board of its own)
+	var apart := NormalizedDeck.new()
+	_ingest_board(apart, json.get("companions", null), false)
+	if json.get("boards") is Dictionary:
+		_ingest_board(apart, (json["boards"] as Dictionary).get("companions", {}), false)
+	if not apart.mainboard.is_empty():
+		deck.companion = apart.mainboard[0]
 	if json.has("cards") and json.get("cards") is Array:
 		for c in json.get("cards"):
 			if not (c is Dictionary):
 				continue
 			var board := str(c.get("board", "mainboard")).to_lower()
+			if board == "companions" or board == "companion":
+				deck.set_companion(_card_name(c), _printing(c))
+				continue
 			if board == "sideboard" or board == "maybeboard" or board == "tokens":
 				continue
 			var n := _card_name(c)

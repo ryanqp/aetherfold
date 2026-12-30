@@ -90,6 +90,8 @@ static func cast_use(r: OracleIr, phrase: String) -> Dictionary:
 	var low := phrase.to_lower()
 	if low == "your commander":
 		return {"cast": {"commander": true}}
+	if low == "the last card exiled with ~":
+		return {"cast": {"noted_card": true}}
 	## "a spell or activate an ability"
 	if low.ends_with(" or activate an ability"):
 		var both := cast_use(r, phrase.substr(0, phrase.length() - " or activate an ability".length()))

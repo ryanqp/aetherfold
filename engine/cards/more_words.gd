@@ -906,7 +906,7 @@ const LINE_SAME := [
 	["(?i)^(~ gets [^.]+?) as long as it isn't (attacking or blocking)\\.?$", "As long as ~ isn't $2, $1."],
 	["(?i)^~ has hexproof unless it's (attacking(?: or blocking)?)\\.?$", "As long as ~ isn't $1, ~ has hexproof."],
 ]
-const _THING := "((?:[a-z-]+ )*?(?:creature|permanent|artifact|land|enchantment|planeswalker|Thopter|artifacts and creature)s?(?: you control| you don't control| an opponent controls)?)"
+const _THING := "((?:(?!if )[a-z-]+ )*?(?:creature|permanent|artifact|land|enchantment|planeswalker|Thopter|artifacts and creature)s?(?: you control| you don't control| an opponent controls)?)"
 
 
 static func line_said(line: String) -> String:

@@ -4,7 +4,7 @@ extends RefCounted
 ## is a Swamp in addition to its other land types", "All creatures are black", "Target land becomes an Island until end of turn".
 ## The same keys stand in a static ability (Ability.static_spec) and in an effect (ContinuousEffect.change):
 ##   land_set [types]      basic land types instead of its land types; what's printed on it no longer works (CR 305.7)
-##   land_add [types]      basic land types next to the ones it has
+##   land_add [types]      basic land types next to the ones it has; land_none true: it has no land types
 ##   card_set [types]      these card types and no others; subtypes that go with the lost types go too (CR 205.1a)
 ##   card_add [types]      card types next to the ones it has
 ##   card_remove [types]   it isn't that any more, and has no subtypes that go with it ("~ isn't a creature until end of turn")
@@ -22,7 +22,7 @@ extends RefCounted
 const SubtypeDb := preload("res://engine/cards/subtype_db.gd")
 
 const BASICS: Array = ["Plains", "Island", "Swamp", "Mountain", "Forest"]
-const LINE_KEYS: Array = ["land_set", "land_add", "card_set", "card_add", "card_remove", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set"]
+const LINE_KEYS: Array = ["land_none", "land_set", "land_add", "card_set", "card_add", "card_remove", "super_add", "creature_set", "creature_add", "every_type", "subtype_add", "subtype_set"]
 const COLOR_KEYS: Array = ["color_set", "color_add"]
 const SUPERS: Array = ["Legendary", "Basic", "Snow", "World", "Ongoing", "Token"]
 const LAND_TYPES: Array = ["Cave", "Desert", "Forest", "Gate", "Island", "Lair", "Locus", "Mine", "Mountain", "Plains", "Planet", "Power-Plant", "Sphere", "Swamp",
@@ -74,6 +74,8 @@ static func apply(line: String, ch: Dictionary, src: GameObject) -> String:
 	for s in ch.get("super_add", []):
 		if not front.has(str(s)):
 			front.push_front(str(s))
+	if bool(ch.get("land_none", false)):
+		subs = subs.filter(func(s: String) -> bool: return not LAND_TYPES.has(s))
 	if front.has("Land"):
 		var basics := _named(ch.get("land_set", []), src).filter(func(b: String) -> bool: return LAND_TYPES.has(b))
 		if not basics.is_empty():

@@ -288,6 +288,13 @@ static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			if o is GameObject and (o as GameObject).zone == EXILE and (o as GameObject).owner_id != entry.controller_id and int((o as GameObject).counters.get(which.get_slice(":", 1), 0)) > 0:
 				out.append(o)
 		return out
+	## (the card an Aura enchants in a graveyard)
+	if which == "HOST":
+		var aura: GameObject = engine.state.objects.get(entry.source_id)
+		if aura == null:
+			aura = engine.as_it_left(entry.source_id).get("old")
+		var worn: GameObject = engine.state.objects.get(aura.attached_to) if aura != null else null
+		return [worn] if worn != null and worn.zone == GRAVEYARD else []
 	if which in ["MILLED", "LOOKED"]:
 		for c in entry.ctx.get("milled_cards" if which == "MILLED" else "looked", []):
 			var seen: GameObject = c if c is GameObject else engine.state.objects.get(int(c))
@@ -310,6 +317,11 @@ static func _cards(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			if gone != null and gone.zone == EXILE:
 				out.append(gone)
 		return out
+	## (the exiled card an ability beside the commander stands for: GannetEffects)
+	if which == "ABOUT":
+		var chip: GameObject = engine.state.objects.get(entry.source_id)
+		var meant: GameObject = engine.state.objects.get(int(chip.marks.get("about", 0))) if chip != null else null
+		return [meant] if meant != null and meant.zone == EXILE else []
 	## (the card a cost exiled itself: "Exile ~ from your hand: ... You may cast ~ for as long as it remains exiled.")
 	if which == "SELF_NOW":
 		var me: GameObject = engine.state.objects.get(int(entry.ctx.get("self_now", 0)))
@@ -427,6 +439,16 @@ static func _standing(engine: RulesEngine, pid: int, obj: GameObject) -> Diction
 		var by := _standing_of(engine, pid, obj, engine.state.objects.get(int(obj.marks["exiled_with"])), false)
 		if not by.is_empty():
 			return by
+		## ("You may play cards exiled with Tibalt": an emblem he left, for what was exiled with the permanent he was or became)
+		for row in engine.state.emblems:
+			var em: GameObject = engine.state.objects.get(int(row.get("object_id", 0)))
+			var says: Variant = KeywordRules.static_of(em.definition as CardDefinition, "emblem_plays", null) if em != null and int(row["player_id"]) == pid else null
+			if says == null:
+				continue
+			var maker := int(obj.marks["exiled_with"])
+			var was: GameObject = engine.state.objects.get(maker, engine.as_it_left(maker).get("old"))
+			if maker == int(em.marks.get("emblem_of", -1)) or (was != null and was.linked_from == int(em.marks.get("emblem_of", -1))):
+				return {"pid": pid, "until": "EXILED", "turn": 0, "source": 0, "holder": pid, "any": "COLOR"}
 	## (cards known by a counter on them can be played with any such permanent)
 	if not obj.counters.is_empty():
 		for sid in engine.state.zones.get_zone(EngineEnums.ZoneId.BATTLEFIELD).sources():
@@ -557,7 +579,7 @@ static func in_reach(engine: RulesEngine, pid: int, zone: int = EXILE) -> Array:
 		var z: Zone = engine.state.zones.get_zone(zone, p)
 		for oid in (z.object_ids if z != null else []):
 			var o: GameObject = engine.state.objects.get(oid)
-			if p == pid or (engine.can_play_from_exile(pid, o) if zone == EXILE else not allowed(engine, pid, o).is_empty()):
+			if p == pid or (zone == GRAVEYARD and engine.yard_is(pid, o)) or (engine.can_play_from_exile(pid, o) if zone == EXILE else not allowed(engine, pid, o).is_empty()):
 				out.append(oid)
 			elif (any_yard or zone == EngineEnums.ZoneId.HAND) and not KeywordRules.OwnCasts.ZoneCasts.open_for(engine, pid, o).is_empty():
 				out.append(oid)

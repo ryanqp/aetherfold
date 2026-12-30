@@ -20,7 +20,8 @@ extends RefCounted
 ## EV_ATTACK (objs: the attackers), EV_TARGET (objs, players: what a spell or ability aims at), EV_COUNTERS (objs, n, name), EV_LIFE_LOST, EV_PAID_LIFE,
 ## EV_SEARCH, EV_SHUFFLE, EV_MONARCH, EV_COIN, EV_DIE, EV_DUNGEON, EV_COPIED, EV_ENERGY, EV_MOVED (objs, from, to: cards put into exile or a
 ## library), EV_DID (is: which keyword action: clash, investigate, forage ...), EV_COUNTERED (objs: the spell), EV_LOST, EV_VOTED (ctx: voted),
-## EV_DILEMMA (modes were chosen for a spell or ability).
+## EV_DILEMMA (modes were chosen for a spell or ability), EV_STUNG (a source of theirs dealt damage to a player, or a spell or ability of theirs made them
+## lose life), EV_STACKED (a spell or ability was put onto the stack: ctx.spell_stack_id), EV_AIMED (a player chose targets for it).
 
 
 static func who_ok(w: GameObject, who: String, pid: int) -> bool:

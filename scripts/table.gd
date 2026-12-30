@@ -253,6 +253,10 @@ func _leave_to_menu() -> void:
 	get_tree().change_scene_to_file("res://scenes/main_menu.tscn")
 
 
+## The seat of the guest whose action is being carried out: what goes wrong is said to them, whichever seat they play now.
+var _for_guest: int = 1
+
+
 ## A guest's action, run here on the host (which owns the game). Turn actions run "as" the guest's seat, so the same
 ## code that plays your own turn plays theirs.
 func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void:
@@ -282,6 +286,17 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 		session.take_mulligan(player_id)
 		_refresh()
 		return
+	## (the guest may control the host's player now, or be controlled: `player_id` is the seat they play)
+	if not kind.begins_with("override"):
+		var seat: int = session.seat_for(player_id)
+		if session.engine.driver_of(seat) != player_id:
+			var net := get_node_or_null("/root/GameNet")
+			if net != null:
+				net.send_notice(player_id, "%s controls you now and plays for you." % session.engine.state.players[session.engine.driver_of(seat)].name)
+			_refresh()
+			return
+		_for_guest = player_id
+		player_id = seat
 	## Override menu: the guest asks (the host decides), or answers the host's question.
 	if kind == "override":
 		_on_guest_override(payload.get("op", {}), player_id)
@@ -293,27 +308,27 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 		if session.engine.state.draw_pending and session.engine.state.active_player_id == player_id:
 			session.last_error = ""
 			session.as_seat(player_id, func() -> void: session.ack_draw())
-			_notice_if_failed(player_id)
+			_notice_if_failed()
 		_refresh()
 		return
 	if kind == "answer":
 		session.last_error = ""
 		session.answer_prompt(player_id, str(payload.get("kind", "")), null if bool(payload.get("cancel", false)) else payload.get("value", null))
-		_notice_if_failed(player_id)
+		_notice_if_failed()
 		_refresh()
 		return
 	if kind == "defend_all":
 		if session.blocks_seat == player_id:
 			session.last_error = ""
 			session.as_seat(player_id, func() -> void: session.declare_blocks(AiBlocks.plan(session.engine, player_id)))
-			_notice_if_failed(player_id)
+			_notice_if_failed()
 		_refresh()
 		return
 	if kind == "blocks":
 		if session.blocks_seat == player_id:
 			session.last_error = ""
 			session.as_seat(player_id, func() -> void: session.declare_blocks(payload.get("blocks", {})))
-			_notice_if_failed(player_id)
+			_notice_if_failed()
 		_refresh()
 		return
 	if kind == "menu" or kind == "menu_pick":
@@ -322,7 +337,7 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 		session.last_error = ""
 		var moid := int(payload.get("id", 0))
 		session.as_seat(player_id, func() -> void: _net_card_menu(kind, moid, int(payload.get("index", -1)), player_id))
-		_notice_if_failed(player_id)
+		_notice_if_failed()
 		_refresh()
 		return
 	## Everything else needs priority: a guest can't act in the host's turn.
@@ -351,7 +366,7 @@ func apply_net_action(kind: String, payload: Dictionary, player_id: int) -> void
 					session.cast_auto(player_id, oid)
 				session.last_error = session.plain_error(session.last_error, oid)
 	)
-	_notice_if_failed(player_id)
+	_notice_if_failed()
 	_refresh()
 
 func _set_status(text: String) -> void:
@@ -1002,7 +1017,9 @@ func _fill_command(container: HBoxContainer, cards: Array, mine: bool) -> void:
 		note.add_theme_font_size_override("font_size", 11)
 		note.add_theme_color_override("font_color", PLAYABLE_GOLD if bool(card.get("playable", false)) else MUTED)
 		var tax := int(card.get("commander_tax", 0))
-		if bool(card.get("emblem", false)):
+		if bool(card.get("companion", false)):
+			note.text = "Companion: {3}, click" if mine and bool(card.get("playable", false)) else "Companion"
+		elif bool(card.get("emblem", false)):
 			note.text = "Emblem: click to use" if mine and bool(card.get("playable", false)) else "Emblem"
 		elif mine:
 			note.text = "Click to cast" if bool(card.get("playable", false)) else ("Tax +%d" % tax if tax > 0 else "Not castable yet")
@@ -2149,6 +2166,9 @@ func _target_set() -> Dictionary:
 
 
 func _refresh() -> void:
+	## (the table turns to the seat you play now, when you control another player)
+	if session != null and session.engine != null and not _is_guest():
+		session.follow()
 	_sync_guest()
 	var b = _board()
 	_apply_mats()
@@ -2231,7 +2251,7 @@ func _refresh() -> void:
 	var app := get_node_or_null("/root/AppState")
 	var net := get_node_or_null("/root/GameNet")
 	if app != null and app.mp_role == "host" and net != null and session != null and session.view != null:
-		net.broadcast_view(session.view)
+		net.broadcast_view(session.view_for_guest())
 	if session != null and session.view != null:
 		if session.engine != null and session.engine.is_over():
 			_set_status(str(session.view.prompt))
@@ -2632,7 +2652,7 @@ func _engine_play_card(card_id: String) -> void:
 	elif is_land and zone == "hand":
 		r = session.play_land(oid)
 	else:
-		r = session.cast_auto(0, oid)
+		r = session.cast_auto(session.you_seat, oid)
 	if r.ok and session.target_pending:
 		_refresh()
 		return
@@ -3338,7 +3358,7 @@ func _refresh_ability_panel() -> void:
 	if session == null or session.engine == null:
 		return
 	var eng: RulesEngine = session.engine
-	if eng.state.mode == EngineEnums.EngineMode.AWAITING_DECISION and int(eng.state.awaiting.get("player_id", -1)) == 0:
+	if eng.state.mode == EngineEnums.EngineMode.AWAITING_DECISION and int(eng.state.awaiting.get("player_id", -1)) == session.you_seat:
 		var dec: PlayerDecision = eng.state.pending_decision as PlayerDecision
 		if dec != null:
 			var prompt := Label.new()
@@ -3445,7 +3465,7 @@ func _current_prompt() -> Dictionary:
 		return v.you_prompt if v != null else {}
 	if session == null or session.engine == null:
 		return {}
-	return session.prompt_for(session.you_seat)
+	return session.prompt_for(session.you_seat) if session.at_table(session.you_seat) else {}
 
 
 var _distribute_dialog: DistributeDialog = null
@@ -3635,7 +3655,7 @@ func _on_decision_button(accept: bool, choice: Variant) -> void:
 		return
 	var a := GameAction.new()
 	a.kind = GameAction.Kind.SUBMIT_DECISION if accept else GameAction.Kind.DECLINE_DECISION
-	a.player_id = 0
+	a.player_id = session.you_seat
 	if choice != null:
 		a.extra = {choice = choice}
 	var r: SubmitResult = session.submit(a)
@@ -4353,10 +4373,10 @@ func _mp_wait() -> bool:
 
 
 ## Tells the guest why their action didn't work (the host's session recorded the reason).
-func _notice_if_failed(player_id: int) -> void:
+func _notice_if_failed() -> void:
 	var net := get_node_or_null("/root/GameNet")
-	if net != null and session != null and session.last_error != "" and player_id != 0:
-		net.send_notice(player_id, session.last_error)
+	if net != null and session != null and session.last_error != "":
+		net.send_notice(_for_guest, session.last_error)
 
 
 ## Online, host side: the guest's connection dropped. Their seat is held; the game waits for them.
@@ -4434,7 +4454,7 @@ func _net_card_menu(kind: String, oid: int, index: int, player_id: int) -> void:
 			name_s = (obj.definition as CardDefinition).name
 		var net := get_node_or_null("/root/GameNet")
 		if net != null:
-			net.send_menu(player_id, oid, name_s, entries)
+			net.send_menu(_for_guest, oid, name_s, entries)
 		return
 	if zone_battlefield and menu.size() == 1:
 		session.run_card_entry(oid, menu[0])

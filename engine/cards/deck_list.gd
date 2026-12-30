@@ -6,3 +6,5 @@ extends Resource
 @export var library: Array[Dictionary] = []
 ## Commander name -> printing ({set, collector_number, scryfall_id}), when the deck list says.
 @export var commander_printings: Dictionary = {}
+## {name, printing?}: the companion waiting outside the game, empty without one.
+@export var companion: Dictionary = {}

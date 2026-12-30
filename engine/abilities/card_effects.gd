@@ -366,6 +366,14 @@ static func _mode_used_this_turn(engine: RulesEngine, source: GameObject, mode_i
 	return (source.marks.get("modes_used", []) as Array).has(mode_index)
 
 
+## How many pawprints the chosen modes are worth together (the Season cards).
+static func _paws_of(modes: Array, picks: Array) -> int:
+	var n := 0
+	for i in picks:
+		n += int((modes[int(i)] as Dictionary).get("paws", 0))
+	return n
+
+
 static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
 	var pid := entry.controller_id
 	var modes: Array = fx.params.get("modes", [])
@@ -380,6 +388,7 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 	## "Choose one that hasn't been chosen [this turn]": the modes taken before are out (Demonic Pact, Parapet Thrasher).
 	var no_again := bool(fx.params.get("no_repeat_turn", false)) or bool(fx.params.get("no_repeat", false))
 	var again := bool(fx.params.get("repeat", false))
+	var paws := int(fx.params.get("paws", 0))
 	var choose := mini(maxi(0, ex._value(engine, entry, source, fx.params.get("choose", 1))), modes.size() if not again else 40)
 	## Escalate (CR 702.120): the number of modes was chosen, and paid for, as the spell was cast.
 	if entry.ctx.has("modes_n"):
@@ -484,6 +493,12 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			extra_n += 1
 			var more: Array = []
 			for i2 in modes.size():
+				if paws > 0 and _paws_of(modes, picks) + int((modes[i2] as Dictionary).get("paws", 0)) > paws:
+					continue
+				## (nothing it could be aimed at: it can't be chosen, CR 700.2b)
+				if paws > 0 and ((modes[i2] as Dictionary).get("targets", []) as Array).any(func(sp3: Dictionary) -> bool: return not bool(sp3.get("optional", false)) \
+						and engine.targeting.legal_ids(engine, sp3, source.object_id if source != null else -1).is_empty()):
+					continue
 				if again or not picks.has(i2):
 					more.append({"value": i2, "label": _short(str((modes[i2] as Dictionary).get("text", "Mode"))), "detail": str((modes[i2] as Dictionary).get("text", ""))})
 			if more.is_empty():
@@ -491,6 +506,14 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 			var ans2 := ex._ask(engine, entry, pid, "mode_more_%d" % extra_n, "Choose another mode? (%d chosen)" % picks.size() if not picks.is_empty() else "Choose a mode, or none.", more, true)
 			if ans2.s == "paused":
 				return
+			## (the rival spends its pawprints on the dearest modes that still fit)
+			if ans2.s == "auto" and paws > 0:
+				var dearest := int((more[0] as Dictionary).value)
+				for row in more:
+					if int((modes[int((row as Dictionary).value)] as Dictionary).get("paws", 0)) > int((modes[dearest] as Dictionary).get("paws", 0)):
+						dearest = int((row as Dictionary).value)
+				picks.append(dearest)
+				continue
 			## (the rival takes a mode when none is chosen yet: "choose up to one")
 			if ans2.s == "auto" and picks.is_empty():
 				picks.append(_auto_mode(modes, picks, false))
@@ -572,6 +595,8 @@ static func _modal(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				specs.insert(j + 1, one_more)
 		chosen_targets.append(ids)
 		chosen_slots.append(specs)
+	if not AbilityExecutor.Gannet.late_modes(ex, engine, entry, chosen_targets, chosen_slots, picks.map(func(m: Variant) -> bool: return (modes[int(m)] as Dictionary).has("targets"))):
+		return
 	## The chosen modes take their place in the list right after this, each with its own targets, so a question halfway, "if you do" and
 	## the rest work as they do anywhere else.
 	var here := entry.effects[entry.cursor] as AbilityEffect if entry.cursor < entry.effects.size() else null

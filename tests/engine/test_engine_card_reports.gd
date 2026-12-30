@@ -600,8 +600,10 @@ func test_forced_attacker_is_added_to_the_attack() -> void:
 func test_forsaken_monument_adds_an_extra_colorless() -> void:
 	var d := _db8()
 	var engine := Fixtures.empty_engine_1v1()
-	Fixtures.spawn_named(engine, d, 0, EngineEnums.ZoneId.BATTLEFIELD, "Test Monument")
-	assert_eq(engine._extra_colorless_for(0).size(), 1)
+	var monument := Fixtures.spawn_named(engine, d, 0, EngineEnums.ZoneId.BATTLEFIELD, "Test Monument")
+	var rules: Array = LayerManager.tap_mana_of(monument.definition as CardDefinition)
+	assert_eq(rules.size(), 1)
+	assert_eq([str(rules[0]["bonus"]), str(rules[0]["made"])], ["{C}", "C"])
 
 
 func test_nevinyrral_destroys_artifacts_creatures_and_enchantments() -> void:

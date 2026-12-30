@@ -21,6 +21,8 @@ var rival_name: String = "Talrand"
 ## Cards the deck lists that the card database doesn't know, as "Player: Name". They are left out of the game (never dealt as
 ## blank cards) and the session reports them in History.
 var missing_cards: PackedStringArray = PackedStringArray()
+## What History says about companions: revealed, or why one stays out.
+var companion_notes: PackedStringArray = PackedStringArray()
 
 
 static func memory_db() -> CardDatabase:
@@ -176,6 +178,35 @@ func apply(engine: RulesEngine) -> void:
 	_deal(engine, 1, talrand_list, cmds1)
 	engine.state.players[0].name = human_name if human_name != "" else "Krenko"
 	engine.state.players[1].name = rival_name if rival_name != "" else "Talrand"
+	for pair in [[0, krenko_list], [1, talrand_list]]:
+		_reveal_companion(engine, int(pair[0]), (pair[1] as DeckList).companion)
+
+
+## Before the game begins a player may reveal a companion their starting deck fits (CR 103.2b, 702.139).
+func _reveal_companion(engine: RulesEngine, pid: int, friend: Dictionary) -> void:
+	var card := str(friend.get("name", ""))
+	if card == "":
+		return
+	var def: CardDefinition = db.definition_for(card)
+	var who := str(engine.state.players[pid].name)
+	if def == null:
+		missing_cards.append("%s: %s (companion)" % [who, card])
+		return
+	var starting: Array = []
+	for o in engine.state.objects.values():
+		if (o as GameObject).owner_id == pid:
+			starting.append(_row_of((o as GameObject).definition as CardDefinition))
+	var fault := CommanderValidator.new().companion_fault(_row_of(def), starting, PackedStringArray(engine.commander_identity(pid)))
+	if fault != "":
+		companion_notes.append("%s can't be %s's companion: %s." % [def.name, who, fault])
+		return
+	AbilityExecutor.Gannet.reveal_companion(engine, pid, def, friend.get("printing", {}))
+	companion_notes.append("%s's companion is %s: {3}, as a sorcery, puts it into their hand." % [who, def.name])
+
+
+static func _row_of(def: CardDefinition) -> Dictionary:
+	return {"name": def.name, "type_line": def.type_line, "mana_cost": def.mana_cost, "cmc": def.cmc, "oracle_text": def.oracle_text, "keywords": Array(def.keywords),
+		"layout": "split" if def.is_split else "", "color_identity": Array(def.color_identity)}
 
 
 static func imported_vs_talrand(deck: NormalizedDeck, rows: Dictionary) -> DemoSetup:

@@ -60,11 +60,17 @@ const KINDS := ["TWO_HUES", "TWO_LANDS", "LIFE_IN", "EAT_IN", "DRAW_SHORT", "CAT
 	"HURT_BOTH", "WARD_OFF", "SHARED_TYPE", "FREE_KIND", "FALLOUT", "BURN_BACK", "WHITEN", "DEBT", "SETTLE", "HEIR"]
 
 
+const OspreyEffects := preload("res://engine/abilities/osprey_effects.gd")
+
+
 static func handles(kind: String) -> bool:
-	return kind in KINDS
+	return kind in KINDS or OspreyEffects.handles(kind)
 
 
 static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, fx: AbilityEffect) -> void:
+	if OspreyEffects.handles(str(fx.kind)):
+		OspreyEffects.apply(ex, engine, entry, source, fx)
+		return
 	var p := fx.params
 	var st := engine.state
 	var pid := entry.controller_id
@@ -319,7 +325,7 @@ static func apply(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, s
 			entry.ctx["paid_types"] = [(shown.definition as CardDefinition).type_line] if shown != null and shown.definition is CardDefinition else []
 		"REBUKE":
 			_do(ex, engine, entry, source, "PUMP", {"each": {"controller": "OPPONENT", "permanent": true}, "duration": "END_OF_TURN", "keywords": [], "power": 0, "toughness": 0,
-				"grant_text": "When ~ deals damage to player %d, sacrifice ~. You lose 2 life." % pid})
+				"fixed": true, "grant_text": "When ~ deals damage to player %d, sacrifice ~. You lose 2 life." % pid})
 		"CHANNEL":
 			var o := PreconEffects._ability_object(engine, pid, "Pay 1 life: Add {C}.", "Until end of turn", source)
 			st.emblems.append({"player_id": pid, "text": "Until end of turn: Pay 1 life: Add {C}.", "object_id": o.object_id, "turn": st.turn_number})
@@ -865,7 +871,7 @@ static func lets(engine: RulesEngine, source: GameObject, how: Dictionary, ctx: 
 	return true
 
 
-static func value(_ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, d: Dictionary) -> Variant:
+static func value(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, source: GameObject, d: Dictionary) -> Variant:
 	match str(d.get("expr", "")):
 		## ("the life paid as it entered")
 		"PUT_IN":
@@ -881,7 +887,7 @@ static func value(_ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, 
 				if int(row["turn"]) == engine.state.turn_number and source != null and int(row["id"]) > source.object_id:
 					high = maxi(high, int(row["mv"]))
 			return high
-	return null
+	return OspreyEffects.value(ex, engine, entry, source, d)
 
 
 ## How many of the colors chosen for `by` something is.

@@ -222,6 +222,20 @@ func legal_ids(engine: RulesEngine, query: Dictionary, source_id: int = -1) -> A
 	var out: Array = []
 	if query.has("chosen"):
 		return out
+	## (what the ability came from is gone, sacrificed as part of it: "target opponent", "target creature you don't control" are still seen from
+	## the ability's controller, CR 113.7a, 608.2h)
+	if source_id > 0 and engine != null and engine.amount_entry != null and engine.amount_entry.source_id == source_id and not engine.state.objects.has(source_id):
+		var ghost := GameObject.new()
+		ghost.object_id = source_id
+		ghost.game = weakref(engine.state)
+		if engine.state.left_defs.get(source_id) is CardDefinition:
+			ghost.definition = engine.state.left_defs[source_id]
+		ghost.controller_id = engine.amount_entry.controller_id
+		ghost.owner_id = ghost.controller_id
+		engine.state.objects[source_id] = ghost
+		out = legal_ids(engine, query, source_id)
+		engine.state.objects.erase(source_id)
+		return out
 	## ("target creatures from the battlefield and/or creature cards from graveyards": whatever either of them allows)
 	if query.has("either"):
 		for way in query["either"]:

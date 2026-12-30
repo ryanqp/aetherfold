@@ -116,6 +116,9 @@ static func aimed(engine: RulesEngine, e: StackEntry, src: GameObject, aim: Dict
 	var at: Array = e.targets.filter(func(t: Variant) -> bool: return int(t) != TargetingManager.NO_TARGET)
 	if at.is_empty():
 		return false
+	## ("if it's controlled by the chosen player")
+	if bool(aim.get("by_chosen", false)) and (src == null or e.controller_id != src.chosen_player):
+		return false
 	if bool(aim.get("single", false)) and at.size() != 1:
 		return false
 	if aim.has("only"):
@@ -181,6 +184,7 @@ static func copy_entry(engine: RulesEngine, e: StackEntry, controller: int, same
 			if engine.interactive_seats.has(controller):
 				copy.ctx["new_targets"] = true
 			else:
+				copy.ctx["aimed"] = true
 				_bot_aim(engine, copy, controller, {}, false)
 		(engine.state.stack as MagicStack).push(copy)
 	if copy == null:
@@ -358,13 +362,19 @@ static func retarget(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 		return
 	if p.has("if_aim") and not aimed(engine, e, source, p["if_aim"]):
 		return
+	reaim(ex, engine, entry, e, source, p)
+
+
+## The targets of `e` are chosen anew by that seat, asked in the name of `entry`. False while a question is open.
+static func reaim(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry, e: StackEntry, source: GameObject, p: Dictionary) -> bool:
 	var pid := int(p.get("by_seat", entry.controller_id))
+	var untold := bool(p.get("untold", false))
 	var change := bool(p.get("change", false))
 	var old: Array = e.targets.duplicate()
 	if not engine.interactive_seats.has(pid):
 		_bot_aim(engine, e, pid, p, change, source)
-		_new_aim(engine, e, old)
-		return
+		_new_aim(engine, e, old, untold)
+		return true
 	var what := ex._name_of(engine, e.source_id)
 	var picked: Array = []
 	for i in old.size():
@@ -378,23 +388,27 @@ static func retarget(ex: AbilityExecutor, engine: RulesEngine, entry: StackEntry
 			picked.append(int(old[i]))
 			continue
 		var now := str(ex._target_option(engine, int(old[i])).get("label", "?"))
-		var ans := ex._ask(engine, entry, pid, "aim_%d_%d" % [entry.cursor, i], "Choose a new target for %s. It's aimed at %s." % [what, now] if change
+		var ans := ex._ask(engine, entry, pid, "%s_%d" % [str(p.get("link", "aim_%d" % entry.cursor)), i], "Choose a new target for %s. It's aimed at %s." % [what, now] if change
 			else "Choose a new target for %s, or leave it aimed at %s." % [what, now], options.map(func(t: int) -> Dictionary: return ex._target_option(engine, t)), not change)
 		if ans.s == "paused":
-			return
+			return false
 		picked.append(int(ans.value) if ans.s == "picked" else int(old[i]))
 	e.targets = picked
-	_new_aim(engine, e, old)
+	_new_aim(engine, e, old, untold)
+	return true
 
 
 ## What became a target just now: ward and "becomes the target" (CR 115.7f, 702.21a).
-static func _new_aim(engine: RulesEngine, e: StackEntry, old: Array) -> void:
+## (`untold`: nobody chose these, or Psychic Battle did)
+static func _new_aim(engine: RulesEngine, e: StackEntry, old: Array, untold: bool = false) -> void:
 	var fresh: Array = []
 	for i in e.targets.size():
 		if int(e.targets[i]) != int(old[i]):
 			fresh.append(int(e.targets[i]))
 	if fresh.is_empty():
 		return
+	if not untold:
+		RulesEngine.Events.tell(engine, "EV_AIMED", {"player": e.controller_id, "ctx": {"spell_stack_id": e.stack_id}})
 	var seen := StackEntry.new()
 	seen.stack_id = e.stack_id
 	seen.kind = e.kind
@@ -536,6 +550,9 @@ static func activation_fits(engine: RulesEngine, src: GameObject, trig: Dictiona
 	if bool(trig.get("loyalty", false)) and not ab.restrictions.has("LOYALTY"):
 		return false
 	if bool(trig.get("no_tap", false)) and ab.has_tap_cost():
+		return false
+	## ("by spending four or more mana to activate it")
+	if trig.has("spent_min") and (e == null or int(e.ctx.get("act_spent", 0)) < int(trig["spent_min"])):
 		return false
 	if bool(trig.get("has_x", false)) and not engine.costs.mana_cost(ab).x > 0:
 		return false
